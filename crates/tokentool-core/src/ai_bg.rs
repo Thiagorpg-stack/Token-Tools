@@ -1,9 +1,10 @@
 //! Smart & Local AI Background Removal (Roadmap #13):
-//! 1. Built-in zero-download **Smart Cutout** (perceptual border-vs-core k-means color model +
-//!    edge-preserving GrabCut-style MRF relaxation + border connected-component pruning + halo matting).
-//! 2. Optional local ONNX neural segmentation bridge (`~/.tokentool-rptools/ai/*.onnx`, supporting
-//!    `u2netp.onnx`, `u2net.onnx`, `isnet-general-use.onnx`, `rmbg-1.4.onnx` via local `onnxruntime` / `rembg`
-//!    without any fragile C ABI assumptions or C++ build dependencies).
+//! 1. Optional local ONNX neural segmentation (`~/.tokentool-rptools/ai/*.onnx`, supporting
+//!    `u2netp.onnx`, `u2net.onnx`, `isnet-general-use.onnx`, `rmbg-1.4.onnx` via local `onnxruntime`),
+//!    combined with full-resolution boundary snapping and detached speck cleanup.
+//! 2. Built-in zero-download **Smart Cutout** (perceptual border-vs-core Lab k-means +
+//!    edge-preserving GrabCut-style MRF relaxation + full-resolution boundary snapping +
+//!    enclosed background-pocket removal + detached speck/watermark pruning).
 
 use image::{imageops::FilterType, GrayImage, Luma, RgbaImage};
 use std::collections::VecDeque;
@@ -31,7 +32,9 @@ impl AiBgBackendStatus {
             if self.onnx_runner_available {
                 format!("Local ONNX ({name})")
             } else {
-                format!("Smart Cutout (ONNX model '{name}' found; install python onnxruntime for neural mode)")
+                format!(
+                    "Smart Cutout (ONNX model '{name}' found; install python onnxruntime for neural mode)"
+                )
             }
         } else {
             "Built-in Smart Cutout (Offline)".to_string()
@@ -94,6 +97,34 @@ fn probe_local_onnx_runner() -> bool {
         .unwrap_or(false)
 }
 
+fn has_transparent_perimeter(portrait: &RgbaImage) -> bool {
+    let (ow, oh) = portrait.dimensions();
+    if ow == 0 || oh == 0 {
+        return false;
+    }
+    let mut border_total = 0u32;
+    let mut border_trans = 0u32;
+    for x in 0..ow {
+        border_total += 2;
+        if portrait.get_pixel(x, 0)[3] < 20 {
+            border_trans += 1;
+        }
+        if portrait.get_pixel(x, oh - 1)[3] < 20 {
+            border_trans += 1;
+        }
+    }
+    for y in 0..oh {
+        border_total += 2;
+        if portrait.get_pixel(0, y)[3] < 20 {
+            border_trans += 1;
+        }
+        if portrait.get_pixel(ow - 1, y)[3] < 20 {
+            border_trans += 1;
+        }
+    }
+    border_total > 0 && (border_trans as f32 / border_total as f32) > 0.45
+}
+
 /// High-level Smart / AI background remover returning an **erase mask** (`255` = erase background,
 /// `0` = keep subject) compatible with `PortraitMasks.erase_mask`, plus the backend name used.
 ///
@@ -103,16 +134,52 @@ pub fn smart_ai_remove_bg(
     ai_dir: Option<&Path>,
     sensitivity: f32,
 ) -> (GrayImage, String) {
+    let (ow, oh) = portrait.dimensions();
+    if ow == 0 || oh == 0 {
+        return (GrayImage::new(ow, oh), "No-op".to_string());
+    }
+
+    // Preserve already-transparent PNG cutouts losslessly (never degrade clean original alpha!)
+    if has_transparent_perimeter(portrait) {
+        return (
+            GrayImage::from_pixel(ow, oh, Luma([0u8])),
+            "Existing Alpha Preserved".to_string(),
+        );
+    }
+
     if let Some(dir) = ai_dir {
         let status = detect_ai_bg_status(dir);
         if status.onnx_runner_available {
             if let Some(ref model) = status.installed_model {
-                if let Ok(mask) = run_local_onnx_segmentation(portrait, model) {
-                    let name = model
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("model.onnx");
-                    return (mask, format!("Local ONNX ({name})"));
+                match run_local_onnx_segmentation(portrait, model) {
+                    Ok(mut mask) => {
+                        let name = model
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("model.onnx");
+                        // Sanity guard: if neural model erased >94% of the image (e.g. a full-bleed
+                        // painted scene with no isolatable subject like a landscape), keep the full scene
+                        // intact rather than returning a shredded 1% smear!
+                        let kept = mask.as_raw().iter().filter(|&&v| v < 128).count();
+                        let total = mask.as_raw().len().max(1);
+                        if kept * 100 < total * 6 {
+                            return (
+                                GrayImage::from_pixel(ow, oh, Luma([0u8])),
+                                format!("Local ONNX ({name}, full scene preserved)"),
+                            );
+                        }
+                        // Light boundary tightening + detached watermark speck cleanup ONLY
+                        let bg_clusters = sample_fullres_border_clusters(portrait);
+                        refine_mask_fullres_and_clean_specks(
+                            portrait,
+                            &mut mask,
+                            &bg_clusters,
+                            sensitivity,
+                            true,
+                        );
+                        return (mask, format!("Local ONNX ({name})"));
+                    }
+                    Err(_) => {}
                 }
             }
         }
@@ -145,7 +212,11 @@ import sys, numpy as np, onnxruntime as ort
 from PIL import Image
 
 model_path, in_path, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
-sess = ort.InferenceSession(model_path, providers=["DmlExecutionProvider", "CPUExecutionProvider"])
+so = ort.SessionOptions()
+so.log_severity_level = 3
+avail = ort.get_available_providers()
+providers = [p for p in ("DmlExecutionProvider", "CPUExecutionProvider") if p in avail] or ["CPUExecutionProvider"]
+sess = ort.InferenceSession(model_path, sess_options=so, providers=providers)
 inp = sess.get_inputs()[0]
 shape = inp.shape
 th = shape[2] if isinstance(shape[2], int) and shape[2] > 0 else 320
@@ -155,7 +226,8 @@ img = Image.open(in_path).convert("RGB")
 ow, oh = img.size
 resized = img.resize((tw, th), Image.Resampling.BILINEAR)
 arr = np.asarray(resized, dtype=np.float32) / 255.0
-if "rmbg" in model_path.lower():
+ml = model_path.lower()
+if "rmbg" in ml or "isnet" in ml:
     arr = (arr - 0.5) / 1.0
 else:
     mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
@@ -170,6 +242,9 @@ if pred.ndim == 3:
 mn, mx = float(pred.min()), float(pred.max())
 if mx > mn:
     pred = (pred - mn) / (mx - mn)
+# Crisp S-curve contrast tightening so semi-transparent background fog cleans up cleanly
+pred = np.clip((pred - 0.28) / 0.44, 0.0, 1.0)
+pred = pred * pred * (3.0 - 2.0 * pred)
 # TokenTool erase_mask convention: 255 = erase background, 0 = keep foreground
 erase = np.clip((1.0 - pred) * 255.0, 0, 255).astype(np.uint8)
 Image.fromarray(erase, mode="L").resize((ow, oh), Image.Resampling.BILINEAR).save(out_path)
@@ -203,7 +278,11 @@ Image.fromarray(erase, mode="L").resize((ow, oh), Image.Resampling.BILINEAR).sav
 }
 
 /// Pure-Rust zero-download **Smart Foreground Cutout** designed for RPG portraits & illustrations
-/// (solid, gradient, vignette, or lightly textured studio/book backgrounds).
+/// (solid, studio white, gradient, vignette, or lightly textured book backgrounds).
+///
+/// Includes full-resolution boundary snapping (eliminates chunky white halos), enclosed
+/// background-pocket removal (clears white pockets trapped between weapons & armor),
+/// and detached tiny speck/watermark removal.
 ///
 /// Returns an **erase mask** (`255` = erase background, `0` = keep foreground subject).
 pub fn smart_foreground_cutout(portrait: &RgbaImage, sensitivity: f32) -> GrayImage {
@@ -212,29 +291,7 @@ pub fn smart_foreground_cutout(portrait: &RgbaImage, sensitivity: f32) -> GrayIm
         return GrayImage::new(ow, oh);
     }
 
-    // If image already has a transparent outer border (>40% transparent perimeter),
-    // preserve existing transparency rather than over-erasing an already-cutout asset.
-    let mut border_total = 0u32;
-    let mut border_trans = 0u32;
-    for x in 0..ow {
-        border_total += 2;
-        if portrait.get_pixel(x, 0)[3] < 20 {
-            border_trans += 1;
-        }
-        if portrait.get_pixel(x, oh - 1)[3] < 20 {
-            border_trans += 1;
-        }
-    }
-    for y in 0..oh {
-        border_total += 2;
-        if portrait.get_pixel(0, y)[3] < 20 {
-            border_trans += 1;
-        }
-        if portrait.get_pixel(ow - 1, y)[3] < 20 {
-            border_trans += 1;
-        }
-    }
-    if border_total > 0 && (border_trans as f32 / border_total as f32) > 0.45 {
+    if has_transparent_perimeter(portrait) {
         return GrayImage::from_pixel(ow, oh, Luma([0u8]));
     }
 
@@ -259,8 +316,7 @@ pub fn smart_foreground_cutout(portrait: &RgbaImage, sensitivity: f32) -> GrayIm
     }
 
     // 1. Collect background samples from top/left/right border strips & bottom outer corners
-    //    (skipping bottom-center where character torsos/cloaks typically touch the lower edge).
-    let border_w = ((w.min(h) as f32) * 0.06).round().max(2.0) as u32;
+    let border_w = ((w.min(h) as f32) * 0.05).round().max(2.0) as u32;
     let mut bg_samples = Vec::new();
     for y in 0..h {
         for x in 0..w {
@@ -274,8 +330,7 @@ pub fn smart_foreground_cutout(portrait: &RgbaImage, sensitivity: f32) -> GrayIm
     }
     let bg_clusters = kmeans_lab(&bg_samples, 6, 8);
 
-    // 2. Collect interior foreground samples from center-upper portrait core, filtering out
-    //    pixels that closely match the border background clusters.
+    // 2. Collect interior foreground samples from center-upper portrait core
     let mut fg_samples = Vec::new();
     let cx = w as f32 * 0.5;
     let cy = h as f32 * 0.48;
@@ -295,7 +350,6 @@ pub fn smart_foreground_cutout(portrait: &RgbaImage, sensitivity: f32) -> GrayIm
         }
     }
     if fg_samples.len() < 16 {
-        // Fallback: take all center pixels
         for y in (h / 4)..((h * 3) / 4) {
             for x in (w / 4)..((w * 3) / 4) {
                 fg_samples.push(lab[(y * w + x) as usize]);
@@ -304,7 +358,7 @@ pub fn smart_foreground_cutout(portrait: &RgbaImage, sensitivity: f32) -> GrayIm
     }
     let fg_clusters = kmeans_lab(&fg_samples, 6, 8);
 
-    // 3. Compute Sobel edge energy to preserve crisp subject boundaries during relaxation.
+    // 3. Sobel edge energy
     let mut edge = vec![0.0f32; n];
     for y in 1..(h - 1) {
         for x in 1..(w - 1) {
@@ -317,8 +371,7 @@ pub fn smart_foreground_cutout(portrait: &RgbaImage, sensitivity: f32) -> GrayIm
 
     // 4. Initial foreground probability P_fg in [0, 1]
     let sens = sensitivity.clamp(0.0, 1.0);
-    // Higher sensitivity lowers the distance needed to classify a pixel as background.
-    let bg_scale = 18.0 + (1.0 - sens) * 20.0; // ~18..38 Lab units
+    let bg_scale = 18.0 + (1.0 - sens) * 20.0;
     let mut prob_fg = vec![0.5f32; n];
     for y in 0..h {
         let ny = (y as f32 / (h - 1).max(1) as f32) * 2.0 - 1.0;
@@ -329,14 +382,9 @@ pub fn smart_foreground_cutout(portrait: &RgbaImage, sensitivity: f32) -> GrayIm
             let d_bg = min_cluster_dist(&c, &bg_clusters);
             let d_fg = min_cluster_dist(&c, &fg_clusters);
 
-            // Color likelihood ratio
             let color_score = (d_bg / bg_scale) - 0.55 * (d_fg / (bg_scale * 1.15));
-
-            // Gentle spatial portrait prior (strong BG preference at top/side corners, gentle FG at center)
             let radial = (nx * nx * 0.9 + (ny - 0.08).powi(2) * 0.75).sqrt();
             let spatial = (0.85 - radial) * 0.35;
-
-            // Strong edges resist being collapsed into BG
             let edge_boost = (edge[idx] / 65.0).min(0.45);
 
             let logit = (color_score + spatial + edge_boost - (sens - 0.5) * 0.85) * 3.0;
@@ -354,7 +402,16 @@ pub fn smart_foreground_cutout(portrait: &RgbaImage, sensitivity: f32) -> GrayIm
                 let c0 = lab[idx];
                 let mut wsum = 1.4f32;
                 let mut vsum = prob_fg[idx] * 1.4;
-                for (dx, dy) in [(-1i32, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)] {
+                for (dx, dy) in [
+                    (-1i32, 0),
+                    (1, 0),
+                    (0, -1),
+                    (0, 1),
+                    (-1, -1),
+                    (1, -1),
+                    (-1, 1),
+                    (1, 1),
+                ] {
                     let nx = x as i32 + dx;
                     let ny = y as i32 + dy;
                     if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
@@ -372,9 +429,7 @@ pub fn smart_foreground_cutout(portrait: &RgbaImage, sensitivity: f32) -> GrayIm
         std::mem::swap(&mut prob_fg, &mut next_prob);
     }
 
-    // 6. Connected-component exterior BFS: only regions connected to top/left/right borders
-    //    (or outer bottom corners) with low P_fg are marked as background -> protects interior
-    //    white eyes, metallic highlights, and clothing!
+    // 6. Connected-component exterior BFS
     let bg_thresh = 0.44 + (sens - 0.5) * 0.22;
     let mut exterior_bg = vec![false; n];
     let mut queue = VecDeque::new();
@@ -411,42 +466,286 @@ pub fn smart_foreground_cutout(portrait: &RgbaImage, sensitivity: f32) -> GrayIm
         }
     }
 
-    // 7. Build soft feathered erase mask at working resolution:
-    //    exterior_bg pixels -> high erase alpha; transition band smoothly ramps via prob_fg.
+    // 7. Build working-resolution erase mask
     let mut small_erase = GrayImage::from_pixel(w, h, Luma([0u8]));
     for y in 0..h {
         for x in 0..w {
             let idx = (y * w + x) as usize;
             if exterior_bg[idx] {
-                let soft = ((bg_thresh + 0.14 - prob_fg[idx]) / 0.24).clamp(0.0, 1.0);
-                // Check if adjacent to foreground -> feather boundary gently
-                let mut touches_fg = false;
-                for (dx, dy) in [(-1i32, 0), (1, 0), (0, -1), (0, 1)] {
-                    let nx = x as i32 + dx;
-                    let ny = y as i32 + dy;
-                    if nx >= 0 && ny >= 0 && nx < w as i32 && ny < h as i32 {
-                        if !exterior_bg[(ny as u32 * w + nx as u32) as usize] {
-                            touches_fg = true;
-                            break;
-                        }
-                    }
-                }
-                let val = if touches_fg {
-                    (soft * 225.0).round() as u8
-                } else {
-                    255u8
-                };
-                small_erase.put_pixel(x, y, Luma([val]));
+                small_erase.put_pixel(x, y, Luma([255u8]));
             }
         }
     }
 
-    // Smooth upsample back to original portrait dimensions
-    if w == ow && h == oh {
+    let mut full_erase = if w == ow && h == oh {
         small_erase
     } else {
         image::imageops::resize(&small_erase, ow, oh, FilterType::Triangle)
+    };
+
+    // 8. Full-resolution boundary snapping + enclosed pocket clearing + speck removal!
+    refine_mask_fullres_and_clean_specks(portrait, &mut full_erase, &bg_clusters, sens, false);
+    full_erase
+}
+
+fn sample_fullres_border_clusters(portrait: &RgbaImage) -> Vec<[f32; 3]> {
+    let (w, h) = portrait.dimensions();
+    let step = (w.max(h) / 64).max(1);
+    let mut samples = Vec::new();
+    let mut x = 0;
+    while x < w {
+        let p0 = portrait.get_pixel(x, 0);
+        samples.push(rgb_to_approx_lab(p0[0], p0[1], p0[2]));
+        if x < w / 5 || x >= (w * 4) / 5 {
+            let p1 = portrait.get_pixel(x, h - 1);
+            samples.push(rgb_to_approx_lab(p1[0], p1[1], p1[2]));
+        }
+        x += step;
     }
+    let mut y = 0;
+    while y < h {
+        let p0 = portrait.get_pixel(0, y);
+        let p1 = portrait.get_pixel(w - 1, y);
+        samples.push(rgb_to_approx_lab(p0[0], p0[1], p0[2]));
+        samples.push(rgb_to_approx_lab(p1[0], p1[1], p1[2]));
+        y += step;
+    }
+    kmeans_lab(&samples, 4, 6)
+}
+
+/// Three precision post-processing steps run at full portrait resolution:
+/// 1. **High-Res Boundary Snapping**: tightens upsampled soft masks right onto crisp subject edges
+///    (eliminates chunky 5px white halos around dark armor/hair on studio backdrops).
+/// 2. **Enclosed Background-Pocket Clearing**: removes large trapped background triangles (e.g. white
+///    space between a spear shaft and armor) when the border background is uniform/clean.
+/// 3. **Detached Speck / Watermark Pruning**: removes tiny disconnected specks in outer corners.
+fn refine_mask_fullres_and_clean_specks(
+    portrait: &RgbaImage,
+    mask: &mut GrayImage,
+    bg_clusters: &[[f32; 3]],
+    sensitivity: f32,
+    is_neural_mask: bool,
+) {
+    let (w, h) = portrait.dimensions();
+    if w < 16 || h < 16 || mask.dimensions() != (w, h) {
+        return;
+    }
+    let wu = w as usize;
+    let hu = h as usize;
+    let n = wu * hu;
+    let raw = portrait.as_raw();
+    let mraw = mask.as_mut();
+
+    // Measure border color uniformity: if >= 65% of outer perimeter pixels are within 14 Lab units
+    // of a single dominant corner cluster, this portrait has a clean studio/solid background!
+    let mut corner_samples = Vec::new();
+    for (cx, cy) in [(1, 1), (w - 2, 1), (1, h / 3), (w - 2, h / 3)] {
+        let p = portrait.get_pixel(cx, cy);
+        corner_samples.push(rgb_to_approx_lab(p[0], p[1], p[2]));
+    }
+    let mut border_match = 0usize;
+    let mut border_total = 0usize;
+    let step = (w.max(h) / 48).max(1);
+    let mut x = 0;
+    while x < w {
+        let p = portrait.get_pixel(x, 1);
+        let c = rgb_to_approx_lab(p[0], p[1], p[2]);
+        if min_cluster_dist(&c, &corner_samples) < 16.0 {
+            border_match += 1;
+        }
+        border_total += 1;
+        x += step;
+    }
+    let mut y = 0;
+    while y < h {
+        for bx in [1, w - 2] {
+            let p = portrait.get_pixel(bx, y);
+            let c = rgb_to_approx_lab(p[0], p[1], p[2]);
+            if min_cluster_dist(&c, &corner_samples) < 16.0 {
+                border_match += 1;
+            }
+            border_total += 1;
+        }
+        y += step;
+    }
+    let is_uniform_backdrop = border_total > 0 && (border_match * 100 / border_total) >= 62;
+
+    // Step 1: Full-resolution inward boundary snapping (kills upsampled white halos!)
+    // For neural masks, stay conservative (max 6px, strict tolerance) so white collars or light armor
+    // are NEVER eaten; for heuristic Smart Cutout on uniform backdrops, snap aggressively onto dark silhouettes.
+    let max_snap_steps: u16 = if is_neural_mask {
+        if is_uniform_backdrop {
+            6
+        } else {
+            2
+        }
+    } else if is_uniform_backdrop {
+        ((w.max(h) / 28) as u16).clamp(8, 32)
+    } else {
+        ((w.max(h) / 64) as u16).clamp(4, 14)
+    };
+    let snap_tol = if is_neural_mask {
+        9.5
+    } else if is_uniform_backdrop {
+        14.0 + sensitivity.clamp(0.0, 1.0) * 10.0
+    } else {
+        11.0 + sensitivity.clamp(0.0, 1.0) * 8.0
+    };
+    let snap_clusters = if is_uniform_backdrop {
+        &corner_samples[..]
+    } else {
+        bg_clusters
+    };
+
+    let mut snap_dist = vec![u16::MAX; n];
+    let mut q = VecDeque::new();
+    for i in 0..n {
+        if mraw[i] >= 180 {
+            snap_dist[i] = 0;
+            // Only enqueue pixels on the frontier adjacent to non-erased pixels
+            let px = i % wu;
+            let py = i / wu;
+            let on_edge = (px > 0 && mraw[i - 1] < 180)
+                || (px + 1 < wu && mraw[i + 1] < 180)
+                || (py > 0 && mraw[i - wu] < 180)
+                || (py + 1 < hu && mraw[i + wu] < 180);
+            if on_edge {
+                q.push_back(i);
+            }
+        }
+    }
+
+    while let Some(idx) = q.pop_front() {
+        let d = snap_dist[idx];
+        if d >= max_snap_steps {
+            continue;
+        }
+        let px = idx % wu;
+        let py = idx / wu;
+        let neigh = [
+            (px > 0, idx.wrapping_sub(1)),
+            (px + 1 < wu, idx + 1),
+            (py > 0, idx.wrapping_sub(wu)),
+            (py + 1 < hu, idx + wu),
+        ];
+        for (ok, ni) in neigh {
+            if !ok || snap_dist[ni] != u16::MAX {
+                continue;
+            }
+            let c = rgb_to_approx_lab(raw[ni * 4], raw[ni * 4 + 1], raw[ni * 4 + 2]);
+            if min_cluster_dist(&c, snap_clusters) <= snap_tol {
+                snap_dist[ni] = d + 1;
+                mraw[ni] = 255;
+                q.push_back(ni);
+            }
+        }
+    }
+
+    // Step 2: Enclosed background-pocket clearing (ONLY for heuristic Smart Cutout when backdrop
+    // is clean/uniform — neural ONNX models already segment enclosed pockets semantically without
+    // accidentally eating white shirt collars or light armor plates!)
+    if !is_neural_mask && is_uniform_backdrop {
+        let pocket_tol = 9.0 + sensitivity.clamp(0.0, 1.0) * 4.0;
+        let min_pocket_area = (n / 420).max(48); // >= 0.24% of canvas so eyes/teeth stay untouched!
+        let mut visited = vec![false; n];
+        let mut comp_buf = Vec::new();
+        let mut pq = VecDeque::new();
+
+        for start in 0..n {
+            if visited[start] || mraw[start] >= 180 {
+                continue;
+            }
+            let c0 = rgb_to_approx_lab(raw[start * 4], raw[start * 4 + 1], raw[start * 4 + 2]);
+            if min_cluster_dist(&c0, &corner_samples) > pocket_tol {
+                visited[start] = true;
+                continue;
+            }
+
+            comp_buf.clear();
+            visited[start] = true;
+            pq.push_back(start);
+            while let Some(idx) = pq.pop_front() {
+                comp_buf.push(idx);
+                let px = idx % wu;
+                let py = idx / wu;
+                let neigh = [
+                    (px > 0, idx.wrapping_sub(1)),
+                    (px + 1 < wu, idx + 1),
+                    (py > 0, idx.wrapping_sub(wu)),
+                    (py + 1 < hu, idx + wu),
+                ];
+                for (ok, ni) in neigh {
+                    if !ok || visited[ni] || mraw[ni] >= 180 {
+                        continue;
+                    }
+                    let c = rgb_to_approx_lab(raw[ni * 4], raw[ni * 4 + 1], raw[ni * 4 + 2]);
+                    if min_cluster_dist(&c, &corner_samples) <= pocket_tol {
+                        visited[ni] = true;
+                        pq.push_back(ni);
+                    }
+                }
+            }
+
+            if comp_buf.len() >= min_pocket_area {
+                // Only erase pocket if it isn't a huge solid white character body (> 35% of image)
+                if comp_buf.len() * 100 < n * 35 {
+                    for &idx in &comp_buf {
+                        mraw[idx] = 255;
+                    }
+                }
+            }
+        }
+    }
+
+    // Step 3: Detached tiny speck / corner watermark removal
+    let mut fg_visited = vec![false; n];
+    let mut components: Vec<Vec<usize>> = Vec::new();
+    let mut fq = VecDeque::new();
+    let mut total_fg = 0usize;
+
+    for start in 0..n {
+        if fg_visited[start] || mraw[start] >= 160 {
+            continue;
+        }
+        let mut comp = Vec::new();
+        fg_visited[start] = true;
+        fq.push_back(start);
+        while let Some(idx) = fq.pop_front() {
+            comp.push(idx);
+            let px = idx % wu;
+            let py = idx / wu;
+            let neigh = [
+                (px > 0, idx.wrapping_sub(1)),
+                (px + 1 < wu, idx + 1),
+                (py > 0, idx.wrapping_sub(wu)),
+                (py + 1 < hu, idx + wu),
+            ];
+            for (ok, ni) in neigh {
+                if !ok || fg_visited[ni] || mraw[ni] >= 160 {
+                    continue;
+                }
+                fg_visited[ni] = true;
+                fq.push_back(ni);
+            }
+        }
+        total_fg += comp.len();
+        components.push(comp);
+    }
+
+    if components.len() > 1 && total_fg > 0 {
+        let largest = components.iter().map(Vec::len).max().unwrap_or(0);
+        let speck_limit = (largest / 60).max(24);
+        for comp in components {
+            if comp.len() < speck_limit {
+                for idx in comp {
+                    mraw[idx] = 255;
+                }
+            }
+        }
+    }
+
+    // Gentle 1px anti-alias feather along hard snapped transitions
+    crate::bg_remove::feather_mask_in_place(mask, 1.0);
 }
 
 /// Fast approximate perceptual Lab conversion (good distance metric without slow cbrt per pixel).
@@ -490,7 +789,6 @@ fn kmeans_lab(samples: &[[f32; 3]], k: usize, iters: usize) -> Vec<[f32; 3]> {
         return vec![[50.0, 0.0, 0.0]];
     }
     let k = k.min(samples.len()).max(1);
-    // Deterministic farthest-point seeding (fast k-means++ without RNG dependency)
     let mut centers = Vec::with_capacity(k);
     centers.push(samples[0]);
     while centers.len() < k {

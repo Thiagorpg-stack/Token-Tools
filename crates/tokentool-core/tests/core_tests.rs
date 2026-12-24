@@ -771,3 +771,52 @@ fn test_auto_popout_preserves_side_ring_and_breaks_top_arch() {
     let tok = compose_token_with_masks(&comp, Some(&ov), None, Some(&port), Some(&masks), (128, 128));
     assert!(tok.height() > 128, "pop-out headroom should expand canvas");
 }
+
+
+#[test]
+fn test_smart_cutout_pocket_speck_cleanup_and_foundry_circular_clip() {
+    use tokentool_core::{
+        compose_foundry_dynamic_subject, smart_foreground_cutout, LayerTransform, TokenComposition,
+    };
+
+    // 1. White studio background with a dark hollow donut (trapping a white interior pocket!) + tiny corner speck
+    let mut img = RgbaImage::from_pixel(160, 160, Rgba([252, 252, 252, 255]));
+    for y in 0..160u32 {
+        for x in 0..160u32 {
+            let d = ((x as f32 - 80.0).powi(2) + (y as f32 - 80.0).powi(2)).sqrt();
+            if (26.0..=54.0).contains(&d) {
+                img.put_pixel(x, y, Rgba([38, 42, 54, 255]));
+            }
+        }
+    }
+    // Tiny 3x3 detached watermark speck in bottom-right corner
+    for y in 148..151 {
+        for x in 148..151 {
+            img.put_pixel(x, y, Rgba([25, 25, 25, 255]));
+        }
+    }
+
+    let erase = smart_foreground_cutout(&img, 0.50);
+    // Exterior white corner erased
+    assert!(erase.get_pixel(2, 2)[0] > 200, "exterior white must be erased");
+    // Trapped interior white pocket erased!
+    assert!(erase.get_pixel(80, 80)[0] > 200, "enclosed white pocket must be erased");
+    // Tiny detached corner speck erased!
+    assert!(erase.get_pixel(149, 149)[0] > 200, "tiny detached watermark speck must be erased");
+    // Dark armor ring body kept!
+    assert!(erase.get_pixel(80, 40)[0] < 40, "dark subject ring must be preserved");
+
+    // 2. Foundry Dynamic Ring on a full-bleed solid portrait MUST clip cleanly to Foundry's circular ring!
+    let solid = RgbaImage::from_pixel(256, 256, Rgba([160, 40, 45, 255]));
+    let mut comp = TokenComposition::default();
+    comp.overlay_width = 256;
+    comp.overlay_height = 256;
+    comp.portrait_transform = LayerTransform::default();
+    let ring_out = compose_foundry_dynamic_subject(&comp, &solid, None, 256, 0.80);
+    // Center inside circle (r = 102.4) must be opaque
+    assert_eq!(ring_out.get_pixel(128, 128)[3], 255, "center inside Foundry ring must be opaque");
+    // Bottom edge outside circle (128, 245 -> dist=117 > 102.4) MUST be clipped transparent!
+    assert_eq!(ring_out.get_pixel(128, 245)[3], 0, "bottom outside Foundry circle must be transparent");
+    // Top-left outside circle (40, 40 -> dist=124 > 102.4) MUST be clipped transparent!
+    assert_eq!(ring_out.get_pixel(40, 40)[3], 0, "corner outside Foundry circle must be transparent");
+}

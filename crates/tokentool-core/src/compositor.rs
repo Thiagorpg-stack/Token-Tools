@@ -296,7 +296,9 @@ pub fn compose_token_for_export_with_masks(
 }
 
 /// Export a clean transparent subject image tailored for Foundry VTT v12+ Dynamic Token Rings.
-/// No border is baked in; subject is scaled cleanly into the safe ring area with pop-out headroom.
+/// Clips the lower body & sides cleanly to Foundry's circular ring interior (`r = size * 0.5 * subject_scale_factor`)
+/// so rectangular portrait edges NEVER bleed out beneath Foundry's ring, while allowing clean
+/// transparent head/helmet/weapon pop-outs to rise above the upper arch!
 pub fn compose_foundry_dynamic_subject(
     comp: &TokenComposition,
     portrait: &RgbaImage,
@@ -312,13 +314,114 @@ pub fn compose_foundry_dynamic_subject(
     };
     let processed = apply_portrait_effects(&erased, &comp.portrait_effects);
 
-    let scale_ratio = (sz as f64 / comp.overlay_width.max(1) as f64) * subject_scale_factor.clamp(0.4, 1.5);
+    let sf = subject_scale_factor.clamp(0.45, 0.96);
+    let scale_ratio = (sz as f64 / comp.overlay_width.max(1) as f64) * sf;
     let mut tf = comp.portrait_transform;
     tf.translate_x *= scale_ratio;
     tf.translate_y *= scale_ratio;
     tf.scale *= scale_ratio;
 
-    render_transformed_layer(&processed, &tf, sz, sz, comp.portrait_effects.opacity)
+    let mut rendered = render_transformed_layer(&processed, &tf, sz, sz, comp.portrait_effects.opacity);
+
+    // Optional explicit pop-out mask projected to Foundry subject canvas
+    let explicit_pop: Option<RgbaImage> = masks
+        .and_then(|m| m.popout_mask.as_ref())
+        .filter(|_| masks.map(PortraitMasks::has_popout).unwrap_or(false))
+        .map(|pm| {
+            let mut smooth = pm.clone();
+            crate::bg_remove::feather_mask_in_place(&mut smooth, 1.5);
+            let pop_src = mask_portrait_keep_where(&processed, &smooth);
+            render_transformed_layer(&pop_src, &tf, sz, sz, comp.portrait_effects.opacity)
+        });
+
+    let center = sz as f32 * 0.5;
+    let r_ring = center * sf as f32;
+
+    // Detect if the portrait ITSELF has a transparent cutout around its upper corners/perimeter
+    // (NOT empty canvas padding outside an opaque rectangular image!).
+    // Full-bleed painted rectangles with opaque upper borders clip strictly to Foundry's circle.
+    let (pw, ph) = processed.dimensions();
+    let has_clean_upper_cutout = if pw >= 8 && ph >= 8 {
+        let mut upper_perim_total = 0u32;
+        let mut upper_perim_trans = 0u32;
+        for x in 0..pw {
+            upper_perim_total += 1;
+            if processed.get_pixel(x, 0)[3] < 30 {
+                upper_perim_trans += 1;
+            }
+        }
+        for y in 0..(ph / 2) {
+            upper_perim_total += 2;
+            if processed.get_pixel(0, y)[3] < 30 {
+                upper_perim_trans += 1;
+            }
+            if processed.get_pixel(pw - 1, y)[3] < 30 {
+                upper_perim_trans += 1;
+            }
+        }
+        let corners_trans = processed.get_pixel(1, 1)[3] < 30
+            && processed.get_pixel(pw - 2, 1)[3] < 30;
+        corners_trans && upper_perim_total > 0 && (upper_perim_trans * 100 / upper_perim_total) >= 55
+    } else {
+        false
+    };
+
+    // Apply anti-aliased Foundry circular ring clip:
+    // - Inside `r_ring`: keep 100%
+    // - Outside `r_ring`: keep ONLY clean upper pop-out silhouette (or explicit pop-out mask),
+    //   clipping lower/side rectangular edges cleanly to Foundry's circle!
+    let aa = 1.5f32;
+    let edge_fade = (sz as f32 * 0.03).clamp(2.0, 8.0);
+    for y in 0..sz {
+        let dy = y as f32 + 0.5 - center;
+        let ny = dy / r_ring.max(1.0);
+        for x in 0..sz {
+            let dx = x as f32 + 0.5 - center;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist <= r_ring - aa {
+                continue;
+            }
+            let px = rendered.get_pixel_mut(x, y);
+            if px[3] == 0 {
+                continue;
+            }
+
+            // Smooth circle boundary coverage (1 inside -> 0 outside)
+            let t_circ = ((dist - (r_ring - aa)) / (2.0 * aa)).clamp(0.0, 1.0);
+            let circ_cov = 1.0 - (t_circ * t_circ * (3.0 - 2.0 * t_circ));
+
+            let pop_cov = if let Some(ref pop_img) = explicit_pop {
+                pop_img.get_pixel(x, y)[3] as f32 / 255.0
+            } else if has_clean_upper_cutout {
+                let nx = dx / r_ring.max(1.0);
+                // Smooth upper parabolic pop-out zone: keeps bottom & side circle walls razor-clean!
+                let arch_y = -0.14 - 0.62 * nx * nx;
+                let f = 0.12f32;
+                if ny < arch_y + f {
+                    let pt = ((arch_y + f - ny) / (2.0 * f)).clamp(0.0, 1.0);
+                    let mut p = pt * pt * (3.0 - 2.0 * pt);
+                    // Prevent hard clipping at the very outer canvas top/side border
+                    let d_edge = (x.min(sz - 1 - x).min(y).min(sz - 1 - y)) as f32;
+                    if d_edge < edge_fade {
+                        p *= (d_edge / edge_fade).clamp(0.0, 1.0);
+                    }
+                    p
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+
+            let keep = circ_cov.max(pop_cov);
+            px[3] = ((px[3] as f32) * keep).round().clamp(0.0, 255.0) as u8;
+            if px[3] == 0 {
+                *px = Rgba([0, 0, 0, 0]);
+            }
+        }
+    }
+
+    rendered
 }
 
 /// Map a point `(canvas_dx, canvas_dy)` relative to the canvas center into portrait-local pixel
