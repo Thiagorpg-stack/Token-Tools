@@ -234,22 +234,13 @@ fn draw_background_options(app: &mut TokenToolApp, ui: &mut Ui) {
 
             ui.add_space(10.0);
             if ui
-                .button(app.i18n.get("options.pane.portrait.button.add_Background_Image"))
+                .add_enabled(
+                    !app.dialog_in_flight,
+                    egui::Button::new(app.i18n.get("options.pane.portrait.button.add_Background_Image")),
+                )
                 .clicked()
             {
-                if let Some(p) = tokentool_platform::pick_open_image(
-                    "Select Background Image",
-                    app.config.last_background_dir.as_deref(),
-                ) {
-                    if let Some(parent) = p.parent() {
-                        app.config.last_background_dir = Some(parent.to_path_buf());
-                    }
-                    app.load_file_into_layer(
-                        ui.ctx(),
-                        &p,
-                        Some(tokentool_core::ActiveLayer::Background),
-                    );
-                }
+                app.open_background_dialog_async(ui.ctx());
             }
             if ui
                 .button(app.i18n.get("options.pane.portrait.button.remove_Background_Image"))
@@ -268,22 +259,13 @@ fn draw_portrait_options(app: &mut TokenToolApp, ui: &mut Ui) {
         .inner_margin(egui::Margin::symmetric(6, 6))
         .show(ui, |ui| {
             if ui
-                .button(app.i18n.get("options.pane.portrait.button.add_Portrait_Image"))
+                .add_enabled(
+                    !app.dialog_in_flight,
+                    egui::Button::new(app.i18n.get("options.pane.portrait.button.add_Portrait_Image")),
+                )
                 .clicked()
             {
-                if let Some(p) = tokentool_platform::pick_open_image(
-                    "Select Portrait Image",
-                    app.config.last_portrait_dir.as_deref(),
-                ) {
-                    if let Some(parent) = p.parent() {
-                        app.config.last_portrait_dir = Some(parent.to_path_buf());
-                    }
-                    app.load_file_into_layer(
-                        ui.ctx(),
-                        &p,
-                        Some(tokentool_core::ActiveLayer::Portrait),
-                    );
-                }
+                app.open_portrait_dialog_async(ui.ctx());
             }
             if ui
                 .button(app.i18n.get("options.pane.portrait.button.remove_Portrait_Image"))

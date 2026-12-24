@@ -9,4 +9,4 @@ pub use dialogs::{
     pick_save_token,
 };
 pub use dnd_out::start_file_drag;
-pub use screen_capture::capture_screen_rect;
+pub use screen_capture::{capture_screen_rect, open_native_region_selector, CaptureRect};

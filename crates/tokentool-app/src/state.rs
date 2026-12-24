@@ -2,22 +2,25 @@ use egui::{ColorImage, TextureHandle, TextureOptions};
 use image::RgbaImage;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
-use tokentool_assets::{default_demo_overlay, default_demo_portrait, discover_installed_jimage, I18n};
+use tokentool_assets::{
+    default_demo_overlay, default_demo_portrait, discover_installed_jimage, I18n,
+};
 use tokentool_core::compositor::compose_token_for_export;
 use tokentool_core::naming::build_output_path;
 use tokentool_core::{
     compose_portrait_with_background, compose_token, is_supported_overlay_path, load_config,
     load_overlay, save_config, write_image_file, write_rptok_file, ActiveLayer, AppConfig,
     AppPaths, LayerTransform, LoadedOverlay, OutputImageFormat, OverlayThumbCache,
-    TokenComposition,
+    TokenComposition, WindowGeometry,
 };
+use tokentool_platform::{CaptureRect, ClipboardPayload};
 use walkdir::WalkDir;
 
 use crate::manage_overlays::ManageOverlaysState;
 use crate::pdf_viewer::PdfViewerState;
-use crate::region_selector::RegionSelectorState;
+use crate::region_selector::initial_capture_rect;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AccordionSection {
@@ -42,12 +45,17 @@ pub struct ThumbLoadMsg {
     pub total: usize,
 }
 
-pub struct PendingScreenCapture {
-    pub x: i32,
-    pub y: i32,
-    pub width: u32,
-    pub height: u32,
-    pub frames_to_wait: u8,
+pub enum AsyncUiEvent {
+    PickedOpenPdf(Option<PathBuf>),
+    PickedSaveToken {
+        path: Option<PathBuf>,
+        suffix_snapshot: String,
+    },
+    PickedPortraitImage(Option<PathBuf>),
+    PickedBackgroundImage(Option<PathBuf>),
+    ClipboardPasted(Result<ClipboardPayload, String>),
+    ScreenCaptured(Result<Option<(RgbaImage, CaptureRect)>, String>),
+    LocaleLoaded(String, I18n),
 }
 
 pub struct TokenToolApp {
@@ -77,16 +85,20 @@ pub struct TokenToolApp {
     pub thumb_loaded: usize,
     pub thumb_total: usize,
 
-    // Secondary windows / modals
+    // Async dialog / screen capture / clipboard / i18n worker channel
+    pub async_tx: Sender<AsyncUiEvent>,
+    pub async_rx: Receiver<AsyncUiEvent>,
+    pub dialog_in_flight: bool,
+    pub capture_in_flight: bool,
+
+    // Secondary in-app windows / modals
     pub manage_overlays: Option<ManageOverlaysState>,
     pub pdf_viewer: Option<PdfViewerState>,
-    pub region_selector: Option<RegionSelectorState>,
-    pub pending_capture: Option<PendingScreenCapture>,
     pub show_credits: bool,
     pub show_reset_confirm: bool,
 
-    // UI status message
-    pub status_msg: Option<(String, f64)>,
+    // UI status message (uses std::time::Instant to avoid ever nesting egui Context locks)
+    pub status_msg: Option<(String, std::time::Instant)>,
 }
 
 impl TokenToolApp {
@@ -154,6 +166,7 @@ impl TokenToolApp {
             .or_else(|| Some(default_demo_overlay(&paths.overlays_dir)));
 
         let overlay_tree = scan_overlay_tree(&paths.overlays_dir);
+        let (async_tx, async_rx) = mpsc::channel();
 
         let mut app = Self {
             paths,
@@ -177,10 +190,12 @@ impl TokenToolApp {
             thumb_rx: None,
             thumb_loaded: 0,
             thumb_total: 0,
+            async_tx,
+            async_rx,
+            dialog_in_flight: false,
+            capture_in_flight: false,
             manage_overlays: None,
             pdf_viewer: None,
-            region_selector: None,
-            pending_capture: None,
             show_credits: false,
             show_reset_confirm: false,
             status_msg: None,
@@ -190,9 +205,182 @@ impl TokenToolApp {
         app
     }
 
-    pub fn set_status(&mut self, ctx: &egui::Context, msg: impl Into<String>) {
-        let now = ctx.input(|i| i.time);
-        self.status_msg = Some((msg.into(), now + 4.0));
+    pub fn set_status(&mut self, _ctx: &egui::Context, msg: impl Into<String>) {
+        self.status_msg = Some((
+            msg.into(),
+            std::time::Instant::now() + std::time::Duration::from_secs(4),
+        ));
+    }
+
+    pub fn poll_async_events(&mut self, ctx: &egui::Context) {
+        let mut events = Vec::new();
+        while let Ok(ev) = self.async_rx.try_recv() {
+            events.push(ev);
+        }
+        for ev in events {
+            match ev {
+                AsyncUiEvent::PickedOpenPdf(path_opt) => {
+                    self.dialog_in_flight = false;
+                    if let Some(p) = path_opt {
+                        self.open_pdf_file(ctx, &p);
+                    }
+                }
+                AsyncUiEvent::PickedSaveToken {
+                    path,
+                    suffix_snapshot,
+                } => {
+                    self.dialog_in_flight = false;
+                    if let Some(chosen) = path {
+                        self.finish_save_token(ctx, chosen, suffix_snapshot);
+                    }
+                }
+                AsyncUiEvent::PickedPortraitImage(path_opt) => {
+                    self.dialog_in_flight = false;
+                    if let Some(p) = path_opt {
+                        if let Some(parent) = p.parent() {
+                            self.config.last_portrait_dir = Some(parent.to_path_buf());
+                        }
+                        self.load_file_into_layer(ctx, &p, Some(ActiveLayer::Portrait));
+                    }
+                }
+                AsyncUiEvent::PickedBackgroundImage(path_opt) => {
+                    self.dialog_in_flight = false;
+                    if let Some(p) = path_opt {
+                        if let Some(parent) = p.parent() {
+                            self.config.last_background_dir = Some(parent.to_path_buf());
+                        }
+                        self.load_file_into_layer(ctx, &p, Some(ActiveLayer::Background));
+                    }
+                }
+                AsyncUiEvent::ClipboardPasted(res) => match res {
+                    Ok(ClipboardPayload::Files(files)) => {
+                        for f in files {
+                            self.load_file_into_layer(ctx, &f, None);
+                        }
+                    }
+                    Ok(ClipboardPayload::Image(img)) => {
+                        self.load_image_into_active_layer(ctx, img, None);
+                    }
+                    Ok(ClipboardPayload::ImageFromUrl {
+                        image,
+                        suggested_name,
+                    }) => {
+                        self.load_image_into_active_layer(ctx, image, Some(&suggested_name));
+                    }
+                    Ok(ClipboardPayload::Empty) => {
+                        self.set_status(ctx, "Clipboard has no image, file, or image URL");
+                    }
+                    Err(e) => {
+                        self.set_status(ctx, format!("Paste failed: {e}"));
+                    }
+                },
+                AsyncUiEvent::ScreenCaptured(res) => {
+                    self.capture_in_flight = false;
+                    match res {
+                        Ok(Some((img, rect))) => {
+                            self.config.window_region_selector = Some(WindowGeometry {
+                                x: rect.x as f32,
+                                y: rect.y as f32,
+                                width: rect.width as f32,
+                                height: rect.height as f32,
+                            });
+                            self.load_image_into_active_layer(ctx, img, None);
+                            self.set_status(ctx, "Captured screen region");
+                        }
+                        Ok(None) => {
+                            self.set_status(ctx, "Screen capture cancelled");
+                        }
+                        Err(e) => {
+                            self.set_status(ctx, format!("Screen capture failed: {e}"));
+                        }
+                    }
+                }
+                AsyncUiEvent::LocaleLoaded(code, bundle) => {
+                    self.config.locale = code;
+                    self.i18n = bundle;
+                    self.set_status(ctx, "Language updated");
+                }
+            }
+        }
+    }
+
+    pub fn open_pdf_dialog_async(&mut self, ctx: &egui::Context) {
+        if self.dialog_in_flight {
+            return;
+        }
+        self.dialog_in_flight = true;
+        let init_dir = self.config.pdf.last_pdf_dir.clone();
+        let tx = self.async_tx.clone();
+        let ctx_c = ctx.clone();
+        std::thread::spawn(move || {
+            let picked = tokentool_platform::pick_open_pdf(init_dir.as_deref());
+            let _ = tx.send(AsyncUiEvent::PickedOpenPdf(picked));
+            ctx_c.request_repaint();
+        });
+    }
+
+    pub fn open_portrait_dialog_async(&mut self, ctx: &egui::Context) {
+        if self.dialog_in_flight {
+            return;
+        }
+        self.dialog_in_flight = true;
+        let init_dir = self.config.last_portrait_dir.clone();
+        let tx = self.async_tx.clone();
+        let ctx_c = ctx.clone();
+        std::thread::spawn(move || {
+            let picked =
+                tokentool_platform::pick_open_image("Select Portrait Image", init_dir.as_deref());
+            let _ = tx.send(AsyncUiEvent::PickedPortraitImage(picked));
+            ctx_c.request_repaint();
+        });
+    }
+
+    pub fn open_background_dialog_async(&mut self, ctx: &egui::Context) {
+        if self.dialog_in_flight {
+            return;
+        }
+        self.dialog_in_flight = true;
+        let init_dir = self.config.last_background_dir.clone();
+        let tx = self.async_tx.clone();
+        let ctx_c = ctx.clone();
+        std::thread::spawn(move || {
+            let picked =
+                tokentool_platform::pick_open_image("Select Background Image", init_dir.as_deref());
+            let _ = tx.send(AsyncUiEvent::PickedBackgroundImage(picked));
+            ctx_c.request_repaint();
+        });
+    }
+
+    pub fn start_screen_capture_async(&mut self, ctx: &egui::Context) {
+        if self.capture_in_flight {
+            return;
+        }
+        self.capture_in_flight = true;
+        let initial = initial_capture_rect(self.config.window_region_selector);
+        let tx = self.async_tx.clone();
+        let ctx_c = ctx.clone();
+        self.set_status(
+            ctx,
+            "Position green frame & press Enter or click Capture (Esc cancels)",
+        );
+        std::thread::spawn(move || {
+            let res = tokentool_platform::open_native_region_selector(initial)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(AsyncUiEvent::ScreenCaptured(res));
+            ctx_c.request_repaint();
+        });
+    }
+
+    pub fn switch_locale_async(&mut self, ctx: &egui::Context, code: &str) {
+        let code_owned = code.to_string();
+        let tx = self.async_tx.clone();
+        let ctx_c = ctx.clone();
+        std::thread::spawn(move || {
+            let jimg = discover_installed_jimage();
+            let bundle = I18n::load_for_locale(&code_owned, jimg.as_deref());
+            let _ = tx.send(AsyncUiEvent::LocaleLoaded(code_owned, bundle));
+            ctx_c.request_repaint();
+        });
     }
 
     pub fn ensure_checker_texture(&mut self, ctx: &egui::Context) -> TextureHandle {
@@ -318,7 +506,12 @@ impl TokenToolApp {
         }
     }
 
-    pub fn set_portrait(&mut self, ctx: &egui::Context, img: RgbaImage, suggested_name: Option<&str>) {
+    pub fn set_portrait(
+        &mut self,
+        ctx: &egui::Context,
+        img: RgbaImage,
+        suggested_name: Option<&str>,
+    ) {
         self.portrait_tex = Some(rgba_to_texture(ctx, "active_portrait", &img));
         self.portrait_image = Some(img);
         self.config.composition.portrait_transform = LayerTransform::default();
@@ -347,7 +540,12 @@ impl TokenToolApp {
         }
     }
 
-    pub fn load_file_into_layer(&mut self, ctx: &egui::Context, path: &Path, target: Option<ActiveLayer>) {
+    pub fn load_file_into_layer(
+        &mut self,
+        ctx: &egui::Context,
+        path: &Path,
+        target: Option<ActiveLayer>,
+    ) {
         if path
             .extension()
             .and_then(|e| e.to_str())
@@ -363,7 +561,9 @@ impl TokenToolApp {
             .map(|e| e.eq_ignore_ascii_case("psd"))
             .unwrap_or(false)
         {
-            load_overlay(path).map(|o| o.overlay_rgba).map_err(|e| e.to_string())
+            load_overlay(path)
+                .map(|o| o.overlay_rgba)
+                .map_err(|e| e.to_string())
         } else {
             image::open(path)
                 .map(|i| i.to_rgba8())
@@ -440,17 +640,66 @@ impl TokenToolApp {
         }
     }
 
+    /// Recomputes the 200x200 sidebar preview at capped preview resolution (<= 256px)
+    /// so continuous drags & sliders stay 60 FPS even on 2048x2048 backgrounds.
+    /// Actual exports always use `render_export_token()` at full requested dimensions.
     pub fn recompute_preview_if_dirty(&mut self, ctx: &egui::Context) {
         if !self.preview_dirty {
             return;
         }
         self.preview_dirty = false;
+
+        let mut preview_comp = self.config.composition.clone();
+        let max_side = preview_comp.overlay_width.max(preview_comp.overlay_height);
+        let mut preview_canvas = self.last_canvas_size;
+        if max_side > 256 {
+            let scale = 256.0 / max_side as f64;
+            preview_comp.overlay_width = ((preview_comp.overlay_width as f64) * scale)
+                .round()
+                .max(1.0) as u32;
+            preview_comp.overlay_height = ((preview_comp.overlay_height as f64) * scale)
+                .round()
+                .max(1.0) as u32;
+            preview_comp.portrait_transform.translate_x *= scale;
+            preview_comp.portrait_transform.translate_y *= scale;
+            preview_comp.portrait_transform.scale *= scale;
+            preview_comp.background_transform.translate_x *= scale;
+            preview_comp.background_transform.translate_y *= scale;
+            preview_comp.background_transform.scale *= scale;
+            preview_comp.portrait_effects.blur_radius *= scale as f32;
+            preview_canvas = (
+                ((preview_canvas.0 as f64) * scale).round().max(64.0) as u32,
+                ((preview_canvas.1 as f64) * scale).round().max(64.0) as u32,
+            );
+        } else if !preview_comp.clip_portrait {
+            let cmax = preview_canvas.0.max(preview_canvas.1);
+            if cmax > 384 {
+                let scale = 384.0 / cmax as f64;
+                preview_comp.overlay_width = ((preview_comp.overlay_width as f64) * scale)
+                    .round()
+                    .max(1.0) as u32;
+                preview_comp.overlay_height = ((preview_comp.overlay_height as f64) * scale)
+                    .round()
+                    .max(1.0) as u32;
+                preview_comp.portrait_transform.translate_x *= scale;
+                preview_comp.portrait_transform.translate_y *= scale;
+                preview_comp.portrait_transform.scale *= scale;
+                preview_comp.background_transform.translate_x *= scale;
+                preview_comp.background_transform.translate_y *= scale;
+                preview_comp.background_transform.scale *= scale;
+                preview_canvas = (
+                    ((preview_canvas.0 as f64) * scale).round().max(64.0) as u32,
+                    ((preview_canvas.1 as f64) * scale).round().max(64.0) as u32,
+                );
+            }
+        }
+
         let composed = compose_token(
-            &self.config.composition,
+            &preview_comp,
             self.current_overlay.as_ref(),
             self.background_image.as_ref(),
             self.portrait_image.as_ref(),
-            self.last_canvas_size,
+            preview_canvas,
         );
         self.preview_tex = Some(rgba_to_texture(ctx, "token_preview", &composed));
         self.preview_image = Some(composed);
@@ -482,11 +731,17 @@ impl TokenToolApp {
     }
 
     pub fn save_token_dialog(&mut self, ctx: &egui::Context) {
+        if self.dialog_in_flight {
+            return;
+        }
+        self.dialog_in_flight = true;
+
         let init_dir = self
             .config
             .last_save_file
             .as_deref()
-            .and_then(|p| p.parent());
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf);
         let mut suffix_copy = self.config.save_options.file_name_suffix.clone();
         let suggested = build_output_path(
             Path::new(""),
@@ -507,16 +762,26 @@ impl TokenToolApp {
         } else {
             suggested.to_string_lossy().into_owned()
         };
+        let preferred_fmt = self.config.save_options.token_format;
+        let tx = self.async_tx.clone();
+        let ctx_c = ctx.clone();
 
-        let Some(chosen) = tokentool_platform::pick_save_token(
-            init_dir,
-            &init_name,
-            self.config.save_options.token_format,
-            true,
-        ) else {
-            return;
-        };
+        std::thread::spawn(move || {
+            let chosen = tokentool_platform::pick_save_token(
+                init_dir.as_deref(),
+                &init_name,
+                preferred_fmt,
+                true,
+            );
+            let _ = tx.send(AsyncUiEvent::PickedSaveToken {
+                path: chosen,
+                suffix_snapshot: suffix_copy,
+            });
+            ctx_c.request_repaint();
+        });
+    }
 
+    fn finish_save_token(&mut self, ctx: &egui::Context, chosen: PathBuf, suffix_copy: String) {
         let token_img = self.render_export_token();
         let ext = chosen
             .extension()
@@ -542,7 +807,6 @@ impl TokenToolApp {
             Ok(()) => {
                 if self.config.save_options.use_file_numbering {
                     self.config.save_options.file_name_suffix = suffix_copy;
-                    // Increment numbering on successful save
                     let (_, next) = tokentool_core::format_numbered_stem(
                         &self.config.save_options.token_name,
                         &self.config.save_options.file_name_suffix,
@@ -574,7 +838,8 @@ impl TokenToolApp {
             &mut self.config.save_options.file_name_suffix,
             true,
         );
-        let written = write_image_file(&token_img, self.config.save_options.token_format, &tmp_path).is_ok();
+        let written =
+            write_image_file(&token_img, self.config.save_options.token_format, &tmp_path).is_ok();
         match tokentool_platform::clipboard_copy_token(
             &token_img,
             written.then_some(tmp_path.as_path()),
@@ -585,28 +850,13 @@ impl TokenToolApp {
     }
 
     pub fn paste_from_clipboard(&mut self, ctx: &egui::Context) {
-        match tokentool_platform::clipboard_paste() {
-            Ok(tokentool_platform::ClipboardPayload::Files(files)) => {
-                for f in files {
-                    self.load_file_into_layer(ctx, &f, None);
-                }
-            }
-            Ok(tokentool_platform::ClipboardPayload::Image(img)) => {
-                self.load_image_into_active_layer(ctx, img, None);
-            }
-            Ok(tokentool_platform::ClipboardPayload::ImageFromUrl {
-                image,
-                suggested_name,
-            }) => {
-                self.load_image_into_active_layer(ctx, image, Some(&suggested_name));
-            }
-            Ok(tokentool_platform::ClipboardPayload::Empty) => {
-                self.set_status(ctx, "Clipboard has no image, file, or image URL");
-            }
-            Err(e) => {
-                self.set_status(ctx, format!("Paste failed: {e}"));
-            }
-        }
+        let tx = self.async_tx.clone();
+        let ctx_c = ctx.clone();
+        std::thread::spawn(move || {
+            let res = tokentool_platform::clipboard_paste().map_err(|e| e.to_string());
+            let _ = tx.send(AsyncUiEvent::ClipboardPasted(res));
+            ctx_c.request_repaint();
+        });
     }
 
     pub fn start_token_drag_out(&mut self, ctx: &egui::Context, secondary_drag: bool) {

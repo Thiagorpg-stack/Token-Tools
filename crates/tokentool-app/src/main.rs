@@ -6,6 +6,7 @@ mod sidebar;
 mod state;
 
 use egui::{Key, Modifiers, RichText, ViewportCommand};
+use std::io::Write;
 use std::path::PathBuf;
 use tokentool_assets::i18n::SUPPORTED_LOCALES;
 use tokentool_core::compositor::compose_token_for_export;
@@ -16,10 +17,32 @@ use tokentool_core::{
 
 use crate::manage_overlays::ManageOverlaysState;
 use crate::pdf_viewer::PdfViewerAction;
-use crate::region_selector::RegionSelectorState;
 use crate::state::TokenToolApp;
 
+fn install_panic_log_hook(log_path: PathBuf) {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(parent) = log_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            let bt = std::backtrace::Backtrace::force_capture();
+            let _ = writeln!(f, "\n=== PANIC ===\n{info}\nBacktrace:\n{bt}");
+        }
+        default_hook(info);
+    }));
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let paths = AppPaths::discover(None);
+    let _ = paths.ensure_dirs();
+    let log_file = paths.logs_dir.join("tokentool-rs.log");
+    install_panic_log_hook(log_file);
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -34,7 +57,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return run_cli_render(&args[2..]);
     }
 
-    let paths = AppPaths::discover(None);
     let cfg = tokentool_core::load_config(&paths);
     let win = cfg.window_main;
 
@@ -56,58 +78,65 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 impl eframe::App for TokenToolApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_async_events(ctx);
         self.poll_thumbnail_loader(ctx);
         self.ensure_layer_textures(ctx);
         self.recompute_preview_if_dirty(ctx);
 
-        // Execute deferred screen capture after RegionSelector viewport has hidden
-        if let Some(mut cap) = self.pending_capture.take() {
-            if cap.frames_to_wait > 0 {
-                cap.frames_to_wait -= 1;
-                self.pending_capture = Some(cap);
-                ctx.request_repaint();
-            } else {
-                match tokentool_platform::capture_screen_rect(cap.x, cap.y, cap.width, cap.height) {
-                    Ok(img) => {
-                        self.load_image_into_active_layer(ctx, img, None);
-                        self.set_status(ctx, "Captured screen region");
-                    }
-                    Err(e) => {
-                        self.set_status(ctx, format!("Screen capture failed: {e}"));
-                    }
-                }
-            }
-        }
-
         // Global keyboard shortcuts (Ctrl/Cmd + O/M/S/R/C/V/P/B)
-        if !ctx.wants_keyboard_input() {
+        // Extract shortcut inside `input_mut` and dispatch OUTSIDE so the egui Context
+        // write lock is never held while invoking app actions.
+        enum ShortcutAction {
+            OpenPdf,
+            ManageOverlays,
+            SaveAs,
+            CaptureScreen,
+            Copy,
+            Paste,
+            LayerPortrait,
+            LayerBackground,
+        }
+        let shortcut = if !ctx.wants_keyboard_input() {
             ctx.input_mut(|i| {
                 if i.consume_key(Modifiers::COMMAND, Key::O) {
-                    if let Some(p) =
-                        tokentool_platform::pick_open_pdf(self.config.pdf.last_pdf_dir.as_deref())
-                    {
-                        self.open_pdf_file(ctx, &p);
-                    }
+                    Some(ShortcutAction::OpenPdf)
                 } else if i.consume_key(Modifiers::COMMAND, Key::M) {
+                    Some(ShortcutAction::ManageOverlays)
+                } else if i.consume_key(Modifiers::COMMAND, Key::S) {
+                    Some(ShortcutAction::SaveAs)
+                } else if i.consume_key(Modifiers::COMMAND, Key::R) {
+                    Some(ShortcutAction::CaptureScreen)
+                } else if i.consume_key(Modifiers::COMMAND, Key::C) {
+                    Some(ShortcutAction::Copy)
+                } else if i.consume_key(Modifiers::COMMAND, Key::V) {
+                    Some(ShortcutAction::Paste)
+                } else if i.consume_key(Modifiers::COMMAND, Key::P) {
+                    Some(ShortcutAction::LayerPortrait)
+                } else if i.consume_key(Modifiers::COMMAND, Key::B) {
+                    Some(ShortcutAction::LayerBackground)
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        if let Some(act) = shortcut {
+            match act {
+                ShortcutAction::OpenPdf => self.open_pdf_dialog_async(ctx),
+                ShortcutAction::ManageOverlays => {
                     self.manage_overlays = Some(ManageOverlaysState::new(
                         self.paths.overlays_dir.clone(),
                         self.paths.thumbs_cache_dir.clone(),
                     ));
-                } else if i.consume_key(Modifiers::COMMAND, Key::S) {
-                    self.save_token_dialog(ctx);
-                } else if i.consume_key(Modifiers::COMMAND, Key::R) {
-                    self.region_selector =
-                        Some(RegionSelectorState::new(self.config.window_region_selector));
-                } else if i.consume_key(Modifiers::COMMAND, Key::C) {
-                    self.copy_token_to_clipboard(ctx);
-                } else if i.consume_key(Modifiers::COMMAND, Key::V) {
-                    self.paste_from_clipboard(ctx);
-                } else if i.consume_key(Modifiers::COMMAND, Key::P) {
-                    self.active_layer = ActiveLayer::Portrait;
-                } else if i.consume_key(Modifiers::COMMAND, Key::B) {
-                    self.active_layer = ActiveLayer::Background;
                 }
-            });
+                ShortcutAction::SaveAs => self.save_token_dialog(ctx),
+                ShortcutAction::CaptureScreen => self.start_screen_capture_async(ctx),
+                ShortcutAction::Copy => self.copy_token_to_clipboard(ctx),
+                ShortcutAction::Paste => self.paste_from_clipboard(ctx),
+                ShortcutAction::LayerPortrait => self.active_layer = ActiveLayer::Portrait,
+                ShortcutAction::LayerBackground => self.active_layer = ActiveLayer::Background,
+            }
         }
 
         // Top Menu Bar
@@ -115,18 +144,17 @@ impl eframe::App for TokenToolApp {
             egui::menu::bar(ui, |ui| {
                 ui.menu_button(self.i18n.menu("menu.title.file"), |ui| {
                     if ui
-                        .button(format!(
-                            "{}  (Ctrl+O)",
-                            self.i18n.menu("menu.title.file.open.pdf")
-                        ))
+                        .add_enabled(
+                            !self.dialog_in_flight,
+                            egui::Button::new(format!(
+                                "{}  (Ctrl+O)",
+                                self.i18n.menu("menu.title.file.open.pdf")
+                            )),
+                        )
                         .clicked()
                     {
                         ui.close_menu();
-                        if let Some(p) = tokentool_platform::pick_open_pdf(
-                            self.config.pdf.last_pdf_dir.as_deref(),
-                        ) {
-                            self.open_pdf_file(ctx, &p);
-                        }
+                        self.open_pdf_dialog_async(ctx);
                     }
                     if ui
                         .button(format!(
@@ -142,10 +170,13 @@ impl eframe::App for TokenToolApp {
                         ));
                     }
                     if ui
-                        .button(format!(
-                            "{}  (Ctrl+S)",
-                            self.i18n.menu("menu.title.file.save.as")
-                        ))
+                        .add_enabled(
+                            !self.dialog_in_flight,
+                            egui::Button::new(format!(
+                                "{}  (Ctrl+S)",
+                                self.i18n.menu("menu.title.file.save.as")
+                            )),
+                        )
                         .clicked()
                     {
                         ui.close_menu();
@@ -160,15 +191,17 @@ impl eframe::App for TokenToolApp {
 
                 ui.menu_button(self.i18n.menu("menu.title.edit"), |ui| {
                     if ui
-                        .button(format!(
-                            "{}  (Ctrl+R)",
-                            self.i18n.menu("menu.title.edit.capture.screen")
-                        ))
+                        .add_enabled(
+                            !self.capture_in_flight,
+                            egui::Button::new(format!(
+                                "{}  (Ctrl+R)",
+                                self.i18n.menu("menu.title.edit.capture.screen")
+                            )),
+                        )
                         .clicked()
                     {
                         ui.close_menu();
-                        self.region_selector =
-                            Some(RegionSelectorState::new(self.config.window_region_selector));
+                        self.start_screen_capture_async(ctx);
                     }
                     ui.separator();
                     if ui
@@ -195,14 +228,11 @@ impl eframe::App for TokenToolApp {
 
                 ui.menu_button(self.i18n.menu("menu.title.help"), |ui| {
                     ui.menu_button("Language", |ui| {
-                        let jimg = tokentool_assets::discover_installed_jimage();
                         for &(code, label) in SUPPORTED_LOCALES {
                             let selected = self.config.locale == code;
                             if ui.selectable_label(selected, label).clicked() {
-                                self.config.locale = code.to_string();
-                                self.i18n =
-                                    tokentool_assets::I18n::load_for_locale(code, jimg.as_deref());
                                 ui.close_menu();
+                                self.switch_locale_async(ctx, code);
                             }
                         }
                     });
@@ -219,7 +249,7 @@ impl eframe::App for TokenToolApp {
 
                 // Subtle right-aligned status toast
                 if let Some((ref msg, until)) = self.status_msg {
-                    if ctx.input(|i| i.time) < until {
+                    if std::time::Instant::now() < until {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(RichText::new(msg).small().color(egui::Color32::LIGHT_GREEN));
                         });
@@ -247,9 +277,10 @@ impl eframe::App for TokenToolApp {
                 canvas::draw_composite_canvas(self, ui);
             });
 
-        // Secondary OS Viewports: Manage Overlays, PDF Viewer, Region Selector
+        // Single-context in-app windows: Manage Overlays & PDF Viewer
+        // (avoids eframe glow WGL multi-viewport freezes/crashes on Windows dual-GPU setups)
         if let Some(mut mgr) = self.manage_overlays.take() {
-            let closed = mgr.show(ctx);
+            let closed = mgr.show(ctx, &self.overlay_thumbs);
             if closed {
                 if mgr.modified {
                     self.refresh_overlay_tree(ctx);
@@ -282,19 +313,6 @@ impl eframe::App for TokenToolApp {
             }
         }
 
-        if let Some(mut reg) = self.region_selector.take() {
-            let closed = reg.show(ctx);
-            if closed {
-                if let Some((pending, geom)) = reg.captured_rect.take() {
-                    self.config.window_region_selector = Some(geom);
-                    self.pending_capture = Some(pending);
-                    ctx.request_repaint();
-                }
-            } else {
-                self.region_selector = Some(reg);
-            }
-        }
-
         // Modals: Credits & Reset Confirmation
         if self.show_credits {
             egui::Window::new(self.i18n.get("Credits.stage.title"))
@@ -312,7 +330,10 @@ impl eframe::App for TokenToolApp {
                     ui.label("Erin McClellan - Overlay Art");
                     ui.label("Adrian Walton - Overlay Art");
                     ui.add_space(8.0);
-                    ui.label(RichText::new(format!("Version {} (Rust)", env!("CARGO_PKG_VERSION"))).strong());
+                    ui.label(
+                        RichText::new(format!("Version {} (Rust)", env!("CARGO_PKG_VERSION")))
+                            .strong(),
+                    );
                     if ui.link("www.rptools.net").clicked() {
                         tokentool_platform::open_url(RPTOOLS_URL);
                     }
