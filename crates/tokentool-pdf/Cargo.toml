@@ -11,4 +11,5 @@ pdfium-render.workspace = true
 md-5.workspace = true
 hex.workspace = true
 thiserror.workspace = true
+serde.workspace = true
 flate2 = "1"

@@ -6,7 +6,7 @@ use std::path::Path;
 use tokentool_core::compositor::compute_fit_size;
 use tokentool_core::{
     canvas_offset_to_portrait_pixel, fill_mask_polygon, magic_wand_mask, paint_mask_stroke,
-    ActiveLayer, LayerTransform,
+    ActiveLayer, LayerTransform, SmartFrameFocus,
 };
 
 /// Render the left interactive compositing workspace:
@@ -535,6 +535,13 @@ fn draw_canvas_toolbar(app: &mut TokenToolApp, ui: &mut Ui) {
                 if ui.small_button("Fill").on_hover_text("Scale layer to fill frame").clicked() {
                     app.fit_active_layer(true);
                 }
+                if ui
+                    .small_button("Smart Frame")
+                    .on_hover_text("Auto-detect character head & shoulders and center cleanly in token ring")
+                    .clicked()
+                {
+                    app.run_smart_auto_frame(ui.ctx(), SmartFrameFocus::PortraitHead);
+                }
                 if ui.small_button("1:1").on_hover_text("Reset layer to 100% scale & center").clicked() {
                     app.push_undo_snapshot();
                     *app.active_transform_mut() = LayerTransform::default();
@@ -595,6 +602,13 @@ fn draw_canvas_toolbar(app: &mut TokenToolApp, ui: &mut Ui) {
                     .clicked()
                 {
                     app.run_auto_corner_bg_remove(ui.ctx());
+                }
+                if ui
+                    .add_enabled(!app.ai_bg_busy, egui::Button::new("AI Cutout").small())
+                    .on_hover_text("Smart foreground segmentation (handles gradient & textured backgrounds, or local ONNX model if installed)")
+                    .clicked()
+                {
+                    app.run_smart_ai_bg_remove(ui.ctx());
                 }
             });
 

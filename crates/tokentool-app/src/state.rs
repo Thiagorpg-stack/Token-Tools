@@ -1,5 +1,5 @@
 use egui::{ColorImage, TextureHandle, TextureOptions};
-use image::RgbaImage;
+use image::{GrayImage, RgbaImage};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -12,18 +12,23 @@ use tokentool_core::naming::build_output_path;
 use tokentool_core::{
     apply_erase_mask, apply_overlay_tint, auto_corner_remove_bg, compose_foundry_dynamic_subject,
     compose_portrait_with_background, compose_token_for_export_with_masks,
-    compose_token_with_masks, encode_image_bytes_with_quality, export_swarm_variants,
-    is_supported_overlay_path, load_config, load_overlay, load_style_preset, save_config,
-    save_style_preset, write_image_file_with_quality, write_rptok_file, ActiveLayer, AppConfig,
+    compose_token_with_masks, detect_ai_bg_status, encode_image_bytes_with_quality,
+    export_swarm_variants, is_supported_overlay_path, load_config, load_overlay,
+    load_style_preset, save_config, save_style_preset, smart_ai_remove_bg, smart_auto_frame,
+    write_image_file_with_quality, write_rptok_file, ActiveLayer, AiBgBackendStatus, AppConfig,
     AppPaths, LayerTransform, LoadedOverlay, OutputImageFormat, OverlayThumbCache, PortraitMasks,
-    StylePreset, TokenComposition, WindowGeometry,
+    SmartFrameFocus, StylePreset, TokenComposition, WindowGeometry, DEFAULT_ONNX_MODEL_FILENAME,
+    DEFAULT_ONNX_MODEL_URL,
 };
 use tokentool_platform::{CaptureRect, ClipboardPayload};
 use walkdir::WalkDir;
 
+use crate::anim_ui::AnimStudioState;
 use crate::batch_factory::BatchFactoryState;
+use crate::frame_studio_ui::FrameStudioState;
 use crate::manage_overlays::ManageOverlaysState;
 use crate::pdf_viewer::PdfViewerState;
+use crate::print_sheet_ui::PrintSheetState;
 use crate::region_selector::initial_capture_rect;
 
 const MAX_UNDO_HISTORY: usize = 40;
@@ -105,6 +110,11 @@ pub enum AsyncUiEvent {
     ClipboardPasted(Result<ClipboardPayload, String>),
     ScreenCaptured(Result<Option<(RgbaImage, CaptureRect)>, String>),
     LocaleLoaded(String, I18n),
+    AiBgRemoved {
+        mask: GrayImage,
+        backend: String,
+    },
+    AiModelDownloaded(Result<(u64, PathBuf), String>),
 }
 
 pub struct TokenToolApp {
@@ -171,8 +181,16 @@ pub struct TokenToolApp {
     pub manage_overlays: Option<ManageOverlaysState>,
     pub pdf_viewer: Option<PdfViewerState>,
     pub batch_factory: Option<BatchFactoryState>,
+    pub frame_studio: Option<FrameStudioState>,
+    pub print_sheet: Option<PrintSheetState>,
+    pub anim_studio: Option<AnimStudioState>,
     pub show_credits: bool,
     pub show_reset_confirm: bool,
+
+    // AI / Smart Cutout status & tuning
+    pub ai_bg_sensitivity: f32,
+    pub ai_bg_busy: bool,
+    pub ai_backend_status: AiBgBackendStatus,
 
     // UI status message (uses std::time::Instant to avoid ever nesting egui Context locks)
     pub status_msg: Option<(String, std::time::Instant)>,
@@ -240,6 +258,7 @@ impl TokenToolApp {
             .or_else(|| Some(default_demo_overlay(&paths.overlays_dir)));
 
         let overlay_tree = scan_overlay_tree(&paths.overlays_dir);
+        let ai_backend_status = detect_ai_bg_status(&paths.ai_models_dir());
         let (async_tx, async_rx) = mpsc::channel();
 
         let mut app = Self {
@@ -292,8 +311,14 @@ impl TokenToolApp {
             manage_overlays: None,
             pdf_viewer: None,
             batch_factory: None,
+            frame_studio: None,
+            print_sheet: None,
+            anim_studio: None,
             show_credits: false,
             show_reset_confirm: false,
+            ai_bg_sensitivity: 0.50,
+            ai_bg_busy: false,
+            ai_backend_status,
             status_msg: None,
         };
 
@@ -394,6 +419,112 @@ impl TokenToolApp {
         self.portrait_display_dirty = true;
         self.preview_dirty = true;
         self.set_status(ctx, "Auto-removed portrait background (Ctrl+Z to undo)");
+    }
+
+    pub fn run_smart_ai_bg_remove(&mut self, ctx: &egui::Context) {
+        if self.ai_bg_busy {
+            return;
+        }
+        let Some(port) = self.portrait_image.clone() else {
+            self.set_status(ctx, "No portrait image loaded");
+            return;
+        };
+        self.ai_bg_busy = true;
+        let ai_dir = self.paths.ai_models_dir();
+        let sens = self.ai_bg_sensitivity;
+        let tx = self.async_tx.clone();
+        let ctx_c = ctx.clone();
+        self.set_status(ctx, "Running Smart AI background cutout...");
+        std::thread::spawn(move || {
+            let (mask, backend) = smart_ai_remove_bg(&port, Some(&ai_dir), sens);
+            let _ = tx.send(AsyncUiEvent::AiBgRemoved { mask, backend });
+            ctx_c.request_repaint();
+        });
+    }
+
+    pub fn download_u2netp_model_async(&mut self, ctx: &egui::Context) {
+        if self.ai_bg_busy {
+            return;
+        }
+        self.ai_bg_busy = true;
+        let dest = self.paths.ai_models_dir().join(DEFAULT_ONNX_MODEL_FILENAME);
+        let tx = self.async_tx.clone();
+        let ctx_c = ctx.clone();
+        self.set_status(ctx, "Downloading U2NetP ONNX model (~4.7 MB)...");
+        std::thread::spawn(move || {
+            let res = tokentool_platform::download_file_to(DEFAULT_ONNX_MODEL_URL, &dest)
+                .map(|bytes| (bytes, dest));
+            let _ = tx.send(AsyncUiEvent::AiModelDownloaded(res));
+            ctx_c.request_repaint();
+        });
+    }
+
+    pub fn run_smart_auto_frame(&mut self, ctx: &egui::Context, focus: SmartFrameFocus) {
+        let Some(ref port) = self.portrait_image else {
+            self.set_status(ctx, "No portrait image loaded");
+            return;
+        };
+        let fw = self.config.composition.overlay_width.max(1);
+        let fh = self.config.composition.overlay_height.max(1);
+        let res = smart_auto_frame(port, self.portrait_masks.erase_mask.as_ref(), fw, fh, focus);
+        self.push_undo_snapshot();
+        self.active_layer = ActiveLayer::Portrait;
+        self.config.composition.portrait_transform = res.transform;
+        self.preview_dirty = true;
+        self.set_status(ctx, "Smart-framed portrait head & shoulders (Ctrl+Z to undo)");
+    }
+
+    pub fn open_frame_studio(&mut self) {
+        if self.frame_studio.is_none() {
+            self.frame_studio = Some(FrameStudioState::new());
+        }
+    }
+
+    pub fn open_print_sheet(&mut self) {
+        if self.print_sheet.is_none() {
+            let init_dir = self
+                .config
+                .last_save_file
+                .as_deref()
+                .and_then(|p| p.parent())
+                .map(PathBuf::from);
+            let mut ps = PrintSheetState::new(init_dir);
+            let token_img = self.render_export_token();
+            ps.add_token(self.config.save_options.token_name.clone(), token_img, 1);
+            self.print_sheet = Some(ps);
+        }
+    }
+
+    pub fn open_anim_studio(&mut self) {
+        if self.anim_studio.is_none() {
+            let init_dir = self
+                .config
+                .last_save_file
+                .as_deref()
+                .and_then(|p| p.parent())
+                .map(PathBuf::from);
+            self.anim_studio = Some(AnimStudioState::new(init_dir));
+        }
+    }
+
+    pub fn apply_procedural_overlay(
+        &mut self,
+        ctx: &egui::Context,
+        overlay: LoadedOverlay,
+        saved_path: Option<PathBuf>,
+    ) {
+        self.push_undo_snapshot();
+        self.current_overlay = Some(overlay);
+        self.config.composition.overlay_path = saved_path.clone();
+        self.overlay_tex = None;
+        self.overlay_tint_dirty = true;
+        self.preview_dirty = true;
+        if let Some(p) = saved_path {
+            self.refresh_overlay_tree(ctx);
+            self.set_status(ctx, format!("Saved & applied overlay {}", p.display()));
+        } else {
+            self.set_status(ctx, "Applied procedural frame to canvas");
+        }
     }
 
     pub fn fit_active_layer(&mut self, fill: bool) {
@@ -553,6 +684,33 @@ impl TokenToolApp {
                     self.config.locale = code;
                     self.i18n = bundle;
                     self.set_status(ctx, "Language updated");
+                }
+                AsyncUiEvent::AiBgRemoved { mask, backend } => {
+                    self.ai_bg_busy = false;
+                    self.push_undo_snapshot();
+                    self.portrait_masks.erase_mask = Some(mask);
+                    self.portrait_display_dirty = true;
+                    self.preview_dirty = true;
+                    self.set_status(
+                        ctx,
+                        format!("Smart BG removed via {backend} (Ctrl+Z to undo)"),
+                    );
+                }
+                AsyncUiEvent::AiModelDownloaded(res) => {
+                    self.ai_bg_busy = false;
+                    self.ai_backend_status = detect_ai_bg_status(&self.paths.ai_models_dir());
+                    match res {
+                        Ok((bytes, path)) => {
+                            let mb = bytes as f64 / (1024.0 * 1024.0);
+                            self.set_status(
+                                ctx,
+                                format!("Downloaded AI model ({mb:.1} MB) -> {}", path.display()),
+                            );
+                        }
+                        Err(e) => {
+                            self.set_status(ctx, format!("AI model download failed: {e}"));
+                        }
+                    }
                 }
             }
         }

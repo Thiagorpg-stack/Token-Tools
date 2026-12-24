@@ -359,7 +359,7 @@ fn draw_save_options(app: &mut TokenToolApp, ui: &mut Ui) {
 
                     ui.separator();
 
-                    // Foundry Dynamic Token Ring + Batch Factory shortcuts
+                    // Foundry Dynamic Token Ring + Batch Factory + Print Sheet + Animator shortcuts
                     ui.horizontal_wrapped(|ui| {
                         if ui
                             .add_enabled(
@@ -375,6 +375,20 @@ fn draw_save_options(app: &mut TokenToolApp, ui: &mut Ui) {
                         }
                         if ui.button("Batch Factory...").clicked() {
                             app.open_batch_factory();
+                        }
+                        if ui
+                            .button("Print Sheet / Standees...")
+                            .on_hover_text("Export 300 DPI printable A4/Letter token sheets & folded paper standees (Ctrl+Shift+P)")
+                            .clicked()
+                        {
+                            app.open_print_sheet();
+                        }
+                        if ui
+                            .button("Animate (WebP/GIF)...")
+                            .on_hover_text("Create spinning, pulsing, shimmering, or animated GIF tokens (Ctrl+Shift+A)")
+                            .clicked()
+                        {
+                            app.open_anim_studio();
                         }
                     });
 
@@ -574,6 +588,13 @@ fn draw_portrait_options(app: &mut TokenToolApp, ui: &mut Ui) {
                         {
                             app.run_auto_corner_bg_remove(ui.ctx());
                         }
+                        if ui
+                            .add_enabled(!app.ai_bg_busy, egui::Button::new("Smart AI Cutout"))
+                            .on_hover_text("Perceptual foreground segmentation (or installed local ONNX model)")
+                            .clicked()
+                        {
+                            app.run_smart_ai_bg_remove(ui.ctx());
+                        }
                         if app.portrait_masks.has_erase() || app.portrait_masks.has_popout() {
                             if ui.button("Clear Masks").clicked() {
                                 app.push_undo_snapshot();
@@ -581,6 +602,44 @@ fn draw_portrait_options(app: &mut TokenToolApp, ui: &mut Ui) {
                                 app.portrait_display_dirty = true;
                                 app.preview_dirty = true;
                             }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Cutout:");
+                        ui.add(
+                            egui::Slider::new(&mut app.ai_bg_sensitivity, 0.15..=0.85)
+                                .fixed_decimals(2),
+                        );
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(app.ai_backend_status.active_backend_label())
+                                .small()
+                                .weak(),
+                        );
+                        if app.ai_backend_status.installed_model.is_none()
+                            && ui
+                                .add_enabled(
+                                    !app.ai_bg_busy,
+                                    egui::Button::new("Get U2NetP ONNX").small(),
+                                )
+                                .on_hover_text("Download optional open-weight u2netp.onnx (~4.7 MB) into ~/.tokentool-rptools/ai/")
+                                .clicked()
+                        {
+                            app.download_u2netp_model_async(ui.ctx());
+                        }
+                    });
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Smart Frame:");
+                        if ui.small_button("Head").clicked() {
+                            app.run_smart_auto_frame(ui.ctx(), tokentool_core::SmartFrameFocus::PortraitHead);
+                        }
+                        if ui.small_button("Bust").clicked() {
+                            app.run_smart_auto_frame(ui.ctx(), tokentool_core::SmartFrameFocus::UpperBody);
+                        }
+                        if ui.small_button("Full").clicked() {
+                            app.run_smart_auto_frame(ui.ctx(), tokentool_core::SmartFrameFocus::FullSubject);
                         }
                     });
 
@@ -707,15 +766,22 @@ fn draw_overlay_options(app: &mut TokenToolApp, ui: &mut Ui) {
                 );
             }
 
-            // Instant search filter bar
+            // Instant search filter bar + Procedural Frame Studio shortcut
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut app.overlay_search)
                         .hint_text("Search overlays...")
-                        .desired_width((ui.available_width() - 28.0).max(100.0)),
+                        .desired_width((ui.available_width() - 96.0).max(80.0)),
                 );
                 if !app.overlay_search.is_empty() && ui.small_button("X").clicked() {
                     app.overlay_search.clear();
+                }
+                if ui
+                    .small_button("+ Frame Studio")
+                    .on_hover_text("Create custom Circle/Hex/Shield/Neon/Metallic frames & save .psd (Ctrl+Shift+F)")
+                    .clicked()
+                {
+                    app.open_frame_studio();
                 }
             });
 

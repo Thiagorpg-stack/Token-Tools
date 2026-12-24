@@ -1,7 +1,10 @@
+mod anim_ui;
 mod batch_factory;
 mod canvas;
+mod frame_studio_ui;
 mod manage_overlays;
 mod pdf_viewer;
+mod print_sheet_ui;
 mod region_selector;
 mod sidebar;
 mod state;
@@ -12,12 +15,16 @@ use std::path::PathBuf;
 use tokentool_assets::i18n::SUPPORTED_LOCALES;
 use tokentool_core::{
     auto_corner_remove_bg, compose_foundry_dynamic_subject, compose_token_for_export_with_masks,
-    load_overlay, run_batch_export, write_image_file_with_quality, write_rptok_file, ActiveLayer,
-    AppPaths, BatchInputItem, BatchOutputTarget, LayerTransform, OutputImageFormat, PortraitMasks,
+    load_overlay, render_animation_frames, run_batch_export, smart_ai_remove_bg, smart_auto_frame,
+    write_animated_token_file, write_image_file_with_quality, write_rptok_file, ActiveLayer,
+    AnimatedOutputFormat, AppPaths, BatchInputItem, BatchOutputTarget, LayerTransform,
+    OutputImageFormat, PortraitMasks, SmartFrameFocus, TokenAnimationEffect, TokenAnimationSpec,
     TokenComposition, WindowGeometry, RPTOOLS_URL,
 };
+use tokentool_pdf::{export_printable_pdf, PaperSize, PrintLayoutMode, PrintSheetConfig, PrintSheetItem};
 use walkdir::WalkDir;
 
+use crate::frame_studio_ui::FrameStudioAction;
 use crate::manage_overlays::ManageOverlaysState;
 use crate::pdf_viewer::PdfViewerAction;
 use crate::state::TokenToolApp;
@@ -54,14 +61,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     // Optional headless CLI subcommands:
-    //   tokentool render --portrait <p> --overlay <o> --out <out> [--size 256] [--tint r,g,b,a] [--badge 1] [--auto-bg] [--foundry-ring]
-    //   tokentool batch  --input <dir> --overlay <o> --out <dir|file.zip> [--size 256] [--format webp] [--tint r,g,b,a]
+    //   tokentool render  --portrait <p> --overlay <o> --out <out> [--size 256] [--tint r,g,b,a] [--badge 1] [--auto-bg] [--smart-bg] [--smart-frame] [--foundry-ring]
+    //   tokentool batch   --input <dir> --overlay <o> --out <dir|file.zip> [--size 256] [--format webp] [--tint r,g,b,a] [--smart-frame]
+    //   tokentool print   --input <file|dir> --out <sheet.pdf> [--mode tokens|standees] [--paper a4|letter] [--size-mm 25.4] [--copies 1] [--silhouette-back]
+    //   tokentool animate --portrait <p> --overlay <o> --effect spin|pulse|shimmer|float|hue [--frames 24] [--fps 16] [--size 256] --out <token.webp|token.gif>
     let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(String::as_str) == Some("render") {
-        return run_cli_render(&args[2..]);
-    }
-    if args.get(1).map(String::as_str) == Some("batch") {
-        return run_cli_batch(&args[2..]);
+    match args.get(1).map(String::as_str) {
+        Some("render") => return run_cli_render(&args[2..]),
+        Some("batch") => return run_cli_batch(&args[2..]),
+        Some("print") => return run_cli_print(&args[2..]),
+        Some("animate") => return run_cli_animate(&args[2..]),
+        _ => {}
     }
 
     let cfg = tokentool_core::load_config(&paths);
@@ -96,6 +106,9 @@ impl eframe::App for TokenToolApp {
             OpenPdf,
             ManageOverlays,
             BatchFactory,
+            FrameStudio,
+            PrintSheet,
+            AnimStudio,
             SaveAs,
             CaptureScreen,
             Copy,
@@ -115,6 +128,12 @@ impl eframe::App for TokenToolApp {
                     Some(ShortcutAction::Undo)
                 } else if i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::B) {
                     Some(ShortcutAction::BatchFactory)
+                } else if i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::F) {
+                    Some(ShortcutAction::FrameStudio)
+                } else if i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::P) {
+                    Some(ShortcutAction::PrintSheet)
+                } else if i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::A) {
+                    Some(ShortcutAction::AnimStudio)
                 } else if i.consume_key(Modifiers::COMMAND, Key::O) {
                     Some(ShortcutAction::OpenPdf)
                 } else if i.consume_key(Modifiers::COMMAND, Key::M) {
@@ -148,6 +167,9 @@ impl eframe::App for TokenToolApp {
                     ));
                 }
                 ShortcutAction::BatchFactory => self.open_batch_factory(),
+                ShortcutAction::FrameStudio => self.open_frame_studio(),
+                ShortcutAction::PrintSheet => self.open_print_sheet(),
+                ShortcutAction::AnimStudio => self.open_anim_studio(),
                 ShortcutAction::SaveAs => self.save_token_dialog(ctx),
                 ShortcutAction::CaptureScreen => self.start_screen_capture_async(ctx),
                 ShortcutAction::Copy => self.copy_token_to_clipboard(ctx),
@@ -192,6 +214,18 @@ impl eframe::App for TokenToolApp {
                     if ui.button("Batch Token Factory...  (Ctrl+Shift+B)").clicked() {
                         ui.close_menu();
                         self.open_batch_factory();
+                    }
+                    if ui.button("Procedural Frame Studio...  (Ctrl+Shift+F)").clicked() {
+                        ui.close_menu();
+                        self.open_frame_studio();
+                    }
+                    if ui.button("Print Token Sheet / Standees...  (Ctrl+Shift+P)").clicked() {
+                        ui.close_menu();
+                        self.open_print_sheet();
+                    }
+                    if ui.button("Animated Token Studio...  (Ctrl+Shift+A)").clicked() {
+                        ui.close_menu();
+                        self.open_anim_studio();
                     }
                     ui.separator();
                     if ui
@@ -382,6 +416,50 @@ impl eframe::App for TokenToolApp {
             }
         }
 
+        if let Some(mut fs) = self.frame_studio.take() {
+            let chk = self.ensure_checker_texture(ctx);
+            let custom_dir = self.paths.custom_overlays_dir();
+            let act = fs.show(ctx, &custom_dir, Some(&chk));
+            if let Some(act) = act {
+                match act {
+                    FrameStudioAction::ApplyOverlay(ov) => {
+                        self.apply_procedural_overlay(ctx, ov, None);
+                    }
+                    FrameStudioAction::SavedOverlay { path, overlay } => {
+                        self.apply_procedural_overlay(ctx, overlay, Some(path));
+                    }
+                }
+            }
+            if fs.open {
+                self.frame_studio = Some(fs);
+            }
+        }
+
+        if let Some(mut ps) = self.print_sheet.take() {
+            let cur_img = self.preview_image.as_ref();
+            let still_open = ps.show(ctx, &self.config.save_options.token_name, cur_img);
+            if still_open {
+                self.print_sheet = Some(ps);
+            }
+        }
+
+        if let Some(mut anim) = self.anim_studio.take() {
+            let chk = self.ensure_checker_texture(ctx);
+            let still_open = anim.show(
+                ctx,
+                &self.config.composition,
+                self.current_overlay.as_ref(),
+                self.background_image.as_ref(),
+                self.portrait_image.as_ref(),
+                Some(&self.portrait_masks),
+                &self.config.save_options.token_name,
+                Some(&chk),
+            );
+            if still_open {
+                self.anim_studio = Some(anim);
+            }
+        }
+
         // Modals: Credits & Reset Confirmation
         if self.show_credits {
             egui::Window::new(self.i18n.get("Credits.stage.title"))
@@ -470,6 +548,8 @@ fn run_cli_render(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut overlay_path: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut auto_bg = false;
+    let mut smart_bg = false;
+    let mut smart_frame = false;
     let mut foundry_ring = false;
     let mut comp = TokenComposition::default();
     comp.portrait_transform = LayerTransform::default();
@@ -528,6 +608,8 @@ fn run_cli_render(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--grayscale" => comp.portrait_effects.grayscale = true,
             "--flip-x" => comp.portrait_transform.flip_x = true,
             "--auto-bg" => auto_bg = true,
+            "--smart-bg" => smart_bg = true,
+            "--smart-frame" => smart_frame = true,
             "--foundry-ring" => foundry_ring = true,
             "--base" => comp.overlay_use_as_base = true,
             "--unclipped" => comp.clip_portrait = false,
@@ -551,9 +633,28 @@ fn run_cli_render(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let mut masks = PortraitMasks::default();
-    if auto_bg {
+    if smart_bg {
+        if let Some(ref p) = portrait {
+            let ai_dir = AppPaths::discover(None).ai_models_dir();
+            let (mask, backend) = smart_ai_remove_bg(p, Some(&ai_dir), 0.50);
+            println!("Background removed via {backend}");
+            masks.erase_mask = Some(mask);
+        }
+    } else if auto_bg {
         if let Some(ref p) = portrait {
             masks.erase_mask = Some(auto_corner_remove_bg(p, 18.0, 1.5));
+        }
+    }
+    if smart_frame {
+        if let Some(ref p) = portrait {
+            let res = smart_auto_frame(
+                p,
+                masks.erase_mask.as_ref(),
+                comp.overlay_width,
+                comp.overlay_height,
+                SmartFrameFocus::PortraitHead,
+            );
+            comp.portrait_transform = res.transform;
         }
     }
 
@@ -596,6 +697,7 @@ fn run_cli_batch(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut out_path: Option<PathBuf> = None;
     let mut format = OutputImageFormat::Webp;
     let mut fill = true;
+    let mut smart_frame = false;
     let mut comp = TokenComposition::default();
 
     let mut i = 0;
@@ -633,6 +735,7 @@ fn run_cli_batch(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             "--fit" => fill = false,
+            "--smart-frame" => smart_frame = true,
             _ => {}
         }
         i += 1;
@@ -653,13 +756,24 @@ fn run_cli_batch(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
         if let Ok(img) = image::open(p) {
             let rgba = img.to_rgba8();
-            let tf = LayerTransform::fit_to_frame(
-                rgba.width(),
-                rgba.height(),
-                comp.overlay_width,
-                comp.overlay_height,
-                fill,
-            );
+            let tf = if smart_frame {
+                smart_auto_frame(
+                    &rgba,
+                    None,
+                    comp.overlay_width,
+                    comp.overlay_height,
+                    SmartFrameFocus::PortraitHead,
+                )
+                .transform
+            } else {
+                LayerTransform::fit_to_frame(
+                    rgba.width(),
+                    rgba.height(),
+                    comp.overlay_width,
+                    comp.overlay_height,
+                    fill,
+                )
+            };
             let name = p
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -686,5 +800,220 @@ fn run_cli_batch(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     let count = run_batch_export(&items, &comp, overlay.as_ref(), None, format, &target)?;
     println!("Batch exported {count} token(s) to {}", out.display());
+    Ok(())
+}
+
+fn run_cli_print(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut input_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut copies: u32 = 1;
+    let mut cfg = PrintSheetConfig::default();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--input" => {
+                i += 1;
+                input_path = args.get(i).map(PathBuf::from);
+            }
+            "--out" => {
+                i += 1;
+                out_path = args.get(i).map(PathBuf::from);
+            }
+            "--mode" => {
+                i += 1;
+                if let Some(m) = args.get(i) {
+                    cfg.mode = if m.eq_ignore_ascii_case("standees") || m.eq_ignore_ascii_case("standee") {
+                        PrintLayoutMode::PaperStandees
+                    } else {
+                        PrintLayoutMode::FlatTokens
+                    };
+                }
+            }
+            "--paper" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    cfg.paper = if p.eq_ignore_ascii_case("letter") {
+                        PaperSize::UsLetter
+                    } else {
+                        PaperSize::A4
+                    };
+                }
+            }
+            "--landscape" => cfg.landscape = true,
+            "--size-mm" => {
+                i += 1;
+                if let Some(mm) = args.get(i).and_then(|s| s.parse::<f32>().ok()) {
+                    cfg.default_size_mm = mm;
+                }
+            }
+            "--copies" => {
+                i += 1;
+                if let Some(c) = args.get(i).and_then(|s| s.parse::<u32>().ok()) {
+                    copies = c.max(1);
+                }
+            }
+            "--silhouette-back" => cfg.silhouette_back = true,
+            "--color-back" => cfg.silhouette_back = false,
+            "--no-guides" => cfg.draw_cut_guides = false,
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let inp = input_path.ok_or("Missing required --input <file|dir> argument")?;
+    let out = out_path.ok_or("Missing required --out <sheet.pdf> argument")?;
+
+    let mut items = Vec::new();
+    if inp.is_file() {
+        let img = image::open(&inp)?.to_rgba8();
+        let name = inp
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("token")
+            .to_string();
+        items.push(PrintSheetItem {
+            name,
+            image: img,
+            copies,
+            size_mm: None,
+        });
+    } else if inp.is_dir() {
+        for entry in WalkDir::new(&inp).max_depth(3).into_iter().filter_map(Result::ok) {
+            let p = entry.path();
+            if p.is_file() {
+                if let Ok(img) = image::open(p) {
+                    let name = p
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("token")
+                        .to_string();
+                    items.push(PrintSheetItem {
+                        name,
+                        image: img.to_rgba8(),
+                        copies,
+                        size_mm: None,
+                    });
+                }
+            }
+        }
+    }
+
+    let (pages, slots) = export_printable_pdf(&items, &cfg, &out)?;
+    println!(
+        "Exported printable PDF ({slots} item(s), {pages} page(s)) -> {}",
+        out.display()
+    );
+    Ok(())
+}
+
+fn run_cli_animate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut portrait_path: Option<PathBuf> = None;
+    let mut overlay_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut comp = TokenComposition::default();
+    let mut spec = TokenAnimationSpec::default();
+    let mut smart_frame = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--portrait" => {
+                i += 1;
+                portrait_path = args.get(i).map(PathBuf::from);
+            }
+            "--overlay" => {
+                i += 1;
+                overlay_path = args.get(i).map(PathBuf::from);
+            }
+            "--out" => {
+                i += 1;
+                out_path = args.get(i).map(PathBuf::from);
+            }
+            "--effect" => {
+                i += 1;
+                if let Some(e) = args.get(i).and_then(|s| TokenAnimationEffect::from_cli_str(s)) {
+                    spec.effect = e;
+                }
+            }
+            "--frames" => {
+                i += 1;
+                if let Some(n) = args.get(i).and_then(|s| s.parse::<u32>().ok()) {
+                    spec.frame_count = n.clamp(2, 120);
+                }
+            }
+            "--fps" => {
+                i += 1;
+                if let Some(f) = args.get(i).and_then(|s| s.parse::<u32>().ok()) {
+                    spec.fps = f.clamp(1, 60);
+                }
+            }
+            "--size" => {
+                i += 1;
+                if let Some(s) = args.get(i).and_then(|s| s.parse::<u32>().ok()) {
+                    comp.overlay_width = s;
+                    comp.overlay_height = s;
+                }
+            }
+            "--color" => {
+                i += 1;
+                if let Some(rgba) = args.get(i).and_then(|s| parse_rgba_csv(s)) {
+                    spec.accent_color = rgba;
+                }
+            }
+            "--smart-frame" => smart_frame = true,
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let out = out_path.ok_or("Missing required --out <file.webp|file.gif> argument")?;
+    let portrait = match portrait_path {
+        Some(p) => Some(image::open(p)?.to_rgba8()),
+        None => None,
+    };
+    let overlay = match overlay_path {
+        Some(p) => Some(load_overlay(&p)?),
+        None => None,
+    };
+
+    if let Some(ref p) = portrait {
+        comp.portrait_transform = if smart_frame {
+            smart_auto_frame(
+                p,
+                None,
+                comp.overlay_width,
+                comp.overlay_height,
+                SmartFrameFocus::PortraitHead,
+            )
+            .transform
+        } else {
+            LayerTransform::fit_to_frame(
+                p.width(),
+                p.height(),
+                comp.overlay_width,
+                comp.overlay_height,
+                true,
+            )
+        };
+    }
+
+    let frames = render_animation_frames(&comp, overlay.as_ref(), None, portrait.as_ref(), None, &spec);
+    let is_gif = out
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("gif"))
+        .unwrap_or(false);
+    let fmt = if is_gif {
+        AnimatedOutputFormat::AnimatedGif
+    } else {
+        AnimatedOutputFormat::AnimatedWebp
+    };
+    write_animated_token_file(&frames, fmt, &out)?;
+    println!(
+        "Rendered {}-frame animated token -> {}",
+        frames.len(),
+        out.display()
+    );
     Ok(())
 }

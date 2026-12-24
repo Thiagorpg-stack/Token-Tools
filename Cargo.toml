@@ -29,6 +29,8 @@ percent-encoding = "2"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 rayon = "1"
 ab_glyph = "0.2"
+gif = "0.14"
+image-webp = "0.2"
 lopdf = "0.34"
 pdfium-render = "0.8"
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }

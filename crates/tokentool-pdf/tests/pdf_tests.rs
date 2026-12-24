@@ -245,3 +245,89 @@ fn test_pdf_recursive_extraction_smask_dedup_and_render() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+
+#[test]
+fn test_printable_token_sheet_and_paper_standees_pdf() {
+    use image::{Rgba, RgbaImage};
+    use tokentool_pdf::{
+        compute_print_layout, export_printable_pdf, PaperSize, PrintLayoutMode, PrintSheetConfig,
+        PrintSheetItem,
+    };
+
+    let tmp_dir = std::env::temp_dir().join("tokentool_rs_print_sheet_test");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // Synthetic circular hero token
+    let mut token = RgbaImage::from_pixel(128, 128, Rgba([0, 0, 0, 0]));
+    for y in 0..128 {
+        for x in 0..128 {
+            let dx = x as f32 - 64.0;
+            let dy = y as f32 - 64.0;
+            if dx * dx + dy * dy <= 58.0 * 58.0 {
+                token.put_pixel(x, y, Rgba([40, 120, 210, 255]));
+            }
+        }
+    }
+
+    // 1. Multi-page Flat Tokens sheet (A4, 1" Medium x 60 copies -> overflows onto page 2!)
+    let items_tokens = vec![
+        PrintSheetItem {
+            name: "Goblin".to_string(),
+            image: token.clone(),
+            copies: 60,
+            size_mm: None,
+        },
+        PrintSheetItem {
+            name: "Boss".to_string(),
+            image: token.clone(),
+            copies: 1,
+            size_mm: Some(50.8),
+        },
+    ];
+    let cfg_tokens = PrintSheetConfig {
+        mode: PrintLayoutMode::FlatTokens,
+        paper: PaperSize::A4,
+        ..PrintSheetConfig::default()
+    };
+    let plan = compute_print_layout(&items_tokens, &cfg_tokens);
+    assert!(plan.page_count >= 2, "61 tokens should span at least 2 A4 pages");
+    assert_eq!(plan.slots.len(), 61);
+
+    let tokens_pdf = tmp_dir.join("flat_tokens.pdf");
+    let (pages, slots) =
+        export_printable_pdf(&items_tokens, &cfg_tokens, &tokens_pdf).expect("export flat tokens pdf");
+    assert_eq!(pages, plan.page_count);
+    assert_eq!(slots, 61);
+
+    let reloaded = PdfDocumentHandle::open(&tokens_pdf).expect("reopen exported token sheet pdf");
+    assert_eq!(reloaded.page_count(), pages);
+    let cancel = AtomicBool::new(false);
+    let p1_imgs = reloaded.extract_page_images(0, &cancel).expect("extract embedded jpeg");
+    assert!(!p1_imgs.is_empty(), "exported PDF page 1 must contain 300 DPI token XObject");
+
+    // 2. Folded Paper Standees (US Letter, silhouette back)
+    let items_standees = vec![PrintSheetItem {
+        name: "Paladin".to_string(),
+        image: token,
+        copies: 4,
+        size_mm: Some(25.4),
+    }];
+    let cfg_standees = PrintSheetConfig {
+        mode: PrintLayoutMode::PaperStandees,
+        paper: PaperSize::UsLetter,
+        silhouette_back: true,
+        ..PrintSheetConfig::default()
+    };
+    let standees_pdf = tmp_dir.join("paper_standees.pdf");
+    let (spages, sslots) = export_printable_pdf(&items_standees, &cfg_standees, &standees_pdf)
+        .expect("export standees pdf");
+    assert_eq!(spages, 1);
+    assert_eq!(sslots, 4);
+
+    let reloaded_s = PdfDocumentHandle::open(&standees_pdf).expect("reopen exported standees pdf");
+    assert_eq!(reloaded_s.page_count(), 1);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

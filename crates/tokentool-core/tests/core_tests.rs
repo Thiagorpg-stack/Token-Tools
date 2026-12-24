@@ -465,3 +465,194 @@ fn test_foundry_dynamic_ring_and_style_preset_roundtrip() {
     assert_eq!(loaded, preset);
     let _ = std::fs::remove_file(&tmp);
 }
+
+
+#[test]
+fn test_procedural_frame_studio_all_shapes_and_psd_roundtrip() {
+    use tokentool_core::{
+        generate_procedural_overlay, load_overlay, write_tokentool_psd, FrameFillStyle, FrameShape,
+        ProceduralFrameSpec,
+    };
+
+    for shape in FrameShape::ALL {
+        let mut spec = ProceduralFrameSpec::default();
+        spec.shape = shape;
+        spec.size = 128;
+        let ov = generate_procedural_overlay(&spec);
+        assert_eq!(ov.native_width, 128);
+        assert_eq!(ov.native_height, 128);
+        // Center must be unmasked interior (mask_alpha == 0)
+        assert_eq!(
+            ov.mask_alpha.get_pixel(64, 64)[0],
+            0,
+            "shape {:?} center should be open interior",
+            shape
+        );
+        // Outer corner must be masked cutout (mask_alpha == 255)
+        assert_eq!(
+            ov.mask_alpha.get_pixel(0, 0)[0],
+            255,
+            "shape {:?} outer corner should be cut out",
+            shape
+        );
+        // At least some visible ring pixels must be drawn
+        let opaque_ring = ov.overlay_rgba.pixels().filter(|p| p[3] > 200).count();
+        assert!(opaque_ring > 500, "shape {:?} ring should be visible", shape);
+    }
+
+    // Write a real 2-layer TokenTool PSD and reload through load_overlay()
+    let mut spec = ProceduralFrameSpec::preset_arcane_neon();
+    spec.size = 128;
+    spec.fill_style = FrameFillStyle::NeonGlow;
+    let generated = generate_procedural_overlay(&spec);
+
+    let tmp = std::env::temp_dir().join("tokentool_rs_frame_studio_test.psd");
+    write_tokentool_psd(&generated, &tmp).expect("write 2-layer psd");
+
+    let reloaded = load_overlay(&tmp).expect("reload generated 2-layer psd");
+    assert_eq!(reloaded.native_width, 128);
+    assert_eq!(reloaded.native_height, 128);
+    assert_eq!(reloaded.mask_alpha.get_pixel(64, 64)[0], 0);
+    assert_eq!(reloaded.mask_alpha.get_pixel(0, 0)[0], 255);
+    assert_eq!(
+        reloaded.overlay_rgba.as_raw(),
+        generated.overlay_rgba.as_raw(),
+        "reloaded PSD overlay pixels must round-trip losslessly"
+    );
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[test]
+fn test_smart_foreground_cutout_gradient_background() {
+    use tokentool_core::smart_foreground_cutout;
+
+    // Synthetic portrait with a vertical sky-to-parchment gradient background and a distinct crimson knight at center
+    let mut img = RgbaImage::new(160, 160);
+    for y in 0..160 {
+        let t = y as f32 / 159.0;
+        let bg_r = (210.0 + 35.0 * t) as u8;
+        let bg_g = (225.0 - 15.0 * t) as u8;
+        let bg_b = (242.0 - 40.0 * t) as u8;
+        for x in 0..160 {
+            let dx = x as f32 - 80.0;
+            let dy = y as f32 - 80.0;
+            if dx * dx + dy * dy <= 42.0 * 42.0 {
+                img.put_pixel(x, y, Rgba([165, 32, 38, 255]));
+            } else {
+                img.put_pixel(x, y, Rgba([bg_r, bg_g, bg_b, 255]));
+            }
+        }
+    }
+
+    let erase = smart_foreground_cutout(&img, 0.50);
+    // Outer corners of gradient background must be erased (>= 200)
+    assert!(erase.get_pixel(4, 4)[0] > 200, "top-left corner should be erased");
+    assert!(erase.get_pixel(155, 4)[0] > 200, "top-right corner should be erased");
+    assert!(erase.get_pixel(4, 155)[0] > 200, "bottom-left corner should be erased");
+    // Center character subject must be preserved (== 0)
+    assert_eq!(erase.get_pixel(80, 80)[0], 0, "center subject must remain intact");
+}
+
+#[test]
+fn test_smart_auto_frame_full_body_centers_head() {
+    use tokentool_core::{smart_auto_frame, SmartFrameFocus};
+
+    // Tall 200x400 transparent full-body character:
+    // Head circle centered at (100, 62), radius 28; torso/legs down to y = 370.
+    let mut img = RgbaImage::from_pixel(200, 400, Rgba([0, 0, 0, 0]));
+    for y in 30..370 {
+        for x in 45..155 {
+            let dx_h = x as f32 - 100.0;
+            let dy_h = y as f32 - 62.0;
+            if dx_h * dx_h + dy_h * dy_h <= 28.0 * 28.0 {
+                img.put_pixel(x, y, Rgba([220, 170, 130, 255]));
+            } else if y >= 92 && y <= 365 && x >= 62 && x <= 138 {
+                img.put_pixel(x, y, Rgba([45, 58, 92, 255]));
+            }
+        }
+    }
+    // Add high-contrast eyes in head
+    for y in 56..64 {
+        for x in 86..94 {
+            img.put_pixel(x, y, Rgba([20, 20, 20, 255]));
+        }
+        for x in 106..114 {
+            img.put_pixel(x, y, Rgba([20, 20, 20, 255]));
+        }
+    }
+
+    let res = smart_auto_frame(&img, None, 256, 256, SmartFrameFocus::PortraitHead);
+    // Focal point should detect the upper head (y < 140), NOT the torso midpoint (y = 200)!
+    assert!(
+        res.focal_center[1] < 140.0,
+        "expected focal_center y in upper head zone, got {:?}",
+        res.focal_center
+    );
+    // Verify transform places head center (100, 62) in the upper half of the 256x256 token!
+    let dst_head_y = 128.0 + res.transform.translate_y + (62.0 - 200.0) * res.transform.scale;
+    assert!(
+        (45.0..=155.0).contains(&dst_head_y),
+        "head should map cleanly into token frame (45..155), got dst_head_y={dst_head_y:.1} (scale={:.2}, ty={:.1})",
+        res.transform.scale,
+        res.transform.translate_y
+    );
+    assert!(
+        res.transform.scale > 1.0,
+        "full-body portrait should zoom in onto head/shoulders, got scale={:.2}",
+        res.transform.scale
+    );
+}
+
+#[test]
+fn test_animated_token_webp_and_gif_roundtrip() {
+    use std::io::Cursor;
+    use tokentool_core::{
+        decode_gif_frames, encode_animated_gif, encode_animated_webp, generate_procedural_overlay,
+        render_animation_frames, ProceduralFrameSpec, TokenAnimationEffect, TokenAnimationSpec,
+        TokenComposition,
+    };
+
+    let mut ov_spec = ProceduralFrameSpec::preset_gold_bevel();
+    ov_spec.size = 64;
+    let ov = generate_procedural_overlay(&ov_spec);
+    let portrait = RgbaImage::from_pixel(64, 64, Rgba([65, 110, 185, 255]));
+
+    let mut comp = TokenComposition::default();
+    comp.overlay_width = 64;
+    comp.overlay_height = 64;
+
+    // Test every procedural animation effect renders cleanly
+    for eff in TokenAnimationEffect::ALL {
+        let anim_spec = TokenAnimationSpec {
+            effect: eff,
+            frame_count: 6,
+            fps: 12,
+            ..TokenAnimationSpec::default()
+        };
+        let frames = render_animation_frames(&comp, Some(&ov), None, Some(&portrait), None, &anim_spec);
+        assert_eq!(frames.len(), 6);
+        assert_eq!(frames[0].0.dimensions(), (64, 64));
+    }
+
+    // Encode & round-trip verify Animated WebP (VP8X/ANIM/ANMF/VP8L) with image-webp decoder
+    let spin_spec = TokenAnimationSpec {
+        effect: TokenAnimationEffect::SpinOverlay,
+        frame_count: 6,
+        fps: 15,
+        ..TokenAnimationSpec::default()
+    };
+    let frames = render_animation_frames(&comp, Some(&ov), None, Some(&portrait), None, &spin_spec);
+    let webp_bytes = encode_animated_webp(&frames).expect("encode animated webp");
+    let mut dec = image_webp::WebPDecoder::new(Cursor::new(&webp_bytes)).expect("decode animated webp");
+    assert!(dec.is_animated(), "WebP must report is_animated() == true");
+    assert_eq!(dec.num_frames(), 6, "WebP must contain exactly 6 frames");
+    assert_eq!(dec.dimensions(), (64, 64));
+    let mut first_buf = vec![0u8; dec.output_buffer_size().unwrap()];
+    dec.read_frame(&mut first_buf).expect("read first WebP animation frame");
+
+    // Encode & round-trip verify Animated GIF
+    let gif_bytes = encode_animated_gif(&frames).expect("encode animated gif");
+    let decoded_gif = decode_gif_frames(&gif_bytes).expect("decode animated gif");
+    assert_eq!(decoded_gif.len(), 6, "GIF must round-trip 6 frames");
+    assert_eq!(decoded_gif[0].0.dimensions(), (64, 64));
+}

@@ -1,36 +1,43 @@
 # TokenTool (Rust Reconstruction & Modernization)
 
-A pure-Rust desktop & CLI reconstruction and modernization of **RPTools TokenTool v2.2.1**, preserving full compatibility with existing `~/.tokentool-rptools/overlays/` libraries (all 183+ shipped `.psd`, `.png`, and `.jpg` overlays) while fixing every reverse-engineered quirk and adding modern VTT token authoring features.
+A pure-Rust desktop & CLI reconstruction and modernization of **RPTools TokenTool v2.2.1**, preserving full compatibility with existing `~/.tokentool-rptools/overlays/` libraries (all 183+ shipped `.psd`, `.png`, and `.jpg` overlays) while fixing every reverse-engineered quirk and adding modern VTT & tabletop authoring studios.
 
 ## Key Features
 
 ### Classic TokenTool Core (Bug-Fixed)
-- **Full PSD & Raster Overlay Engine**: Native 8-bit RGB PSD decoder (`tokentool-core`), magenta chroma-keying, `Normal` / `Send to Back` compositing, clip masking, portrait `Glow` & `GaussianBlur`, and inclusive `auto_crop`.
+- **Full PSD & Raster Overlay Engine**: Native 8-bit RGB PSD decoder & writer (`tokentool-core`), magenta chroma-keying, `Normal` / `Send to Back` compositing, clip masking, portrait `Glow` & `GaussianBlur`, and inclusive `auto_crop`.
 - **Native Desktop Workflow**: Zero-flicker single-context `egui` GUI (Windows-safe across Intel/AMD/NVIDIA OpenGL drivers), HiDPI multi-monitor native Win32 region screen capture (`Ctrl+R`), native OLE drag-out, atomic `CF_HDROP` + `CF_DIB` clipboard copy (`Ctrl+C`) & paste (`Ctrl+V`), and localized UI strings.
 - **Built-in PDF Artwork Extractor**: Recursive XObject/Form/Annotation artwork extraction with `SMask` alpha and MD5 deduplication (`lopdf`), optional vector/text page rendering (`pdfium.dll`), plus one-click **Send to Batch**.
-- **All VTT Output Formats**: Lossless WebP, PNG, JPG (with quality slider), GIF, TIFF, plus revived MapTool **`.rptok`** content-addressed archives.
+- **All VTT Output Formats**: Lossless & Animated WebP, PNG, JPG (with quality slider), Static & Animated GIF, TIFF, plus revived MapTool **`.rptok`** content-addressed archives.
 
-### Modern VTT Enhancements
+### Modern VTT Enhancements (Phases 1 & 2)
 - **Border Color Tint, Faction Swatches & Inner Ring Shadow**: Live HSL hue/saturation/lightness adjustment, RGBA faction tint overlay (`Enemy`, `Ally`, `NPC`, `Boss`, `Gold`, `Arcane`, `Poison`), and recessed inner-bevel ring shadow on any `.psd` or `.png` frame without duplicating assets.
 - **Pop-Out ("3D Frame Break") Brush & Polygon Lasso**: Paint (`Pop-Out` / `Clip`) or trace polygonal shapes (`Lasso`) for weapons, horns, capes, or heads to break cleanly outside the ring and render in front of the overlay, with automatic headroom expansion on export.
 - **Built-in Background Removal & Masking**: 1-click **Auto-BG** corner flood-fill removal, **Magic Wand** (contiguous or global with tolerance & feather), **Erase / Restore** feathered brushes, and edge halo decontamination.
 - **Portrait Tone Grading, Outer Drop Shadow & Quick Transforms**: Non-destructive Brightness, Contrast, Saturation, Hue Shift, Grayscale, Invert, Color Tint, Outer Drop Shadow, `Fit` / `Fill` / `1:1`, Flip H/V, and ±90° rotation.
 - **Multi-Level Undo / Redo**: Full `Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z` history across transforms, masks, effects, tints, badges, and overlay switches.
 - **On-Token Number/Letter Badges & Swarm Variant Exporter**: Crisp anti-aliased corner badges (`1`, `A`, `★`) with custom font/outline/drop-shadow, plus 1-click **Export Swarm** (`1..N` or `A..Z` with optional automatic faction tint cycling).
-- **Batch Token Factory (GUI & CLI)**: Parallel `rayon`-accelerated batch studio (`Ctrl+Shift+B`) accepting folders, multi-file picks, drag-and-drop, or PDF extractions with live contact-sheet previews, per-item `Fit`/`Fill`/Rename, and Folder or `.zip` export.
+- **Batch Token Factory (GUI & CLI)**: Parallel `rayon`-accelerated batch studio (`Ctrl+Shift+B`) accepting folders, multi-file picks, drag-and-drop, or PDF extractions with live contact-sheet previews, per-item `Fit`/`Fill`/`Head`/Rename, `Smart Frame All`, and Folder or `.zip` export.
 - **VTT Grid-Size Presets & Battle-Map Scale Preview**: 1-click `1×1` through `6×6` presets at `70` (Roll20), `100` (Foundry), `140` (HiDPI), or `256 px/grid`, live life-size preview over Dungeon Stone / Grass / Parchment map tiles, and live estimated export KB readout.
 - **Foundry VTT Dynamic Token Ring Exporter**: 1-click subject-texture PNG/WebP export scaled cleanly to Foundry's ~80% subject circle (`File -> Export Foundry Dynamic Ring...` or `--foundry-ring`).
 - **Instant Overlay Search, Favorites & Style Presets (`.ttstyle`)**: Live filename/category filtering, persistent `★` favorites, and reusable `.ttstyle` recipes saving border, tint, inner shadow, effects, badge, and export settings.
+
+### Tabletop, Creation, AI & Animation Studios (Phases 3 & 4)
+- **Printable Tabletop Token Sheets & Folded Paper Standees (`Ctrl+Shift+P`)**: Export crisp **300 DPI** multi-page A4 or US Letter PDFs directly via `lopdf` — supports flat cut-out tokens (`1"` Medium, `2"` Large, `3"` Huge, `4"` Gargantuan, or custom `mm`, with bleed & vector cut circles) and **Folded Paper Standees** (upright front + 1:1 vertically mirrored back or dark silhouette back + dashed fold creases + base tabs) with a live page-layout preview.
+- **Procedural Vector Frame Studio (`Ctrl+Shift+F`)**: Author custom anti-aliased SDF frames (Circle, Rounded Square, Hexagon, Octagon, Diamond, Heater Shield) with Solid, Linear/Radial Gradient, Metallic Bevel, and Neon Glow styles, double rings, strokes, and drop shadows — apply immediately or save as real 2-layer TokenTool-compatible **`.psd`** overlays into `Custom/`.
+- **Smart AI Background Cutout (`AI Cutout`)**: Built-in zero-download perceptual foreground segmentation (border-vs-core Lab k-means + bilateral edge-preserving MRF relaxation) that cleanly strips gradient & textured backgrounds, plus optional local ONNX neural segmentation (`u2netp.onnx` / `isnet-general-use.onnx` / `rmbg-1.4.onnx` in `~/.tokentool-rptools/ai/` with an in-app 1-click `Get U2NetP ONNX` downloader).
+- **Smart Face / Head Auto-Framing (`Smart Frame`)**: Multi-cue subject & upper-head localization that automatically zooms and centers full-body RPG art on the character's head & shoulders — available on the canvas toolbar (`Head` / `Bust` / `Full`), inside Batch Factory (`Smart Frame All`), and on the CLI (`--smart-frame`).
+- **Animated Token Studio (`Ctrl+Shift+A`)**: Real-time preview & `rayon`-parallel export to standards-compliant **Animated WebP** (`VP8X`/`ANIM`/`ANMF`/`VP8L`) and **Animated GIF** with 5 built-in seamless loop effects (`Spin Border / Gear`, `Pulsing Arcane Aura`, `Metallic Shimmer Sweep`, `Floating / Hover Idle`, `Rainbow / Hue Cycle Ring`) plus animated `.gif` portrait compositing.
 
 ## Workspace Layout
 
 | Crate | Purpose |
 |---|---|
-| `crates/tokentool-core` | Pure-Rust PSD/raster overlay decoder, magenta chroma-keyer, compositor (Normal/Base, Pop-Out frame break, HSL tinting, inner/outer shadows, portrait tone grading), background removal & masking (`bg_remove`), badge renderer (`badge`), parallel Swarm & Batch engine (`batch`), `.ttstyle` presets, Foundry Dynamic Ring exporter, and WebP/PNG/JPG/GIF/TIFF/MapTool `.rptok` encoders. |
+| `crates/tokentool-core` | Pure-Rust PSD/raster overlay decoder & writer, Procedural Frame Studio, magenta chroma-keyer, compositor (Normal/Base, Pop-Out, HSL tinting, inner/outer shadows, portrait tone grading), background removal & Smart AI Cutout (`bg_remove`, `ai_bg`), Smart Head Auto-Framing (`auto_frame`), Animated Token engine + Animated WebP/GIF encoders (`animate`), badge renderer (`badge`), parallel Swarm & Batch engine (`batch`), `.ttstyle` presets, Foundry Dynamic Ring exporter, and WebP/PNG/JPG/GIF/TIFF/MapTool `.rptok` encoders. |
 | `crates/tokentool-assets` | Native JDK 16 JImage (`runtime/lib/modules`) extractor for default overlays and 6 locale `.properties` bundles, plus procedural demo fallbacks. |
-| `crates/tokentool-pdf` | Hybrid PDF engine: runtime `pdfium.dll` page rendering via `pdfium-render` + pure-Rust `lopdf` recursive XObject/Form/Annotation image extraction (`DCTDecode`, `FlateDecode`, `SMask` alpha), cross-page MD5 deduplication, and fallback artwork sheet rendering. |
-| `crates/tokentool-platform` | Native Win32 OLE/COM drag-out (`IDataObject` / `IDropSource` / `DoDragDrop`), atomic clipboard copy (`CF_HDROP` + `CF_DIB`) and paste (file/image/URL), native file dialogs (`rfd`), and HiDPI multi-monitor native Win32 layered region screen capture (`BitBlt` / `GetDIBits`). |
-| `crates/tokentool-app` | Single-context `egui` / `eframe` GUI (main editor with quick-action canvas toolbar, Manage Overlays, PDF Viewer, Batch Token Factory, Battle-Map Scale Preview) + headless `tokentool render` & `tokentool batch` CLIs. |
+| `crates/tokentool-pdf` | Hybrid PDF engine: runtime `pdfium.dll` page rendering via `pdfium-render`, pure-Rust `lopdf` recursive XObject/Form/Annotation image extraction (`DCTDecode`, `FlateDecode`, `SMask` alpha) with MD5 deduplication, AND 300 DPI Printable Token Sheet & Folded Paper Standee PDF generation (`print_sheet`). |
+| `crates/tokentool-platform` | Native Win32 OLE/COM drag-out (`IDataObject` / `IDropSource` / `DoDragDrop`), atomic clipboard copy (`CF_HDROP` + `CF_DIB`) and paste (file/image/URL), native file dialogs (`rfd`), native-tls model download (`ureq`), and HiDPI multi-monitor native Win32 layered region screen capture (`BitBlt` / `GetDIBits`). |
+| `crates/tokentool-app` | Single-context `egui` / `eframe` GUI (main editor, Manage Overlays, PDF Viewer, Batch Token Factory, Procedural Frame Studio, Print Sheet Studio, Animated Token Studio, Battle-Map Scale Preview) + headless `render`, `batch`, `print`, and `animate` CLIs. |
 
 ## Building, Testing, and Running (Windows)
 
@@ -46,40 +53,58 @@ Use the included PowerShell wrapper [`build.ps1`](build.ps1), which automaticall
 # Launch GUI
 .\target\release\tokentool.exe
 
-# Headless CLI single-token rendering (with faction tint, inner shadow, badge, auto-BG)
+# Headless CLI single-token rendering (faction tint, inner shadow, badge, smart AI cutout & framing)
 .\target\release\tokentool.exe render `
   --overlay "$env:USERPROFILE\.tokentool-rptools\overlays\Round\Gears\Gear, Chrome.psd" `
   --portrait path\to\hero.png `
   --tint 220,45,45,180 `
   --inner-shadow 0.55 `
   --badge 1 `
+  --smart-bg `
+  --smart-frame `
   --out hero_token.webp `
   --size 256
 
-# Headless CLI Foundry VTT Dynamic Ring subject export
-.\target\release\tokentool.exe render `
-  --portrait path\to\hero.png `
-  --auto-bg `
-  --foundry-ring `
-  --size 512 `
-  --out hero_foundry_subject.webp
-
-# Headless CLI parallel batch rendering (to folder or .zip)
+# Headless CLI parallel batch rendering (to folder or .zip, with smart head auto-framing)
 .\target\release\tokentool.exe batch `
   --input path\to\portraits_folder `
   --overlay "$env:USERPROFILE\.tokentool-rptools\overlays\Round\Gears\Gear, Chrome.psd" `
   --size 256 `
   --format webp `
+  --smart-frame `
   --out encounter_tokens.zip
+
+# Headless CLI 300 DPI printable token sheet or folded paper standee PDF
+.\target\release\tokentool.exe print `
+  --input path\to\tokens_folder `
+  --mode standees `
+  --paper a4 `
+  --size-mm 25.4 `
+  --copies 2 `
+  --silhouette-back `
+  --out encounter_standees.pdf
+
+# Headless CLI animated WebP or GIF token
+.\target\release\tokentool.exe animate `
+  --portrait path\to\hero.png `
+  --overlay "$env:USERPROFILE\.tokentool-rptools\overlays\Round\Gears\Gear, Chrome.psd" `
+  --effect spin `
+  --frames 24 `
+  --fps 16 `
+  --size 256 `
+  --out spinning_hero.webp
 ```
 
 ### CLI Flags
-- **`tokentool render`**: `--portrait`, `--background`, `--overlay`, `--out` (`.webp`, `.png`, `.jpg`, `.gif`, `.tif`, or `.rptok`), `--size <px>`, `--scale <f64>`, `--tint <r,g,b,a>`, `--inner-shadow <0..1>`, `--badge <text>`, `--grayscale`, `--flip-x`, `--auto-bg`, `--foundry-ring`, `--base` (Send to Back), `--unclipped`.
-- **`tokentool batch`**: `--input <dir>`, `--overlay <file>`, `--out <dir|file.zip>`, `--size <px>`, `--format <webp|png|jpg|gif|tif>`, `--tint <r,g,b,a>`, `--fit` (default is Fill).
+- **`tokentool render`**: `--portrait`, `--background`, `--overlay`, `--out` (`.webp`, `.png`, `.jpg`, `.gif`, `.tif`, or `.rptok`), `--size <px>`, `--scale <f64>`, `--tint <r,g,b,a>`, `--inner-shadow <0..1>`, `--badge <text>`, `--grayscale`, `--flip-x`, `--auto-bg`, `--smart-bg`, `--smart-frame`, `--foundry-ring`, `--base` (Send to Back), `--unclipped`.
+- **`tokentool batch`**: `--input <dir>`, `--overlay <file>`, `--out <dir|file.zip>`, `--size <px>`, `--format <webp|png|jpg|gif|tif>`, `--tint <r,g,b,a>`, `--fit`, `--smart-frame`.
+- **`tokentool print`**: `--input <file|dir>`, `--out <sheet.pdf>`, `--mode <tokens|standees>`, `--paper <a4|letter>`, `--landscape`, `--size-mm <f32>`, `--copies <n>`, `--silhouette-back`, `--color-back`, `--no-guides`.
+- **`tokentool animate`**: `--portrait <file>`, `--overlay <file>`, `--out <file.webp|file.gif>`, `--effect <spin|pulse|shimmer|float|hue>`, `--frames <n>`, `--fps <n>`, `--size <px>`, `--color <r,g,b,a>`, `--smart-frame`.
 
-## Optional PDFium Vector/Text Page Rendering
+## Optional Add-Ons
 
-Embedded artwork extraction (`lopdf`) works out of the box with zero external DLLs. To enable full vector/text page rendering inside the PDF Viewer window, place a matching x64 `pdfium.dll` next to `tokentool.exe` (from [pdfium-binaries](https://github.com/bblanchon/pdfium-binaries/releases)).
+- **PDFium Vector/Text Page Rendering**: Embedded artwork extraction (`lopdf`) and printable PDF export work out of the box with zero DLLs. To enable full vector/text page rendering inside the PDF Viewer window, place a matching x64 `pdfium.dll` next to `tokentool.exe` (from [pdfium-binaries](https://github.com/bblanchon/pdfium-binaries/releases)).
+- **Local Neural ONNX Background Removal**: Built-in Smart Cutout works offline with zero downloads. To enable neural segmentation (`u2netp.onnx`, `isnet-general-use.onnx`, or `rmbg-1.4.onnx`), click **Get U2NetP ONNX** in Portrait Options (saves into `~/.tokentool-rptools/ai/`) with Python `onnxruntime` + `pillow` + `numpy` available.
 
 ## Bugs Fixed Compared to Java TokenTool v2.2.1
 

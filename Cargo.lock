@@ -3433,8 +3433,10 @@ version = "0.1.0"
 dependencies = [
  "ab_glyph",
  "directories",
+ "gif",
  "hex",
  "image",
+ "image-webp",
  "md-5",
  "percent-encoding",
  "psd",
@@ -3457,6 +3459,7 @@ dependencies = [
  "lopdf",
  "md-5",
  "pdfium-render",
+ "serde",
  "thiserror 2.0.24",
  "tokentool-core",
 ]

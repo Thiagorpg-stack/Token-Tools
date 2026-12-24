@@ -119,6 +119,72 @@ pub fn pick_export_folder(initial_dir: Option<&Path>) -> Option<PathBuf> {
     dlg.pick_folder()
 }
 
+pub fn pick_save_pdf(initial_dir: Option<&Path>, default_name: &str) -> Option<PathBuf> {
+    let mut dlg = rfd::FileDialog::new()
+        .set_title("Export Printable Token Sheet PDF")
+        .set_file_name(default_name)
+        .add_filter("PDF Document", &["pdf"]);
+    if let Some(dir) = initial_dir.filter(|d| d.is_dir()) {
+        dlg = dlg.set_directory(dir);
+    }
+    dlg.save_file()
+}
+
+pub fn pick_save_animated(
+    initial_dir: Option<&Path>,
+    default_name: &str,
+    prefer_gif: bool,
+) -> Option<PathBuf> {
+    let mut dlg = rfd::FileDialog::new()
+        .set_title("Export Animated Token")
+        .set_file_name(default_name);
+    if prefer_gif {
+        dlg = dlg
+            .add_filter("Animated GIF", &["gif"])
+            .add_filter("Animated WebP", &["webp"]);
+    } else {
+        dlg = dlg
+            .add_filter("Animated WebP", &["webp"])
+            .add_filter("Animated GIF", &["gif"]);
+    }
+    if let Some(dir) = initial_dir.filter(|d| d.is_dir()) {
+        dlg = dlg.set_directory(dir);
+    }
+    dlg.save_file()
+}
+
+pub fn pick_open_gif(initial_dir: Option<&Path>) -> Option<PathBuf> {
+    let mut dlg = rfd::FileDialog::new()
+        .set_title("Open Animated GIF Portrait")
+        .add_filter("Animated GIF", &["gif"]);
+    if let Some(dir) = initial_dir.filter(|d| d.is_dir()) {
+        dlg = dlg.set_directory(dir);
+    }
+    dlg.pick_file()
+}
+
+/// Download a remote asset (e.g., optional open-weight ONNX segmentation model) via native-tls.
+pub fn download_file_to(url: &str, dest_path: &Path) -> Result<u64, String> {
+    use std::io::Read;
+    if let Some(parent) = dest_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let resp = ureq::get(url)
+        .timeout(std::time::Duration::from_secs(120))
+        .call()
+        .map_err(|e| format!("Download failed: {e}"))?;
+    let mut reader = resp.into_reader();
+    let mut bytes = Vec::new();
+    reader
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Read stream failed: {e}"))?;
+    let len = bytes.len() as u64;
+    let tmp = dest_path.with_extension("download.tmp");
+    std::fs::write(&tmp, &bytes).map_err(|e| format!("Write temp file failed: {e}"))?;
+    std::fs::rename(&tmp, dest_path).map_err(|e| format!("Move into place failed: {e}"))?;
+    Ok(len)
+}
+
 pub fn open_url(url: &str) {
     let _ = open::that(url);
 }

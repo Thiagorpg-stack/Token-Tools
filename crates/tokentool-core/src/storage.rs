@@ -70,6 +70,14 @@ impl AppPaths {
     pub fn last_background_path(&self) -> PathBuf {
         self.cache_dir.join("last_background.png")
     }
+
+    pub fn ai_models_dir(&self) -> PathBuf {
+        self.rptools_home.join("ai")
+    }
+
+    pub fn custom_overlays_dir(&self) -> PathBuf {
+        self.overlays_dir.join("Custom")
+    }
 }
 
 pub fn load_config(paths: &AppPaths) -> AppConfig {

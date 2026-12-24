@@ -5,8 +5,9 @@ use image::RgbaImage;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use tokentool_core::{
-    compose_token, load_overlay, run_batch_export, BatchInputItem, BatchOutputTarget,
-    LayerTransform, LoadedOverlay, OutputImageFormat, TokenComposition,
+    compose_token, load_overlay, run_batch_export, smart_auto_frame, BatchInputItem,
+    BatchOutputTarget, LayerTransform, LoadedOverlay, OutputImageFormat, SmartFrameFocus,
+    TokenComposition,
 };
 use walkdir::WalkDir;
 
@@ -316,6 +317,28 @@ impl BatchFactoryState {
                         }
                     }
 
+                    if ui
+                        .add_enabled(!self.entries.is_empty() && !self.busy, egui::Button::new("Smart Frame All"))
+                        .on_hover_text("Auto-detect character heads/faces across every queued portrait")
+                        .clicked()
+                    {
+                        for e in &mut self.entries {
+                            let res = smart_auto_frame(
+                                &e.portrait,
+                                None,
+                                fw,
+                                fh,
+                                SmartFrameFocus::PortraitHead,
+                            );
+                            e.transform = res.transform;
+                            e.preview_dirty = true;
+                        }
+                        self.status = Some(format!(
+                            "Smart-framed {} portrait(s) on head/shoulders.",
+                            self.entries.len()
+                        ));
+                    }
+
                     ui.label("Format:");
                     format_combo(ui, "batch_fmt_combo", &mut self.output_format);
                 });
@@ -383,6 +406,21 @@ impl BatchFactoryState {
                                                     fh,
                                                     true,
                                                 );
+                                                entry.preview_dirty = true;
+                                            }
+                                            if ui
+                                                .small_button("Head")
+                                                .on_hover_text("Smart Head Auto-Frame")
+                                                .clicked()
+                                            {
+                                                entry.transform = smart_auto_frame(
+                                                    &entry.portrait,
+                                                    None,
+                                                    fw,
+                                                    fh,
+                                                    SmartFrameFocus::PortraitHead,
+                                                )
+                                                .transform;
                                                 entry.preview_dirty = true;
                                             }
                                             if ui.small_button("X").on_hover_text("Remove").clicked()

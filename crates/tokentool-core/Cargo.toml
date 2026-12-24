@@ -17,6 +17,8 @@ percent-encoding.workspace = true
 zip.workspace = true
 rayon.workspace = true
 ab_glyph.workspace = true
+gif.workspace = true
+image-webp.workspace = true
 
 [dev-dependencies]
 walkdir.workspace = true

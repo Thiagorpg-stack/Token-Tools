@@ -1,13 +1,27 @@
+pub mod ai_bg;
+pub mod animate;
+pub mod auto_frame;
 pub mod badge;
 pub mod batch;
 pub mod bg_remove;
 pub mod compositor;
 pub mod encode;
+pub mod frame_studio;
 pub mod model;
 pub mod naming;
 pub mod overlay;
 pub mod storage;
 
+pub use ai_bg::{
+    detect_ai_bg_status, smart_ai_remove_bg, smart_foreground_cutout, AiBgBackendStatus,
+    DEFAULT_ONNX_MODEL_FILENAME, DEFAULT_ONNX_MODEL_URL,
+};
+pub use animate::{
+    composite_animated_portrait_frames, decode_gif_frames, encode_animated_gif,
+    encode_animated_webp, render_animation_frame, render_animation_frames,
+    write_animated_token_file, AnimatedOutputFormat, TokenAnimationEffect, TokenAnimationSpec,
+};
+pub use auto_frame::{smart_auto_frame, SmartFrameFocus, SmartFrameResult};
 pub use badge::draw_token_badge;
 pub use batch::{export_swarm_variants, run_batch_export, BatchInputItem, BatchOutputTarget};
 pub use bg_remove::{
@@ -22,6 +36,10 @@ pub use compositor::{
 pub use encode::{
     encode_image_bytes, encode_image_bytes_with_quality, write_image_file,
     write_image_file_with_quality, write_rptok_file,
+};
+pub use frame_studio::{
+    generate_procedural_overlay, write_tokentool_psd, FrameFillStyle, FrameShape,
+    ProceduralFrameSpec,
 };
 pub use model::*;
 pub use naming::{clean_file_name, format_numbered_stem, search_url, unique_file_path};

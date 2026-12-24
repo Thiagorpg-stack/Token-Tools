@@ -1,3 +1,10 @@
+pub mod print_sheet;
+
+pub use print_sheet::{
+    compute_print_layout, export_printable_pdf, PaperSize, PlacedPrintSlot, PrintLayoutMode,
+    PrintLayoutPlan, PrintSheetConfig, PrintSheetItem, PHYSICAL_SIZE_PRESETS_MM,
+};
+
 use flate2::read::ZlibDecoder;
 use image::{Rgba, RgbaImage};
 use lopdf::{Document, Object, ObjectId, Stream};
