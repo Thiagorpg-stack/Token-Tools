@@ -12,13 +12,13 @@ use tokentool_core::naming::build_output_path;
 use tokentool_core::{
     apply_erase_mask, apply_overlay_tint, auto_corner_remove_bg, compose_foundry_dynamic_subject,
     compose_portrait_with_background, compose_token_for_export_with_masks,
-    compose_token_with_masks, detect_ai_bg_status, encode_image_bytes_with_quality,
-    export_swarm_variants, is_supported_overlay_path, load_config, load_overlay,
-    load_style_preset, save_config, save_style_preset, smart_ai_remove_bg, smart_auto_frame,
-    write_image_file_with_quality, write_rptok_file, ActiveLayer, AiBgBackendStatus, AppConfig,
-    AppPaths, LayerTransform, LoadedOverlay, OutputImageFormat, OverlayThumbCache, PortraitMasks,
-    SmartFrameFocus, StylePreset, TokenComposition, WindowGeometry, DEFAULT_ONNX_MODEL_FILENAME,
-    DEFAULT_ONNX_MODEL_URL,
+    compose_token_with_masks, compute_auto_popout_mask, detect_ai_bg_status,
+    encode_image_bytes_with_quality, export_swarm_variants, is_supported_overlay_path, load_config,
+    load_overlay, load_style_preset, save_config, save_style_preset, smart_ai_remove_bg,
+    smart_auto_frame, write_image_file_with_quality, write_rptok_file, ActiveLayer,
+    AiBgBackendStatus, AppConfig, AppPaths, LayerTransform, LoadedOverlay, OutputImageFormat,
+    OverlayThumbCache, PortraitMasks, SmartFrameFocus, StylePreset, TokenComposition,
+    WindowGeometry, DEFAULT_ONNX_MODEL_FILENAME, DEFAULT_ONNX_MODEL_URL,
 };
 use tokentool_platform::{CaptureRect, ClipboardPayload};
 use walkdir::WalkDir;
@@ -419,6 +419,29 @@ impl TokenToolApp {
         self.portrait_display_dirty = true;
         self.preview_dirty = true;
         self.set_status(ctx, "Auto-removed portrait background (Ctrl+Z to undo)");
+    }
+
+    pub fn run_auto_popout(&mut self, ctx: &egui::Context) {
+        if self.portrait_image.is_none() {
+            self.set_status(ctx, "No portrait image loaded");
+            return;
+        }
+        self.push_undo_snapshot();
+        let (new_erase, pop) = compute_auto_popout_mask(
+            self.portrait_image.as_ref().unwrap(),
+            self.portrait_masks.erase_mask.as_ref(),
+            &self.config.composition,
+        );
+        if let Some(em) = new_erase {
+            self.portrait_masks.erase_mask = Some(em);
+        }
+        self.portrait_masks.popout_mask = Some(pop);
+        self.portrait_display_dirty = true;
+        self.preview_dirty = true;
+        self.set_status(
+            ctx,
+            "Applied 3D Auto Pop-Out (refine with Pop-Out/Clip brush or Ctrl+Z to undo)",
+        );
     }
 
     pub fn run_smart_ai_bg_remove(&mut self, ctx: &egui::Context) {

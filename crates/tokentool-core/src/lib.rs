@@ -25,7 +25,8 @@ pub use auto_frame::{smart_auto_frame, SmartFrameFocus, SmartFrameResult};
 pub use badge::draw_token_badge;
 pub use batch::{export_swarm_variants, run_batch_export, BatchInputItem, BatchOutputTarget};
 pub use bg_remove::{
-    apply_erase_mask, auto_corner_remove_bg, fill_mask_polygon, magic_wand_mask, paint_mask_stroke,
+    apply_erase_mask, auto_corner_remove_bg, compute_auto_popout_mask, fill_mask_polygon,
+    magic_wand_mask, paint_mask_stroke,
 };
 pub use compositor::{
     apply_overlay_tint, auto_crop, canvas_offset_to_portrait_pixel, center_on_canvas,

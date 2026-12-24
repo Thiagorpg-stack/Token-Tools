@@ -13,16 +13,16 @@ use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 use tokentool_core::{
     auto_corner_remove_bg, clean_file_name, compose_foundry_dynamic_subject,
-    compose_token_for_export_with_masks, composite_animated_portrait_frames, decode_gif_frames,
-    encode_animated_gif, encode_animated_webp, export_swarm_variants, fill_mask_polygon,
-    generate_procedural_overlay, load_overlay, load_style_preset, magic_wand_mask, open_rgba_image,
-    paint_mask_stroke, render_animation_frames, run_batch_export, save_style_preset,
-    smart_ai_remove_bg, smart_auto_frame, write_animated_token_file, write_image_file_with_quality,
-    write_rptok_file, write_tokentool_psd, AnimatedOutputFormat, AppPaths, BadgeCorner,
-    BatchInputItem, BatchOutputTarget, FrameFillStyle, FrameShape, LayerTransform, LoadedOverlay,
-    OutputImageFormat, OverlayTint, PortraitEffects, PortraitMasks, ProceduralFrameSpec,
-    SaveOptions, SmartFrameFocus, StylePreset, TokenAnimationEffect, TokenAnimationSpec,
-    TokenBadge, TokenComposition, FACTION_TINT_SWATCHES,
+    compose_token_for_export_with_masks, composite_animated_portrait_frames,
+    compute_auto_popout_mask, decode_gif_frames, encode_animated_gif, encode_animated_webp,
+    export_swarm_variants, generate_procedural_overlay, load_overlay, load_style_preset,
+    magic_wand_mask, open_rgba_image, paint_mask_stroke, render_animation_frames, run_batch_export,
+    save_style_preset, smart_ai_remove_bg, smart_auto_frame, write_animated_token_file,
+    write_image_file_with_quality, write_rptok_file, write_tokentool_psd, AnimatedOutputFormat,
+    AppPaths, BadgeCorner, BatchInputItem, BatchOutputTarget, FrameFillStyle, FrameShape,
+    LayerTransform, LoadedOverlay, OutputImageFormat, OverlayTint, PortraitEffects, PortraitMasks,
+    ProceduralFrameSpec, SaveOptions, SmartFrameFocus, StylePreset, TokenAnimationEffect,
+    TokenAnimationSpec, TokenBadge, TokenComposition, FACTION_TINT_SWATCHES,
 };
 use tokentool_pdf::{
     compute_print_layout, export_printable_pdf, PaperSize, PdfDocumentHandle, PrintLayoutMode,
@@ -865,27 +865,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // =========================================================================
-    // SECTION 6: Pop-Out ("3D Frame Break") Brush & Polygon Lasso
+    // SECTION 6: Pop-Out ("3D Frame Break") — Clean Parabolic Auto Pop-Out + 3D Contact Shadow
     // =========================================================================
     {
         let sec = "06_PopOut_3D_Frame_Break";
         let dir = suite.section_dir(sec);
         let gold_frame = generate_procedural_overlay(&ProceduralFrameSpec::preset_gold_bevel());
         let neon_frame = generate_procedural_overlay(&ProceduralFrameSpec::preset_arcane_neon());
+        let tormenta_ov = overlay_paths
+            .iter()
+            .find(|(lbl, _)| lbl.contains("Tormenta") && lbl.contains("1q"))
+            .and_then(|(_, p)| load_overlay(p).ok())
+            .unwrap_or_else(|| gear_overlay.clone());
 
-        for (idx, (pname, port, ov)) in [
-            ("Knight_BrushPopout", hero_knight, &gold_frame),
-            ("Ezequias_LassoPopout", hero_primary, &gear_overlay),
-            ("Viktor_NeonPopout", hero_viktor, &neon_frame),
-            ("Lobo_Popout", hero_wolf, &gold_frame),
-        ]
-        .iter()
-        .enumerate()
-        {
-            let (pw, ph) = port.image.dimensions();
-            let (erase_mask, _) = smart_ai_remove_bg(&port.image, Some(&paths.ai_models_dir()), 0.50);
-            let mut pop_mask = GrayImage::from_pixel(pw, ph, Luma([0u8]));
-
+        for (pname, port, ov, lift_px, zoom_boost) in [
+            ("Knight_Gold_3DPopout", hero_knight, &gold_frame, 26.0f64, 1.12f64),
+            ("Viktor_Neon_3DPopout", hero_viktor, &neon_frame, 30.0, 1.10),
+            ("Lobo_Tormenta_3DPopout", hero_wolf, &tormenta_ov, 22.0, 1.05),
+            ("Golem_Gear_3DPopout", hero_golem, &gear_overlay, 24.0, 1.08),
+            ("Experimento_Gold_3DPopout", hero_jfif, &gold_frame, 20.0, 1.05),
+        ] {
+            let (erase_mask, _) = smart_ai_remove_bg(&port.image, Some(&paths.ai_models_dir()), 0.52);
             let frame_res = smart_auto_frame(
                 &port.image,
                 Some(&erase_mask),
@@ -893,42 +893,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 256,
                 SmartFrameFocus::PortraitHead,
             );
-            let hx = frame_res.focal_center[0];
-            let hy = frame_res.focal_center[1];
-            let hr = frame_res.focal_radius;
 
-            if idx % 2 == 0 {
-                // Pop-Out Brush over upper head / crown breaking above the ring!
-                let pt = (hx, hy - hr * 0.35);
-                paint_mask_stroke(&mut pop_mask, pt, pt, hr * 0.95, 0.85, 255);
-            } else {
-                // Polygon Lasso tracing a peaked crown/head triangle+pentagon over top rim!
-                let poly = vec![
-                    (hx - hr * 0.9, hy + hr * 0.1),
-                    (hx - hr * 0.7, hy - hr * 1.15),
-                    (hx, hy - hr * 1.45),
-                    (hx + hr * 0.7, hy - hr * 1.15),
-                    (hx + hr * 0.9, hy + hr * 0.1),
-                ];
-                fill_mask_polygon(&mut pop_mask, &poly, 255);
-            }
-
-            let masks = PortraitMasks {
-                erase_mask: Some(erase_mask),
-                popout_mask: Some(pop_mask),
-            };
             let mut comp = TokenComposition::default();
             comp.overlay_width = 256;
             comp.overlay_height = 256;
             comp.portrait_transform = frame_res.transform;
-            // Shift portrait slightly upward so the popped-out crown clearly breaks OVER the top border!
-            comp.portrait_transform.translate_y -= 28.0;
+            comp.portrait_transform.scale *= zoom_boost;
+            comp.portrait_transform.translate_y -= lift_px;
             comp.overlay_tint.inner_shadow_opacity = 0.45;
-            comp.portrait_effects.outer_shadow_opacity = 0.50;
+            comp.portrait_effects.outer_shadow_opacity = 0.48;
+
+            let (extra_erase, pop_mask) =
+                compute_auto_popout_mask(&port.image, Some(&erase_mask), &comp);
+            let masks = PortraitMasks {
+                erase_mask: extra_erase.or(Some(erase_mask)),
+                popout_mask: Some(pop_mask),
+            };
 
             let tok = compose_token_for_export_with_masks(
                 &comp,
-                Some(*ov),
+                Some(ov),
                 None,
                 Some(&port.image),
                 Some(&masks),
@@ -941,7 +925,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 sec,
                 pname,
                 ok && tok.height() >= 256,
-                format!("headroom export {}x{}", tok.width(), tok.height()),
+                format!("3D Auto Pop-Out + contact shadow ({}x{})", tok.width(), tok.height()),
                 Some(suite.rel(&out)),
                 true,
             );

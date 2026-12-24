@@ -610,6 +610,13 @@ fn draw_canvas_toolbar(app: &mut TokenToolApp, ui: &mut Ui) {
                 {
                     app.run_smart_ai_bg_remove(ui.ctx());
                 }
+                if ui
+                    .small_button("Auto Pop-Out")
+                    .on_hover_text("1-Click 3D Pop-Out: cleanly breaks head/helmet/weapon over the top rim with 3D contact shadow while keeping side borders intact")
+                    .clicked()
+                {
+                    app.run_auto_popout(ui.ctx());
+                }
             });
 
             // Contextual second row when a brush, lasso, or magic wand tool is active

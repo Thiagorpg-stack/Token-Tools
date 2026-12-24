@@ -7,30 +7,35 @@ use walkdir::WalkDir;
 
 #[test]
 fn test_all_shipped_overlays_decode_cleanly() {
+    use rayon::prelude::*;
+
     let user_overlays = default_app_home().join("overlays");
     if !user_overlays.is_dir() {
         eprintln!("Skipping shipped overlay sweep: {:?} not present", user_overlays);
         return;
     }
 
-    let mut psd_count = 0usize;
-    let mut raster_count = 0usize;
+    let paths: Vec<std::path::PathBuf> = WalkDir::new(&user_overlays)
+        .into_iter()
+        .filter_map(Result::ok)
+        .map(|e| e.path().to_path_buf())
+        .filter(|p| p.is_file() && is_supported_overlay_path(p))
+        .collect();
 
-    for entry in WalkDir::new(&user_overlays).into_iter().filter_map(Result::ok) {
-        let p = entry.path();
-        if !p.is_file() || !is_supported_overlay_path(p) {
-            continue;
-        }
-        let ov = load_overlay(p)
-            .unwrap_or_else(|e| panic!("Failed to load shipped overlay {:?}: {e}", p));
-        assert!(ov.native_width > 0 && ov.native_height > 0);
-        assert_eq!(ov.overlay_rgba.dimensions(), (ov.native_width, ov.native_height));
-        assert_eq!(ov.mask_alpha.dimensions(), (ov.native_width, ov.native_height));
-        match ov.source_format {
-            OverlaySourceFormat::Psd => psd_count += 1,
-            OverlaySourceFormat::Raster => raster_count += 1,
-        }
-    }
+    let results: Vec<OverlaySourceFormat> = paths
+        .par_iter()
+        .map(|p| {
+            let ov = load_overlay(p)
+                .unwrap_or_else(|e| panic!("Failed to load shipped overlay {:?}: {e}", p));
+            assert!(ov.native_width > 0 && ov.native_height > 0);
+            assert_eq!(ov.overlay_rgba.dimensions(), (ov.native_width, ov.native_height));
+            assert_eq!(ov.mask_alpha.dimensions(), (ov.native_width, ov.native_height));
+            ov.source_format
+        })
+        .collect();
+
+    let psd_count = results.iter().filter(|f| matches!(f, OverlaySourceFormat::Psd)).count();
+    let raster_count = results.iter().filter(|f| matches!(f, OverlaySourceFormat::Raster)).count();
 
     assert!(psd_count >= 150, "Expected >=150 PSD overlays, got {psd_count}");
     assert!(raster_count >= 20, "Expected >=20 raster overlays, got {raster_count}");
@@ -655,4 +660,114 @@ fn test_animated_token_webp_and_gif_roundtrip() {
     let decoded_gif = decode_gif_frames(&gif_bytes).expect("decode animated gif");
     assert_eq!(decoded_gif.len(), 6, "GIF must round-trip 6 frames");
     assert_eq!(decoded_gif[0].0.dimensions(), (64, 64));
+}
+
+
+#[test]
+fn test_transparent_png_ring_auto_masking_and_tormenta_overlays() {
+    use tokentool_core::{compose_token, load_overlay, overlay::load_raster_overlay_bytes, TokenComposition};
+
+    // 1. Synthetic transparent PNG ring (no magenta!) like Tormenta20 & Foundry Tokenizer frames
+    let mut ring = RgbaImage::from_pixel(128, 128, Rgba([0, 0, 0, 0]));
+    for y in 0..128u32 {
+        for x in 0..128u32 {
+            let d = ((x as f32 - 64.0).powi(2) + (y as f32 - 64.0).powi(2)).sqrt();
+            if (48.0..=58.0).contains(&d) {
+                ring.put_pixel(x, y, Rgba([185, 24, 24, 255]));
+            }
+        }
+    }
+    let mut png_bytes = Vec::new();
+    ring.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .expect("encode png");
+
+    let ov = load_raster_overlay_bytes(
+        &png_bytes,
+        Path::new("tormenta_ring.png"),
+        "Tormenta Ring".to_string(),
+        "PNG File".to_string(),
+    )
+    .expect("load transparent png overlay");
+
+    // Exterior corners MUST be masked out (255), interior center MUST be open (0)!
+    assert_eq!(ov.mask_alpha.get_pixel(0, 0)[0], 255, "outer corner must be clipped");
+    assert_eq!(ov.mask_alpha.get_pixel(127, 127)[0], 255, "bottom-right corner must be clipped");
+    assert_eq!(ov.mask_alpha.get_pixel(64, 64)[0], 0, "interior center must remain visible");
+
+    // Composing a solid portrait with this ring MUST leave outer corners 100% transparent!
+    let portrait = RgbaImage::from_pixel(128, 128, Rgba([40, 180, 90, 255]));
+    let mut comp = TokenComposition::default();
+    comp.portrait_transform = LayerTransform::default();
+    comp.overlay_width = 128;
+    comp.overlay_height = 128;
+    comp.auto_crop_export = false;
+    let tok = compose_token(&comp, Some(&ov), None, Some(&portrait), (128, 128));
+    assert_eq!(tok.get_pixel(0, 0)[3], 0, "portrait must NOT bleed into top-left corner outside ring");
+    assert_eq!(tok.get_pixel(127, 0)[3], 0, "portrait must NOT bleed into top-right corner outside ring");
+    assert_eq!(tok.get_pixel(64, 64)[3], 255, "portrait must be visible inside ring center");
+
+    // 2. If user's Tormenta overlays exist locally, verify ALL of them clip corners cleanly!
+    let tormenta_dir = tokentool_core::default_app_home().join("overlays").join("Tormenta");
+    if tormenta_dir.is_dir() {
+        for entry in std::fs::read_dir(&tormenta_dir).unwrap().flatten() {
+            let p = entry.path();
+            if p.is_file() && tokentool_core::is_supported_overlay_path(&p) {
+                let loaded = load_overlay(&p).expect("load Tormenta overlay");
+                let (w, h) = (loaded.native_width, loaded.native_height);
+                assert_eq!(
+                    loaded.mask_alpha.get_pixel(0, 0)[0],
+                    255,
+                    "Tormenta overlay {:?} must mask outer corner",
+                    p
+                );
+                assert_eq!(
+                    loaded.mask_alpha.get_pixel(w / 2, h / 2)[0],
+                    0,
+                    "Tormenta overlay {:?} must keep center open",
+                    p
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_auto_popout_preserves_side_ring_and_breaks_top_arch() {
+    use tokentool_core::{
+        compose_token_with_masks, compute_auto_popout_mask, generate_procedural_overlay,
+        PortraitMasks, ProceduralFrameSpec, TokenComposition,
+    };
+
+    let mut ov_spec = ProceduralFrameSpec::preset_gold_bevel();
+    ov_spec.size = 128;
+    let ov = generate_procedural_overlay(&ov_spec);
+
+    // Transparent portrait with a knight figure occupying center & rising above top of ring
+    let mut port = RgbaImage::from_pixel(128, 128, Rgba([0, 0, 0, 0]));
+    for y in 4..120u32 {
+        for x in 28..100u32 {
+            port.put_pixel(x, y, Rgba([30, 80, 210, 255]));
+        }
+    }
+
+    let mut comp = TokenComposition::default();
+    comp.portrait_transform = LayerTransform::default();
+    comp.overlay_width = 128;
+    comp.overlay_height = 128;
+    comp.portrait_transform.translate_y = -18.0;
+
+    let (em, pop) = compute_auto_popout_mask(&port, None, &comp);
+    // Top of head (x=64, y=10 -> canvas y=-8) should be popped out (> 200)
+    assert!(pop.get_pixel(64, 10)[0] > 200, "top of head must be popped out");
+    // Lower torso/bottom (x=64, y=105 -> canvas y=87) must NOT be popped out (== 0)
+    assert_eq!(pop.get_pixel(64, 105)[0], 0, "lower body must stay behind bottom ring");
+    // Side walls at canvas midline (x=30, y=82 -> canvas y=64) must stay behind side ring (== 0)!
+    assert_eq!(pop.get_pixel(30, 82)[0], 0, "side body must stay behind side ring");
+
+    let masks = PortraitMasks {
+        erase_mask: em,
+        popout_mask: Some(pop),
+    };
+    let tok = compose_token_with_masks(&comp, Some(&ov), None, Some(&port), Some(&masks), (128, 128));
+    assert!(tok.height() > 128, "pop-out headroom should expand canvas");
 }

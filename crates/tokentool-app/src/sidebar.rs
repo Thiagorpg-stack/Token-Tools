@@ -595,6 +595,13 @@ fn draw_portrait_options(app: &mut TokenToolApp, ui: &mut Ui) {
                         {
                             app.run_smart_ai_bg_remove(ui.ctx());
                         }
+                        if ui
+                            .button("3D Auto Pop-Out")
+                            .on_hover_text("Automatically break the character's head/top over the upper border with a 3D contact shadow")
+                            .clicked()
+                        {
+                            app.run_auto_popout(ui.ctx());
+                        }
                         if app.portrait_masks.has_erase() || app.portrait_masks.has_popout() {
                             if ui.button("Clear Masks").clicked() {
                                 app.push_undo_snapshot();

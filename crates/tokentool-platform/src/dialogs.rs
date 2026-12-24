@@ -43,10 +43,14 @@ pub fn pick_open_pdf(initial_dir: Option<&Path>) -> Option<PathBuf> {
 pub fn pick_open_overlays_multi(initial_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut dlg = rfd::FileDialog::new()
         .set_title("Select Overlay Image Files")
-        .add_filter("All Overlay Images", &["psd", "png", "gif", "jpg", "jpeg", "bmp"])
+        .add_filter(
+            "All Overlay Images",
+            &["psd", "png", "webp", "gif", "jpg", "jpeg", "jfif", "bmp"],
+        )
         .add_filter("PSD Files", &["psd"])
         .add_filter("PNG Files", &["png"])
-        .add_filter("JPEG Files", &["jpg", "jpeg"])
+        .add_filter("WebP Files", &["webp"])
+        .add_filter("JPEG Files", &["jpg", "jpeg", "jfif"])
         .add_filter("BMP Files", &["bmp"]);
     if let Some(dir) = initial_dir.filter(|d| d.is_dir()) {
         dlg = dlg.set_directory(dir);

@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-pub const SUPPORTED_OVERLAY_EXTENSIONS: &[&str] = &["psd", "png", "gif", "jpg", "jpeg", "jfif", "bmp"];
+pub const SUPPORTED_OVERLAY_EXTENSIONS: &[&str] = &["psd", "png", "webp", "gif", "jpg", "jpeg", "jfif", "bmp"];
 pub const SUPPORTED_RASTER_EXTENSIONS: &[&str] = &["png", "gif", "jpg", "jpeg", "jfif", "bmp", "webp", "tif", "tiff"];
 
 /// Fixed magenta tolerance in 0..=255 integer channel space (fixing Java v2.2.1's 0..1 float bug).
@@ -465,21 +465,60 @@ pub fn load_raster_overlay_bytes(
         .to_rgba8();
     let (w, h) = img.dimensions();
 
-    let mut overlay_rgba = RgbaImage::new(w, h);
+    let mut overlay_rgba = img.clone();
     let mut mask_alpha = GrayImage::from_pixel(w, h, Luma([0u8]));
 
-    for y in 0..h {
-        for x in 0..w {
+    // Detect whether this raster overlay actually uses classic TokenTool magenta chroma-keying
+    // (opaque #FF00FF covering the canvas perimeter/exterior) vs modern alpha transparency
+    // (which may incidentally contain a few decorative purple/magenta sparkle pixels!).
+    let mut border_magenta = 0usize;
+    let mut border_trans = 0usize;
+    let border_total = ((w + h) * 2).max(1) as usize;
+    for x in 0..w {
+        for y in [0, h.saturating_sub(1)] {
             let px = *img.get_pixel(x, y);
-            if is_magenta_rgba(px, MAGENTA_COLOR_THRESHOLD) {
-                // Magenta pixels are transparent in overlay and opaque (clip-out) in mask
-                overlay_rgba.put_pixel(x, y, Rgba([0, 0, 0, 0]));
-                mask_alpha.put_pixel(x, y, Luma([255]));
-            } else {
-                overlay_rgba.put_pixel(x, y, px);
-                mask_alpha.put_pixel(x, y, Luma([0]));
+            if px[3] < 160 {
+                border_trans += 1;
+            } else if is_magenta_rgba(px, MAGENTA_COLOR_THRESHOLD) {
+                border_magenta += 1;
             }
         }
+    }
+    for y in 0..h {
+        for x in [0, w.saturating_sub(1)] {
+            let px = *img.get_pixel(x, y);
+            if px[3] < 160 {
+                border_trans += 1;
+            } else if is_magenta_rgba(px, MAGENTA_COLOR_THRESHOLD) {
+                border_magenta += 1;
+            }
+        }
+    }
+
+    let uses_magenta_key = border_magenta * 100 >= border_total * 2
+        || (border_trans * 100 < border_total * 5
+            && img
+                .pixels()
+                .filter(|&&px| is_magenta_rgba(px, MAGENTA_COLOR_THRESHOLD))
+                .count()
+                * 100
+                >= (w as usize * h as usize));
+
+    if uses_magenta_key {
+        for y in 0..h {
+            for x in 0..w {
+                let px = *img.get_pixel(x, y);
+                if is_magenta_rgba(px, MAGENTA_COLOR_THRESHOLD) {
+                    // Classic TokenTool magenta chroma-key: transparent in overlay, opaque (clip-out) in mask
+                    overlay_rgba.put_pixel(x, y, Rgba([0, 0, 0, 0]));
+                    mask_alpha.put_pixel(x, y, Luma([255]));
+                }
+            }
+        }
+    } else if let Some(auto_mask) = compute_exterior_transparency_mask(&overlay_rgba) {
+        // Modern transparent PNG/WebP borders (Tormenta20, Foundry Tokenizer, OMFG, community packs):
+        // derive clip mask automatically from exterior transparency while preserving decorative purple pixels!
+        mask_alpha = auto_mask;
     }
 
     Ok(LoadedOverlay {
@@ -491,6 +530,193 @@ pub fn load_raster_overlay_bytes(
         name,
         file_type_label,
     })
+}
+
+/// Automatically derives a TokenTool clip mask (`255` = cut out exterior, `0` = keep interior)
+/// for transparent PNG/WebP frame overlays without magenta chroma-keying.
+fn compute_exterior_transparency_mask(img: &RgbaImage) -> Option<GrayImage> {
+    use std::collections::VecDeque;
+
+    let (w, h) = img.dimensions();
+    if w < 8 || h < 8 {
+        return None;
+    }
+    let n = (w as usize) * (h as usize);
+
+    let raw = img.as_raw();
+    let wu = w as usize;
+    let hu = h as usize;
+
+    // Check if the canvas perimeter actually has transparent pixels (skip opaque square borders like Base, Camo.png)
+    let mut border_trans = 0usize;
+    let border_total = (wu + hu) * 2;
+    for x in 0..wu {
+        if raw[x * 4 + 3] < 160 {
+            border_trans += 1;
+        }
+        if raw[((hu - 1) * wu + x) * 4 + 3] < 160 {
+            border_trans += 1;
+        }
+    }
+    for y in 0..hu {
+        if raw[(y * wu) * 4 + 3] < 160 {
+            border_trans += 1;
+        }
+        if raw[(y * wu + wu - 1) * 4 + 3] < 160 {
+            border_trans += 1;
+        }
+    }
+    if border_trans * 100 < border_total * 5 {
+        return None;
+    }
+
+    // Wall threshold: treat pixels with alpha >= 165 as solid ring wall so soft outer drop shadows
+    // around the border are traversed by exterior flood-fill (preventing portrait bleed under shadows!).
+    let base_wall: Vec<bool> = (0..n).map(|i| raw[i * 4 + 3] >= 165).collect();
+    let total_non_wall = base_wall.iter().filter(|&&b| !b).count();
+    if total_non_wall == 0 {
+        return None;
+    }
+
+    let run_bfs = |wall: &[bool]| -> Vec<bool> {
+        let mut ext = vec![false; n];
+        let mut q = VecDeque::with_capacity(border_total * 2);
+        let mut seed = |idx: usize| {
+            if !wall[idx] && !ext[idx] {
+                ext[idx] = true;
+                q.push_back(idx);
+            }
+        };
+        for x in 0..wu {
+            seed(x);
+            seed((hu - 1) * wu + x);
+        }
+        for y in 0..hu {
+            seed(y * wu);
+            seed(y * wu + wu - 1);
+        }
+        while let Some(idx) = q.pop_front() {
+            let x = idx % wu;
+            let y = idx / wu;
+            if x > 0 {
+                let ni = idx - 1;
+                if !wall[ni] && !ext[ni] {
+                    ext[ni] = true;
+                    q.push_back(ni);
+                }
+            }
+            if x + 1 < wu {
+                let ni = idx + 1;
+                if !wall[ni] && !ext[ni] {
+                    ext[ni] = true;
+                    q.push_back(ni);
+                }
+            }
+            if y > 0 {
+                let ni = idx - wu;
+                if !wall[ni] && !ext[ni] {
+                    ext[ni] = true;
+                    q.push_back(ni);
+                }
+            }
+            if y + 1 < hu {
+                let ni = idx + wu;
+                if !wall[ni] && !ext[ni] {
+                    ext[ni] = true;
+                    q.push_back(ni);
+                }
+            }
+        }
+        ext
+    };
+
+    let mut exterior = run_bfs(&base_wall);
+    let center_idx = (hu / 2) * wu + (wu / 2);
+
+    // If the ring has decorative gaps/notches that let BFS leak into a transparent center,
+    // seal micro-gaps with small morphological dilation of the wall so the interior stays protected!
+    if !base_wall[center_idx] && exterior[center_idx] {
+        for dilate_r in [2i32, 4, 8] {
+            let mut sealed = vec![false; n];
+            let wi = w as i32;
+            let hi = h as i32;
+            for y in 0..hi {
+                for x in 0..wi {
+                    let idx = (y * wi + x) as usize;
+                    if !base_wall[idx] {
+                        continue;
+                    }
+                    let y0 = (y - dilate_r).max(0);
+                    let y1 = (y + dilate_r).min(hi - 1);
+                    let x0 = (x - dilate_r).max(0);
+                    let x1 = (x + dilate_r).min(wi - 1);
+                    for ny in y0..=y1 {
+                        let row = (ny * wi) as usize;
+                        for nx in x0..=x1 {
+                            sealed[row + nx as usize] = true;
+                        }
+                    }
+                }
+            }
+            let cand = run_bfs(&sealed);
+            if !cand[center_idx] {
+                let mut refined = cand;
+                for _ in 0..dilate_r {
+                    let prev = refined.clone();
+                    for y in 0..hu {
+                        let row = y * wu;
+                        for x in 0..wu {
+                            let idx = row + x;
+                            if prev[idx] || base_wall[idx] {
+                                continue;
+                            }
+                            let touches = (x > 0 && prev[idx - 1])
+                                || (x + 1 < wu && prev[idx + 1])
+                                || (y > 0 && prev[idx - wu])
+                                || (y + 1 < hu && prev[idx + wu]);
+                            if touches {
+                                refined[idx] = true;
+                            }
+                        }
+                    }
+                }
+                exterior = refined;
+                break;
+            }
+        }
+    }
+
+    // Tuck the clip boundary 1-3px underneath opaque outer border pixels so anti-aliased edges
+    // and decorative spikes (like Tormenta20 crimson thorns) never leak 1px of rectangular portrait!
+    let tuck_px = ((w.min(h) / 180) as usize).clamp(1, 3);
+    let mut final_mask = exterior;
+    for _ in 0..tuck_px {
+        let prev = final_mask.clone();
+        for y in 0..hu {
+            let row = y * wu;
+            for x in 0..wu {
+                let idx = row + x;
+                if prev[idx] || !base_wall[idx] {
+                    continue;
+                }
+                let touches_ext = (x > 0 && prev[idx - 1])
+                    || (x + 1 < wu && prev[idx + 1])
+                    || (y > 0 && prev[idx - wu])
+                    || (y + 1 < hu && prev[idx + wu]);
+                if touches_ext {
+                    final_mask[idx] = true;
+                }
+            }
+        }
+    }
+
+    let mut out_raw = vec![0u8; n];
+    for (dst, &is_ext) in out_raw.iter_mut().zip(final_mask.iter()) {
+        if is_ext {
+            *dst = 255;
+        }
+    }
+    GrayImage::from_raw(w, h, out_raw)
 }
 
 /// Generate a 100px-wide aspect-preserving thumbnail for an overlay.

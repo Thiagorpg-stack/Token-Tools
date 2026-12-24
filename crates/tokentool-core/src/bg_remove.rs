@@ -283,7 +283,8 @@ pub fn fill_mask_polygon(mask: &mut GrayImage, points: &[(f32, f32)], value: u8)
     }
 }
 
-/// Apply `erase_mask` (`255` = fully transparent) to `img`, optionally softening color fringes.
+/// Apply `erase_mask` (`255` = fully transparent) to `img`, with 2-stage edge halo defringing
+/// (eliminates white/bright background crusts around fur, weapons, capes, and hair).
 pub fn apply_erase_mask(
     img: &RgbaImage,
     erase_mask: &GrayImage,
@@ -311,21 +312,52 @@ pub fn apply_erase_mask(
         }
     }
 
-    // Light halo decontamination on semi-transparent boundary pixels: pulls RGB from nearest opaque interior neighbor
-    if decontaminate_halos {
+    if decontaminate_halos && w >= 5 && h >= 5 {
         let snapshot = out.clone();
-        for y in 1..h.saturating_sub(1) {
-            for x in 1..w.saturating_sub(1) {
+        // Identify deeply-interior opaque pixels (not directly adjacent to transparency)
+        let mut deep_opaque = vec![false; (w as usize) * (h as usize)];
+        for y in 1..(h - 1) {
+            for x in 1..(w - 1) {
                 let p = snapshot.get_pixel(x, y).0;
-                if p[3] == 0 || p[3] >= 245 {
+                if p[3] < 248 {
                     continue;
                 }
+                let all_solid = snapshot.get_pixel(x - 1, y)[3] >= 240
+                    && snapshot.get_pixel(x + 1, y)[3] >= 240
+                    && snapshot.get_pixel(x, y - 1)[3] >= 240
+                    && snapshot.get_pixel(x, y + 1)[3] >= 240;
+                deep_opaque[(y * w + x) as usize] = all_solid;
+            }
+        }
+
+        // Pull true foreground RGB from nearby deeply-interior pixels onto semi-transparent
+        // and 1px outer boundary pixels to eliminate bright/white halo crusts!
+        let wi = w as i32;
+        let hi = h as i32;
+        for y in 1..(h - 1) {
+            for x in 1..(w - 1) {
+                let p = snapshot.get_pixel(x, y).0;
+                if p[3] == 0 {
+                    continue;
+                }
+                let idx = (y * w + x) as usize;
+                let is_boundary = !deep_opaque[idx];
+                if !is_boundary {
+                    continue;
+                }
+
+                // Sample deeply-interior opaque pixels in a 5x5 neighborhood
                 let mut sum = [0u32; 3];
                 let mut cnt = 0u32;
-                for ny in (y - 1)..=(y + 1) {
-                    for nx in (x - 1)..=(x + 1) {
-                        let np = snapshot.get_pixel(nx, ny).0;
-                        if np[3] >= 245 {
+                let y0 = (y as i32 - 2).max(0);
+                let y1 = (y as i32 + 2).min(hi - 1);
+                let x0 = (x as i32 - 2).max(0);
+                let x1 = (x as i32 + 2).min(wi - 1);
+                for ny in y0..=y1 {
+                    for nx in x0..=x1 {
+                        let nidx = (ny as u32 * w + nx as u32) as usize;
+                        if deep_opaque[nidx] {
+                            let np = snapshot.get_pixel(nx as u32, ny as u32).0;
                             sum[0] += np[0] as u32;
                             sum[1] += np[1] as u32;
                             sum[2] += np[2] as u32;
@@ -334,10 +366,26 @@ pub fn apply_erase_mask(
                     }
                 }
                 if cnt > 0 {
-                    let r = ((p[0] as u32 + (sum[0] / cnt) * 2) / 3) as u8;
-                    let g = ((p[1] as u32 + (sum[1] / cnt) * 2) / 3) as u8;
-                    let b = ((p[2] as u32 + (sum[2] / cnt) * 2) / 3) as u8;
-                    out.put_pixel(x, y, Rgba([r, g, b, p[3]]));
+                    let avg_r = (sum[0] / cnt) as f32;
+                    let avg_g = (sum[1] / cnt) as f32;
+                    let avg_b = (sum[2] / cnt) as f32;
+                    let p_luma = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
+                    let avg_luma = 0.299 * avg_r + 0.587 * avg_g + 0.114 * avg_b;
+
+                    // Stronger color replacement if semi-transparent OR suspiciously bright white fringe
+                    let is_white_fringe = p_luma > 215.0 && (p_luma - avg_luma) > 28.0;
+                    if p[3] < 245 || is_white_fringe {
+                        let blend = if is_white_fringe { 0.85 } else { 0.72 };
+                        let r = (p[0] as f32 * (1.0 - blend) + avg_r * blend).round().clamp(0.0, 255.0) as u8;
+                        let g = (p[1] as f32 * (1.0 - blend) + avg_g * blend).round().clamp(0.0, 255.0) as u8;
+                        let b = (p[2] as f32 * (1.0 - blend) + avg_b * blend).round().clamp(0.0, 255.0) as u8;
+                        let a = if is_white_fringe && p[3] >= 200 {
+                            (p[3] as f32 * 0.78).round() as u8
+                        } else {
+                            p[3]
+                        };
+                        out.put_pixel(x, y, Rgba([r, g, b, a]));
+                    }
                 }
             }
         }
@@ -345,8 +393,104 @@ pub fn apply_erase_mask(
     out
 }
 
+/// 1-Click **Auto Pop-Out ("3D Frame Break")** mask generator!
+/// Uses a smooth parabolic upper-arch transition inside the token ring interior (`y_cut(x) = -0.04 - 0.65 * x^2`)
+/// so the character's head, helmet, horns, ears, or raised weapon cleanly break OVER the top border
+/// while keeping the side & bottom border 100% continuous and unbroken!
+///
+/// If the portrait has an opaque background and no `existing_erase` mask, automatically runs
+/// `smart_foreground_cutout` first so background pixels never bleed over the ring.
+/// Returns `(optional_new_erase_mask, popout_mask)`.
+pub fn compute_auto_popout_mask(
+    portrait: &RgbaImage,
+    existing_erase: Option<&GrayImage>,
+    comp: &crate::model::TokenComposition,
+) -> (Option<GrayImage>, GrayImage) {
+    let (pw, ph) = portrait.dimensions();
+    if pw == 0 || ph == 0 {
+        return (None, GrayImage::new(pw, ph));
+    }
+
+    // 1. Ensure clean subject cutout (transparent background) so Pop-Out never floats a square background block!
+    let mut new_erase: Option<GrayImage> = None;
+    let effective_erase: Option<&GrayImage> = if existing_erase.is_some() {
+        existing_erase
+    } else {
+        // Check if portrait already has transparent perimeter
+        let mut trans = 0u32;
+        let perim = (pw + ph) * 2;
+        for x in 0..pw {
+            if portrait.get_pixel(x, 0)[3] < 30 { trans += 1; }
+            if portrait.get_pixel(x, ph - 1)[3] < 30 { trans += 1; }
+        }
+        for y in 0..ph {
+            if portrait.get_pixel(0, y)[3] < 30 { trans += 1; }
+            if portrait.get_pixel(pw - 1, y)[3] < 30 { trans += 1; }
+        }
+        if trans * 100 < perim * 35 {
+            new_erase = Some(crate::ai_bg::smart_foreground_cutout(portrait, 0.52));
+            new_erase.as_ref()
+        } else {
+            None
+        }
+    };
+
+    // 2. Project each portrait pixel into normalized ring coordinates `(nx, ny)` in `[-1..1]`
+    //    matching `render_transformed_layer` exactly.
+    let tf = &comp.portrait_transform;
+    let half_w = (comp.overlay_width.max(1) as f64) * 0.5;
+    let half_h = (comp.overlay_height.max(1) as f64) * 0.5;
+    let scx = pw as f64 * 0.5;
+    let scy = ph as f64 * 0.5;
+    let rad = tf.rotation_deg.to_radians();
+    let cos_r = rad.cos();
+    let sin_r = rad.sin();
+    let sign_x = if tf.flip_x { -1.0 } else { 1.0 };
+    let sign_y = if tf.flip_y { -1.0 } else { 1.0 };
+
+    let mut pop = GrayImage::from_pixel(pw, ph, Luma([0u8]));
+
+    for py in 0..ph {
+        let ly = (py as f64 + 0.5 - scy) * sign_y * tf.scale;
+        for px in 0..pw {
+            // Respect subject alpha cleanly (skip background pixels!)
+            let mut a = portrait.get_pixel(px, py)[3];
+            if let Some(em) = effective_erase {
+                let keep = 255u16.saturating_sub(em.get_pixel(px, py)[0] as u16);
+                a = ((a as u16 * keep) / 255) as u8;
+            }
+            if a < 12 {
+                continue;
+            }
+
+            let lx = (px as f64 + 0.5 - scx) * sign_x * tf.scale;
+            let dx = lx * cos_r - ly * sin_r + tf.translate_x;
+            let dy = lx * sin_r + ly * cos_r + tf.translate_y;
+
+            let nx = (dx / half_w) as f32;
+            let ny = (dy / half_h) as f32;
+
+            // Parabolic arch curve:
+            //   - At center (nx = 0): transition at ny = -0.16 (safely inside upper ring opening)
+            //   - At sides (|nx| = 0.85): rises to ny = -0.68 (keeps left & right ring walls 100% intact!)
+            //   - Prevents hard horizontal slicing across left/right sides of the circular frame!
+            let arch_y = -0.16 - 0.72 * nx * nx;
+            let feather = 0.14f32;
+            if ny < arch_y + feather {
+                let t = ((arch_y + feather - ny) / (2.0 * feather)).clamp(0.0, 1.0);
+                // Smoothstep curve for invisible internal junction
+                let s = t * t * (3.0 - 2.0 * t);
+                let val = (s * 255.0).round().clamp(0.0, 255.0) as u8;
+                pop.put_pixel(px, py, Luma([val]));
+            }
+        }
+    }
+
+    (new_erase, pop)
+}
+
 /// Fast separable box/Gaussian feather on a single-channel mask.
-fn feather_mask_in_place(mask: &mut GrayImage, radius: f32) {
+pub(crate) fn feather_mask_in_place(mask: &mut GrayImage, radius: f32) {
     let r = radius.ceil() as i32;
     if r <= 0 {
         return;

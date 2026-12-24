@@ -15,11 +15,12 @@ use std::path::PathBuf;
 use tokentool_assets::i18n::SUPPORTED_LOCALES;
 use tokentool_core::{
     auto_corner_remove_bg, compose_foundry_dynamic_subject, compose_token_for_export_with_masks,
-    load_overlay, render_animation_frames, run_batch_export, smart_ai_remove_bg, smart_auto_frame,
-    write_animated_token_file, write_image_file_with_quality, write_rptok_file, ActiveLayer,
-    AnimatedOutputFormat, AppPaths, BatchInputItem, BatchOutputTarget, LayerTransform,
-    OutputImageFormat, PortraitMasks, SmartFrameFocus, TokenAnimationEffect, TokenAnimationSpec,
-    TokenComposition, WindowGeometry, RPTOOLS_URL,
+    compute_auto_popout_mask, load_overlay, render_animation_frames, run_batch_export,
+    smart_ai_remove_bg, smart_auto_frame, write_animated_token_file,
+    write_image_file_with_quality, write_rptok_file, ActiveLayer, AnimatedOutputFormat, AppPaths,
+    BatchInputItem, BatchOutputTarget, LayerTransform, OutputImageFormat, PortraitMasks,
+    SmartFrameFocus, TokenAnimationEffect, TokenAnimationSpec, TokenComposition, WindowGeometry,
+    RPTOOLS_URL,
 };
 use tokentool_pdf::{export_printable_pdf, PaperSize, PrintLayoutMode, PrintSheetConfig, PrintSheetItem};
 use walkdir::WalkDir;
@@ -550,6 +551,7 @@ fn run_cli_render(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut auto_bg = false;
     let mut smart_bg = false;
     let mut smart_frame = false;
+    let mut auto_popout = false;
     let mut foundry_ring = false;
     let mut comp = TokenComposition::default();
     comp.portrait_transform = LayerTransform::default();
@@ -610,6 +612,7 @@ fn run_cli_render(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--auto-bg" => auto_bg = true,
             "--smart-bg" => smart_bg = true,
             "--smart-frame" => smart_frame = true,
+            "--auto-popout" => auto_popout = true,
             "--foundry-ring" => foundry_ring = true,
             "--base" => comp.overlay_use_as_base = true,
             "--unclipped" => comp.clip_portrait = false,
@@ -655,6 +658,15 @@ fn run_cli_render(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 SmartFrameFocus::PortraitHead,
             );
             comp.portrait_transform = res.transform;
+        }
+    }
+    if auto_popout {
+        if let Some(ref p) = portrait {
+            let (new_em, pop) = compute_auto_popout_mask(p, masks.erase_mask.as_ref(), &comp);
+            if let Some(em) = new_em {
+                masks.erase_mask = Some(em);
+            }
+            masks.popout_mask = Some(pop);
         }
     }
 

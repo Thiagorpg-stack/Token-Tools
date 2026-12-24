@@ -165,12 +165,15 @@ pub fn compose_token_with_masks(
         }
     }
 
-    // 6. Pop-Out ("3D Frame Break") layer: renders painted portrait regions ABOVE the overlay!
+    // 6. Pop-Out ("3D Frame Break") layer: renders painted portrait regions ABOVE the overlay
+    //    with gentle edge feathering AND a realistic 3D contact shadow cast onto the border ring!
     if has_popout {
         if let (Some(ref proc_port), Some(pop_mask)) =
             (&processed_portrait, masks.and_then(|m| m.popout_mask.as_ref()))
         {
-            let pop_src = mask_portrait_keep_where(proc_port, pop_mask);
+            let mut smooth_pop = pop_mask.clone();
+            crate::bg_remove::feather_mask_in_place(&mut smooth_pop, 1.5);
+            let pop_src = mask_portrait_keep_where(proc_port, &smooth_pop);
             let pop_layer = render_transformed_layer(
                 &pop_src,
                 &comp.portrait_transform,
@@ -178,6 +181,50 @@ pub fn compose_token_with_masks(
                 canvas_h,
                 comp.portrait_effects.opacity,
             );
+
+            // 3D Contact Drop Shadow cast by the protruding subject onto the border ring beneath it
+            let shadow_sigma = ((out_w.min(out_h) as f32) * 0.022).clamp(2.0, 14.0);
+            let ox = ((out_w as f32) * 0.010).round() as i32;
+            let oy = ((out_h as f32) * 0.018).round() as i32;
+            let mut pop_shadow_src = RgbaImage::from_pixel(canvas_w, canvas_h, Rgba([0, 0, 0, 0]));
+            for y in 0..canvas_h {
+                for x in 0..canvas_w {
+                    let a = pop_layer.get_pixel(x, y)[3];
+                    if a == 0 {
+                        continue;
+                    }
+                    let sx = x as i32 + ox;
+                    let sy = y as i32 + oy;
+                    if sx >= 0 && sy >= 0 && (sx as u32) < canvas_w && (sy as u32) < canvas_h {
+                        pop_shadow_src.put_pixel(
+                            sx as u32,
+                            sy as u32,
+                            Rgba([0, 0, 0, ((a as f32) * 0.56).round().clamp(0.0, 255.0) as u8]),
+                        );
+                    }
+                }
+            }
+            let pop_shadow = gaussian_blur_rgba(&pop_shadow_src, shadow_sigma);
+            // Clip contact shadow strictly onto existing underlying token/ring pixels so it falls
+            // ON the ring (3D overlap depth) without muddying transparent canvas outside!
+            for y in 0..canvas_h {
+                for x in 0..canvas_w {
+                    let dst = composite.get_pixel_mut(x, y);
+                    if dst[3] == 0 {
+                        continue;
+                    }
+                    let sh = pop_shadow.get_pixel(x, y);
+                    if sh[3] == 0 {
+                        continue;
+                    }
+                    let sa = (sh[3] as f32 / 255.0) * (dst[3] as f32 / 255.0);
+                    let dim = 1.0 - sa;
+                    dst[0] = (dst[0] as f32 * dim).round().clamp(0.0, 255.0) as u8;
+                    dst[1] = (dst[1] as f32 * dim).round().clamp(0.0, 255.0) as u8;
+                    dst[2] = (dst[2] as f32 * dim).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+
             alpha_blend_over(&mut composite, &pop_layer, 0, 0, 1.0);
         }
     }
