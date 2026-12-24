@@ -697,6 +697,64 @@ fn refine_mask_fullres_and_clean_specks(
         }
     }
 
+    // Step 2b: Flat pure-white (#F6F6F6..#FFFFFF) sticker-backdrop pocket cleanup
+    // (catches pre-framed white-circle tokens like Golem whose outer corners are black but whose
+    // interior backdrop between arms/legs is flat pure white #FFFFFF, without touching shaded clothing!)
+    {
+        let min_white_pocket = (n / 300).max(64);
+        let mut wvis = vec![false; n];
+        let mut wcomp = Vec::new();
+        let mut wq = VecDeque::new();
+        let is_pure_white = |i: usize| -> bool {
+            let r = raw[i * 4];
+            let g = raw[i * 4 + 1];
+            let b = raw[i * 4 + 2];
+            r >= 246 && g >= 246 && b >= 246
+        };
+        for start in 0..n {
+            if wvis[start] || mraw[start] >= 180 || !is_pure_white(start) {
+                continue;
+            }
+            wcomp.clear();
+            let mut touches_erased_edge = false;
+            wvis[start] = true;
+            wq.push_back(start);
+            while let Some(idx) = wq.pop_front() {
+                wcomp.push(idx);
+                let px = idx % wu;
+                let py = idx / wu;
+                let neigh = [
+                    (px > 0, idx.wrapping_sub(1)),
+                    (px + 1 < wu, idx + 1),
+                    (py > 0, idx.wrapping_sub(wu)),
+                    (py + 1 < hu, idx + wu),
+                ];
+                for (ok, ni) in neigh {
+                    if !ok {
+                        touches_erased_edge = true;
+                        continue;
+                    }
+                    if mraw[ni] >= 180 {
+                        touches_erased_edge = true;
+                        continue;
+                    }
+                    if !wvis[ni] && is_pure_white(ni) {
+                        wvis[ni] = true;
+                        wq.push_back(ni);
+                    }
+                }
+            }
+            if touches_erased_edge
+                && wcomp.len() >= min_white_pocket
+                && wcomp.len() * 100 < n * 35
+            {
+                for &idx in &wcomp {
+                    mraw[idx] = 255;
+                }
+            }
+        }
+    }
+
     // Step 3: Detached tiny speck / corner watermark removal
     let mut fg_visited = vec![false; n];
     let mut components: Vec<Vec<usize>> = Vec::new();

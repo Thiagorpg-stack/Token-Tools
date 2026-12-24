@@ -315,25 +315,6 @@ pub fn compose_foundry_dynamic_subject(
     let processed = apply_portrait_effects(&erased, &comp.portrait_effects);
 
     let sf = subject_scale_factor.clamp(0.45, 0.96);
-    let scale_ratio = (sz as f64 / comp.overlay_width.max(1) as f64) * sf;
-    let mut tf = comp.portrait_transform;
-    tf.translate_x *= scale_ratio;
-    tf.translate_y *= scale_ratio;
-    tf.scale *= scale_ratio;
-
-    let mut rendered = render_transformed_layer(&processed, &tf, sz, sz, comp.portrait_effects.opacity);
-
-    // Optional explicit pop-out mask projected to Foundry subject canvas
-    let explicit_pop: Option<RgbaImage> = masks
-        .and_then(|m| m.popout_mask.as_ref())
-        .filter(|_| masks.map(PortraitMasks::has_popout).unwrap_or(false))
-        .map(|pm| {
-            let mut smooth = pm.clone();
-            crate::bg_remove::feather_mask_in_place(&mut smooth, 1.5);
-            let pop_src = mask_portrait_keep_where(&processed, &smooth);
-            render_transformed_layer(&pop_src, &tf, sz, sz, comp.portrait_effects.opacity)
-        });
-
     let center = sz as f32 * 0.5;
     let r_ring = center * sf as f32;
 
@@ -365,6 +346,40 @@ pub fn compose_foundry_dynamic_subject(
     } else {
         false
     };
+
+    let scale_ratio = (sz as f64 / comp.overlay_width.max(1) as f64) * sf;
+    let mut tf = comp.portrait_transform;
+    tf.translate_x *= scale_ratio;
+    tf.translate_y *= scale_ratio;
+    tf.scale *= scale_ratio;
+
+    // For full-bleed non-cutout scenes (e.g., wide landscape illustrations like Ezequias),
+    // guarantee the scaled portrait fills the entire Foundry circle diameter so the top & bottom
+    // of the circle are NEVER flattened!
+    if !has_clean_upper_cutout && pw > 0 && ph > 0 {
+        let ring_diam = (r_ring as f64) * 2.0 + 2.0;
+        let min_fill_scale = (ring_diam / pw as f64).max(ring_diam / ph as f64);
+        if tf.scale < min_fill_scale {
+            tf.scale = min_fill_scale;
+        }
+        let max_tx = (pw as f64 * 0.5 * tf.scale - r_ring as f64 - 1.0).max(0.0);
+        let max_ty = (ph as f64 * 0.5 * tf.scale - r_ring as f64 - 1.0).max(0.0);
+        tf.translate_x = tf.translate_x.clamp(-max_tx, max_tx);
+        tf.translate_y = tf.translate_y.clamp(-max_ty, max_ty);
+    }
+
+    let mut rendered = render_transformed_layer(&processed, &tf, sz, sz, comp.portrait_effects.opacity);
+
+    // Optional explicit pop-out mask projected to Foundry subject canvas
+    let explicit_pop: Option<RgbaImage> = masks
+        .and_then(|m| m.popout_mask.as_ref())
+        .filter(|_| masks.map(PortraitMasks::has_popout).unwrap_or(false))
+        .map(|pm| {
+            let mut smooth = pm.clone();
+            crate::bg_remove::feather_mask_in_place(&mut smooth, 1.5);
+            let pop_src = mask_portrait_keep_where(&processed, &smooth);
+            render_transformed_layer(&pop_src, &tf, sz, sz, comp.portrait_effects.opacity)
+        });
 
     // Apply anti-aliased Foundry circular ring clip:
     // - Inside `r_ring`: keep 100%
