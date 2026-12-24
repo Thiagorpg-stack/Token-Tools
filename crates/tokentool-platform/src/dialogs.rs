@@ -1,0 +1,82 @@
+use std::path::{Path, PathBuf};
+use tokentool_core::OutputImageFormat;
+
+pub fn pick_open_image(title: &str, initial_dir: Option<&Path>) -> Option<PathBuf> {
+    let mut dlg = rfd::FileDialog::new()
+        .set_title(title)
+        .add_filter(
+            "All Images",
+            &["png", "webp", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "psd"],
+        )
+        .add_filter("WebP Image", &["webp"])
+        .add_filter("PNG Image", &["png"])
+        .add_filter("JPEG Image", &["jpg", "jpeg"])
+        .add_filter("GIF Image", &["gif"])
+        .add_filter("TIFF Image", &["tif", "tiff"]);
+    if let Some(dir) = initial_dir.filter(|d| d.is_dir()) {
+        dlg = dlg.set_directory(dir);
+    }
+    dlg.pick_file()
+}
+
+pub fn pick_open_pdf(initial_dir: Option<&Path>) -> Option<PathBuf> {
+    let mut dlg = rfd::FileDialog::new()
+        .set_title("Select PDF")
+        .add_filter("PDF Files", &["pdf"]);
+    if let Some(dir) = initial_dir.filter(|d| d.is_dir()) {
+        dlg = dlg.set_directory(dir);
+    }
+    dlg.pick_file()
+}
+
+pub fn pick_open_overlays_multi(initial_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut dlg = rfd::FileDialog::new()
+        .set_title("Select Overlay Image Files")
+        .add_filter("All Overlay Images", &["psd", "png", "gif", "jpg", "jpeg", "bmp"])
+        .add_filter("PSD Files", &["psd"])
+        .add_filter("PNG Files", &["png"])
+        .add_filter("JPEG Files", &["jpg", "jpeg"])
+        .add_filter("BMP Files", &["bmp"]);
+    if let Some(dir) = initial_dir.filter(|d| d.is_dir()) {
+        dlg = dlg.set_directory(dir);
+    }
+    dlg.pick_files().unwrap_or_default()
+}
+
+pub fn pick_save_token(
+    initial_dir: Option<&Path>,
+    initial_file_name: &str,
+    preferred_format: OutputImageFormat,
+    include_rptok: bool,
+) -> Option<PathBuf> {
+    let mut dlg = rfd::FileDialog::new()
+        .set_title("Save as Image")
+        .set_file_name(initial_file_name);
+
+    // Put preferred format first so OS dialog selects it by default
+    dlg = dlg.add_filter(preferred_format.description(), &[preferred_format.extension()]);
+    for &fmt in OutputImageFormat::ALL {
+        if fmt != preferred_format {
+            dlg = dlg.add_filter(fmt.description(), &[fmt.extension()]);
+        }
+    }
+    if include_rptok {
+        dlg = dlg.add_filter("MapTool Token (.rptok)", &["rptok"]);
+    }
+    if let Some(dir) = initial_dir.filter(|d| d.is_dir()) {
+        dlg = dlg.set_directory(dir);
+    }
+    dlg.save_file()
+}
+
+pub fn pick_export_folder(initial_dir: Option<&Path>) -> Option<PathBuf> {
+    let mut dlg = rfd::FileDialog::new().set_title("Select Export Directory");
+    if let Some(dir) = initial_dir.filter(|d| d.is_dir()) {
+        dlg = dlg.set_directory(dir);
+    }
+    dlg.pick_folder()
+}
+
+pub fn open_url(url: &str) {
+    let _ = open::that(url);
+}

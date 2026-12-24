@@ -1,0 +1,562 @@
+use crate::model::{LayerTransform, LoadedOverlay, PortraitEffects, TokenComposition};
+use image::{imageops::FilterType, GrayImage, Rgba, RgbaImage};
+
+/// Pure-Rust deterministic token compositing engine.
+///
+/// Matches TokenTool 2.2.1's `ImageUtil.composePreview` semantics while fixing:
+/// - `autoCropImage` 1 px off-by-one truncation (now inclusive `[min..=max]`).
+/// - Crisp export centering onto exact `(overlay_width, overlay_height)` when `clip_portrait` is on.
+pub fn compose_token(
+    comp: &TokenComposition,
+    overlay: Option<&LoadedOverlay>,
+    background: Option<&RgbaImage>,
+    portrait: Option<&RgbaImage>,
+    unclipped_canvas_size: (u32, u32),
+) -> RgbaImage {
+    let out_w = comp.overlay_width.max(1);
+    let out_h = comp.overlay_height.max(1);
+
+    let (canvas_w, canvas_h, ov_origin_x, ov_origin_y) = if comp.clip_portrait {
+        (out_w, out_h, 0i32, 0i32)
+    } else {
+        let cw = unclipped_canvas_size.0.max(out_w);
+        let ch = unclipped_canvas_size.1.max(out_h);
+        (cw, ch, ((cw - out_w) / 2) as i32, ((ch - out_h) / 2) as i32)
+    };
+
+    // 1. Background layer (solid color + transformed background image)
+    let mut bg_layer = RgbaImage::from_pixel(canvas_w, canvas_h, Rgba(comp.background_color));
+    if let Some(bg_img) = background {
+        let rendered_bg = render_transformed_layer(
+            bg_img,
+            &comp.background_transform,
+            canvas_w,
+            canvas_h,
+            1.0,
+        );
+        alpha_blend_over(&mut bg_layer, &rendered_bg, 0, 0, 1.0);
+    }
+
+    // 2. Portrait layer (transformed portrait + Glow -> GaussianBlur -> Opacity)
+    let mut portrait_layer = RgbaImage::from_pixel(canvas_w, canvas_h, Rgba([0, 0, 0, 0]));
+    if let Some(port_img) = portrait {
+        let processed = apply_portrait_effects(port_img, &comp.portrait_effects);
+        portrait_layer = render_transformed_layer(
+            &processed,
+            &comp.portrait_transform,
+            canvas_w,
+            canvas_h,
+            comp.portrait_effects.opacity,
+        );
+    }
+
+    // 3. Scaled Overlay & Mask (respecting aspect lock / fit dimensions)
+    let (scaled_overlay, scaled_mask) = if let Some(ov) = overlay {
+        let (fit_w, fit_h) = compute_fit_size(
+            ov.native_width,
+            ov.native_height,
+            out_w,
+            out_h,
+            comp.overlay_aspect_locked,
+        );
+        let ov_scaled = resize_rgba(&ov.overlay_rgba, fit_w, fit_h);
+        let mask_scaled = resize_gray(&ov.mask_alpha, fit_w, fit_h);
+        (Some(ov_scaled), Some(mask_scaled))
+    } else {
+        (None, None)
+    };
+
+    // 4. Mask clipping (when clip_portrait is true)
+    if comp.clip_portrait {
+        if let Some(ref mask) = scaled_mask {
+            let (mw, mh) = mask.dimensions();
+            // Place clipped bg and portrait centered inside (out_w, out_h) if aspect-locked overlay is non-square
+            let ox = ((out_w.saturating_sub(mw)) / 2) as i32;
+            let oy = ((out_h.saturating_sub(mh)) / 2) as i32;
+            bg_layer = clip_region_with_mask(&bg_layer, mask, ox, oy);
+            portrait_layer = clip_region_with_mask(&portrait_layer, mask, ox, oy);
+        }
+    }
+
+    // 5. Z-Order composition
+    let mut composite = bg_layer;
+    let ov_offset = if let Some(ref ov_img) = scaled_overlay {
+        let (ow, oh) = ov_img.dimensions();
+        (
+            ov_origin_x + ((out_w.saturating_sub(ow)) / 2) as i32,
+            ov_origin_y + ((out_h.saturating_sub(oh)) / 2) as i32,
+        )
+    } else {
+        (ov_origin_x, ov_origin_y)
+    };
+
+    if comp.overlay_use_as_base {
+        // Send to Back: Background -> Overlay -> Portrait
+        if let Some(ref ov_img) = scaled_overlay {
+            alpha_blend_over(&mut composite, ov_img, ov_offset.0, ov_offset.1, comp.overlay_opacity);
+        }
+        alpha_blend_over(&mut composite, &portrait_layer, 0, 0, 1.0);
+    } else {
+        // Normal: Background -> Portrait -> Overlay
+        alpha_blend_over(&mut composite, &portrait_layer, 0, 0, 1.0);
+        if let Some(ref ov_img) = scaled_overlay {
+            alpha_blend_over(&mut composite, ov_img, ov_offset.0, ov_offset.1, comp.overlay_opacity);
+        }
+    }
+
+    // 6. Auto-crop tight non-transparent bounding box
+    auto_crop(&composite)
+}
+
+/// Produce final export token image:
+/// When `clip_portrait` is true, centers the auto-cropped token onto exact `overlay_width x overlay_height`.
+pub fn compose_token_for_export(
+    comp: &TokenComposition,
+    overlay: Option<&LoadedOverlay>,
+    background: Option<&RgbaImage>,
+    portrait: Option<&RgbaImage>,
+    unclipped_canvas_size: (u32, u32),
+) -> RgbaImage {
+    let cropped = compose_token(comp, overlay, background, portrait, unclipped_canvas_size);
+    if comp.clip_portrait {
+        let target_w = comp.overlay_width.max(cropped.width());
+        let target_h = comp.overlay_height.max(cropped.height());
+        center_on_canvas(&cropped, target_w, target_h)
+    } else {
+        cropped
+    }
+}
+
+/// Compose portrait with background color & background image (used for `useBackgroundOnDrag`).
+pub fn compose_portrait_with_background(
+    portrait: &RgbaImage,
+    bg_color: [u8; 4],
+    bg_image: Option<&RgbaImage>,
+) -> RgbaImage {
+    let (w, h) = portrait.dimensions();
+    let Some((min_x, min_y, max_x, max_y)) = non_transparent_bounds(portrait) else {
+        return RgbaImage::from_pixel(1, 1, Rgba([0, 0, 0, 0]));
+    };
+    let cw = max_x - min_x + 1;
+    let ch = max_y - min_y + 1;
+    let mut out = RgbaImage::from_pixel(cw, ch, Rgba(bg_color));
+    if let Some(bg) = bg_image {
+        // Draw background centered behind portrait viewport
+        let bx = (w as i32 - bg.width() as i32) / 2 - min_x as i32;
+        let by = (h as i32 - bg.height() as i32) / 2 - min_y as i32;
+        alpha_blend_over(&mut out, bg, bx, by, 1.0);
+    }
+    alpha_blend_over(&mut out, portrait, -(min_x as i32), -(min_y as i32), 1.0);
+    out
+}
+
+/// Compute fit dimensions honoring JavaFX `ImageView.preserveRatio`.
+pub fn compute_fit_size(
+    native_w: u32,
+    native_h: u32,
+    fit_w: u32,
+    fit_h: u32,
+    preserve_ratio: bool,
+) -> (u32, u32) {
+    if !preserve_ratio || native_w == 0 || native_h == 0 {
+        return (fit_w.max(1), fit_h.max(1));
+    }
+    let scale = (fit_w as f64 / native_w as f64).min(fit_h as f64 / native_h as f64);
+    let rw = ((native_w as f64) * scale).round().max(1.0) as u32;
+    let rh = ((native_h as f64) * scale).round().max(1.0) as u32;
+    (rw, rh)
+}
+
+fn resize_rgba(img: &RgbaImage, w: u32, h: u32) -> RgbaImage {
+    if img.width() == w && img.height() == h {
+        return img.clone();
+    }
+    image::imageops::resize(img, w, h, FilterType::CatmullRom)
+}
+
+fn resize_gray(img: &GrayImage, w: u32, h: u32) -> GrayImage {
+    if img.width() == w && img.height() == h {
+        return img.clone();
+    }
+    image::imageops::resize(img, w, h, FilterType::Nearest)
+}
+
+/// Clip `src` against `mask` directly (matching size): keeps pixel where `mask.alpha == 0`.
+pub fn clip_with_mask(src: &RgbaImage, mask: &GrayImage) -> RgbaImage {
+    let w = mask.width().min(src.width());
+    let h = mask.height().min(src.height());
+    let mut out = RgbaImage::from_pixel(w, h, Rgba([0, 0, 0, 0]));
+    for y in 0..h {
+        for x in 0..w {
+            if mask.get_pixel(x, y)[0] == 0 {
+                out.put_pixel(x, y, *src.get_pixel(x, y));
+            }
+        }
+    }
+    out
+}
+
+fn clip_region_with_mask(src: &RgbaImage, mask: &GrayImage, ox: i32, oy: i32) -> RgbaImage {
+    let (sw, sh) = src.dimensions();
+    let (mw, mh) = mask.dimensions();
+    let mut out = RgbaImage::from_pixel(sw, sh, Rgba([0, 0, 0, 0]));
+    for my in 0..mh {
+        let sy = oy + my as i32;
+        if sy < 0 || sy >= sh as i32 {
+            continue;
+        }
+        for mx in 0..mw {
+            let sx = ox + mx as i32;
+            if sx < 0 || sx >= sw as i32 {
+                continue;
+            }
+            if mask.get_pixel(mx, my)[0] == 0 {
+                out.put_pixel(sx as u32, sy as u32, *src.get_pixel(sx as u32, sy as u32));
+            }
+        }
+    }
+    out
+}
+
+/// Render an image centered inside `(dst_w, dst_h)` with `(translate_x, translate_y, scale, rotation_deg)`.
+pub fn render_transformed_layer(
+    src: &RgbaImage,
+    tf: &LayerTransform,
+    dst_w: u32,
+    dst_h: u32,
+    opacity: f32,
+) -> RgbaImage {
+    let mut dst = RgbaImage::from_pixel(dst_w, dst_h, Rgba([0, 0, 0, 0]));
+    let (sw, sh) = src.dimensions();
+    if sw == 0 || sh == 0 || tf.scale <= 1e-6 || opacity <= 0.0 {
+        return dst;
+    }
+
+    let dcx = dst_w as f64 * 0.5 + tf.translate_x;
+    let dcy = dst_h as f64 * 0.5 + tf.translate_y;
+    let scx = sw as f64 * 0.5;
+    let scy = sh as f64 * 0.5;
+
+    let rad = (-tf.rotation_deg).to_radians();
+    let cos_r = rad.cos();
+    let sin_r = rad.sin();
+    let inv_scale = 1.0 / tf.scale;
+    let op = opacity.clamp(0.0, 1.0);
+
+    for dy in 0..dst_h {
+        let vy = (dy as f64 + 0.5) - dcy;
+        for dx in 0..dst_w {
+            let vx = (dx as f64 + 0.5) - dcx;
+            // Inverse rotate & inverse scale into source image space
+            let sx = (vx * cos_r - vy * sin_r) * inv_scale + scx - 0.5;
+            let sy = (vx * sin_r + vy * cos_r) * inv_scale + scy - 0.5;
+
+            if sx < -1.0 || sy < -1.0 || sx >= sw as f64 || sy >= sh as f64 {
+                continue;
+            }
+
+            let mut px = sample_bilinear(src, sx, sy);
+            if op < 1.0 {
+                px[3] = ((px[3] as f32) * op).round().clamp(0.0, 255.0) as u8;
+            }
+            if px[3] > 0 {
+                dst.put_pixel(dx, dy, px);
+            }
+        }
+    }
+    dst
+}
+
+#[inline]
+fn sample_bilinear(img: &RgbaImage, sx: f64, sy: f64) -> Rgba<u8> {
+    let w = img.width() as i32;
+    let h = img.height() as i32;
+    let x0 = sx.floor() as i32;
+    let y0 = sy.floor() as i32;
+    let fx = (sx - x0 as f64) as f32;
+    let fy = (sy - y0 as f64) as f32;
+
+    let get = |x: i32, y: i32| -> [f32; 4] {
+        if x < 0 || y < 0 || x >= w || y >= h {
+            return [0.0; 4];
+        }
+        let p = img.get_pixel(x as u32, y as u32).0;
+        let a = p[3] as f32 / 255.0;
+        // Premultiply for halo-free bilinear interpolation around transparent borders
+        [p[0] as f32 * a, p[1] as f32 * a, p[2] as f32 * a, a]
+    };
+
+    let c00 = get(x0, y0);
+    let c10 = get(x0 + 1, y0);
+    let c01 = get(x0, y0 + 1);
+    let c11 = get(x0 + 1, y0 + 1);
+
+    let w00 = (1.0 - fx) * (1.0 - fy);
+    let w10 = fx * (1.0 - fy);
+    let w01 = (1.0 - fx) * fy;
+    let w11 = fx * fy;
+
+    let a = c00[3] * w00 + c10[3] * w10 + c01[3] * w01 + c11[3] * w11;
+    if a <= 1e-5 {
+        return Rgba([0, 0, 0, 0]);
+    }
+    let r = (c00[0] * w00 + c10[0] * w10 + c01[0] * w01 + c11[0] * w11) / a;
+    let g = (c00[1] * w00 + c10[1] * w10 + c01[1] * w01 + c11[1] * w11) / a;
+    let b = (c00[2] * w00 + c10[2] * w10 + c01[2] * w01 + c11[2] * w11) / a;
+
+    Rgba([
+        r.round().clamp(0.0, 255.0) as u8,
+        g.round().clamp(0.0, 255.0) as u8,
+        b.round().clamp(0.0, 255.0) as u8,
+        (a * 255.0).round().clamp(0.0, 255.0) as u8,
+    ])
+}
+
+/// Apply JavaFX-equivalent portrait effect chain: `Glow(level)` followed by `GaussianBlur(radius)`.
+pub fn apply_portrait_effects(src: &RgbaImage, effects: &PortraitEffects) -> RgbaImage {
+    let mut img = src.clone();
+    if effects.glow_level > 0.001 {
+        apply_glow_in_place(&mut img, effects.glow_level.clamp(0.0, 1.0));
+    }
+    if effects.blur_radius > 0.05 {
+        img = gaussian_blur_rgba(&img, effects.blur_radius.clamp(0.0, 63.0));
+    }
+    img
+}
+
+/// Highlight bloom/glow modeled after JavaFX's `Glow` effect (brightens bright pixels + soft bloom).
+fn apply_glow_in_place(img: &mut RgbaImage, level: f32) {
+    // 1. Extract bright highlights above threshold (1.0 - level) and softly blur them
+    let (w, h) = img.dimensions();
+    let threshold = (1.0 - 0.7 * level).clamp(0.15, 0.95);
+    let mut highlights = RgbaImage::from_pixel(w, h, Rgba([0, 0, 0, 0]));
+    for (x, y, px) in img.enumerate_pixels() {
+        let a = px[3] as f32 / 255.0;
+        if a <= 0.0 {
+            continue;
+        }
+        let r = px[0] as f32 / 255.0;
+        let g = px[1] as f32 / 255.0;
+        let b = px[2] as f32 / 255.0;
+        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        if lum > threshold {
+            let boost = ((lum - threshold) / (1.0 - threshold + 1e-4)).clamp(0.0, 1.0);
+            highlights.put_pixel(
+                x,
+                y,
+                Rgba([
+                    (r * boost * 255.0).round().clamp(0.0, 255.0) as u8,
+                    (g * boost * 255.0).round().clamp(0.0, 255.0) as u8,
+                    (b * boost * 255.0).round().clamp(0.0, 255.0) as u8,
+                    px[3],
+                ]),
+            );
+        }
+    }
+    let bloom = gaussian_blur_rgba(&highlights, 3.0 + level * 6.0);
+    // 2. Additively screen-blend bloom & slight luminance lift onto portrait
+    for y in 0..h {
+        for x in 0..w {
+            let p = img.get_pixel(x, y).0;
+            if p[3] == 0 {
+                continue;
+            }
+            let b = bloom.get_pixel(x, y).0;
+            let lift = 1.0 + level * 0.35;
+            let nr = (p[0] as f32 * lift + b[0] as f32 * level * 0.85)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            let ng = (p[1] as f32 * lift + b[1] as f32 * level * 0.85)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            let nb = (p[2] as f32 * lift + b[2] as f32 * level * 0.85)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            img.put_pixel(x, y, Rgba([nr, ng, nb, p[3]]));
+        }
+    }
+}
+
+/// Fast separable premultiplied-alpha Gaussian blur (`radius` in `0..=63`, `sigma = radius / 3.0`).
+pub fn gaussian_blur_rgba(src: &RgbaImage, radius: f32) -> RgbaImage {
+    let r = radius.ceil() as i32;
+    if r <= 0 {
+        return src.clone();
+    }
+    let sigma = (radius / 3.0).max(0.35);
+    let two_sigma_sq = 2.0 * sigma * sigma;
+    let mut kernel = Vec::with_capacity((2 * r + 1) as usize);
+    let mut sum = 0.0f32;
+    for k in -r..=r {
+        let v = (-(k * k) as f32 / two_sigma_sq).exp();
+        kernel.push(v);
+        sum += v;
+    }
+    for v in &mut kernel {
+        *v /= sum;
+    }
+
+    let (w, h) = src.dimensions();
+    let wi = w as i32;
+    let hi = h as i32;
+
+    // Premultiplied float buffer
+    let mut buf_a = vec![[0.0f32; 4]; (w * h) as usize];
+    for (i, px) in src.pixels().enumerate() {
+        let a = px[3] as f32 / 255.0;
+        buf_a[i] = [px[0] as f32 * a, px[1] as f32 * a, px[2] as f32 * a, a];
+    }
+
+    // Horizontal pass
+    let mut buf_b = vec![[0.0f32; 4]; (w * h) as usize];
+    for y in 0..hi {
+        let row = (y * wi) as usize;
+        for x in 0..wi {
+            let mut acc = [0.0f32; 4];
+            for (ki, &weight) in kernel.iter().enumerate() {
+                let sx = (x + ki as i32 - r).clamp(0, wi - 1) as usize;
+                let s = buf_a[row + sx];
+                acc[0] += s[0] * weight;
+                acc[1] += s[1] * weight;
+                acc[2] += s[2] * weight;
+                acc[3] += s[3] * weight;
+            }
+            buf_b[row + x as usize] = acc;
+        }
+    }
+
+    // Vertical pass + un-premultiply
+    let mut out = RgbaImage::new(w, h);
+    for y in 0..hi {
+        for x in 0..wi {
+            let mut acc = [0.0f32; 4];
+            for (ki, &weight) in kernel.iter().enumerate() {
+                let sy = (y + ki as i32 - r).clamp(0, hi - 1) as usize;
+                let s = buf_b[sy * (w as usize) + x as usize];
+                acc[0] += s[0] * weight;
+                acc[1] += s[1] * weight;
+                acc[2] += s[2] * weight;
+                acc[3] += s[3] * weight;
+            }
+            let a = acc[3];
+            if a <= 1e-5 {
+                out.put_pixel(x as u32, y as u32, Rgba([0, 0, 0, 0]));
+            } else {
+                out.put_pixel(
+                    x as u32,
+                    y as u32,
+                    Rgba([
+                        (acc[0] / a).round().clamp(0.0, 255.0) as u8,
+                        (acc[1] / a).round().clamp(0.0, 255.0) as u8,
+                        (acc[2] / a).round().clamp(0.0, 255.0) as u8,
+                        (a * 255.0).round().clamp(0.0, 255.0) as u8,
+                    ]),
+                );
+            }
+        }
+    }
+    out
+}
+
+/// Porter-Duff SrcOver alpha blend of `src` onto `dst` at `(ox, oy)` with extra `opacity`.
+pub fn alpha_blend_over(dst: &mut RgbaImage, src: &RgbaImage, ox: i32, oy: i32, opacity: f32) {
+    let (dw, dh) = dst.dimensions();
+    let (sw, sh) = src.dimensions();
+    let op = opacity.clamp(0.0, 1.0);
+    if op <= 0.0 {
+        return;
+    }
+
+    for sy in 0..sh {
+        let dy = oy + sy as i32;
+        if dy < 0 || dy >= dh as i32 {
+            continue;
+        }
+        for sx in 0..sw {
+            let dx = ox + sx as i32;
+            if dx < 0 || dx >= dw as i32 {
+                continue;
+            }
+            let sp = src.get_pixel(sx, sy).0;
+            let sa = (sp[3] as f32 / 255.0) * op;
+            if sa <= 0.0 {
+                continue;
+            }
+            let dp = dst.get_pixel(dx as u32, dy as u32).0;
+            let da = dp[3] as f32 / 255.0;
+            let out_a = sa + da * (1.0 - sa);
+            if out_a <= 1e-5 {
+                dst.put_pixel(dx as u32, dy as u32, Rgba([0, 0, 0, 0]));
+            } else {
+                let r = (sp[0] as f32 * sa + dp[0] as f32 * da * (1.0 - sa)) / out_a;
+                let g = (sp[1] as f32 * sa + dp[1] as f32 * da * (1.0 - sa)) / out_a;
+                let b = (sp[2] as f32 * sa + dp[2] as f32 * da * (1.0 - sa)) / out_a;
+                dst.put_pixel(
+                    dx as u32,
+                    dy as u32,
+                    Rgba([
+                        r.round().clamp(0.0, 255.0) as u8,
+                        g.round().clamp(0.0, 255.0) as u8,
+                        b.round().clamp(0.0, 255.0) as u8,
+                        (out_a * 255.0).round().clamp(0.0, 255.0) as u8,
+                    ]),
+                );
+            }
+        }
+    }
+}
+
+pub fn non_transparent_bounds(img: &RgbaImage) -> Option<(u32, u32, u32, u32)> {
+    let (w, h) = img.dimensions();
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut found = false;
+
+    for y in 0..h {
+        for x in 0..w {
+            if img.get_pixel(x, y)[3] > 0 {
+                found = true;
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if found {
+        Some((min_x, min_y, max_x, max_y))
+    } else {
+        None
+    }
+}
+
+/// Crop tightly to inclusive non-transparent pixel bounds (fixing Java v2.2.1's 1px truncation bug).
+pub fn auto_crop(img: &RgbaImage) -> RgbaImage {
+    let Some((min_x, min_y, max_x, max_y)) = non_transparent_bounds(img) else {
+        return RgbaImage::from_pixel(1, 1, Rgba([0, 0, 0, 0]));
+    };
+    let cw = max_x - min_x + 1;
+    let ch = max_y - min_y + 1;
+    let mut out = RgbaImage::new(cw, ch);
+    for y in 0..ch {
+        for x in 0..cw {
+            out.put_pixel(x, y, *img.get_pixel(min_x + x, min_y + y));
+        }
+    }
+    out
+}
+
+/// Center `img` on a transparent canvas of `(target_w, target_h)` (matches `ImageUtil.resizeCanvas`).
+pub fn center_on_canvas(img: &RgbaImage, target_w: u32, target_h: u32) -> RgbaImage {
+    let (w, h) = img.dimensions();
+    if w == target_w && h == target_h {
+        return img.clone();
+    }
+    let mut out = RgbaImage::from_pixel(target_w.max(1), target_h.max(1), Rgba([0, 0, 0, 0]));
+    let ox = (target_w as i32 - w as i32) / 2;
+    let oy = (target_h as i32 - h as i32) / 2;
+    alpha_blend_over(&mut out, img, ox, oy, 1.0);
+    out
+}

@@ -1,0 +1,6 @@
+/target/
+/.tools/
+*.rptok
+*.log
+.DS_Store
+Thumbs.db

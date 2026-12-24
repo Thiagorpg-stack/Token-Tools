@@ -1,0 +1,17 @@
+[package]
+name = "tokentool-platform"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tokentool-core = { path = "../tokentool-core" }
+image.workspace = true
+arboard.workspace = true
+rfd.workspace = true
+ureq.workspace = true
+open.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["implement"] }
+windows-core = "0.58"

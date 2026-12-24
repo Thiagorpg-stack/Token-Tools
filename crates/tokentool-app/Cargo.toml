@@ -1,0 +1,20 @@
+[package]
+name = "tokentool-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "tokentool"
+path = "src/main.rs"
+
+[dependencies]
+tokentool-core = { path = "../tokentool-core" }
+tokentool-assets = { path = "../tokentool-assets" }
+tokentool-pdf = { path = "../tokentool-pdf" }
+tokentool-platform = { path = "../tokentool-platform" }
+eframe.workspace = true
+egui.workspace = true
+image.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+walkdir.workspace = true

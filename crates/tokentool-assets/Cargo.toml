@@ -1,0 +1,10 @@
+[package]
+name = "tokentool-assets"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tokentool-core = { path = "../tokentool-core" }
+image.workspace = true
+flate2 = "1"
+thiserror.workspace = true

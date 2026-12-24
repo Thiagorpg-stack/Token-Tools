@@ -1,0 +1,14 @@
+[package]
+name = "tokentool-pdf"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tokentool-core = { path = "../tokentool-core" }
+image.workspace = true
+lopdf.workspace = true
+pdfium-render.workspace = true
+md-5.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+flate2 = "1"
