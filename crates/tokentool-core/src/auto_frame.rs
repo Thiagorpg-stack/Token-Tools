@@ -110,10 +110,13 @@ pub fn smart_auto_frame(
         }
     }
 
-    // 2. Compute tight foreground bounding box using 2%..98% mass quantiles
+    // 2. Compute tight foreground bounding box using exact crown/edge threshold
+    //    (using peak-relative row/col presence instead of cumulative mass quantiles so a narrow
+    //    head above a wide cloak/armor is NEVER clipped off!)
     let mut row_mass = vec![0.0f32; h as usize];
     let mut col_mass = vec![0.0f32; w as usize];
-    let mut total_mass = 0.0f32;
+    let mut peak_row = 0.0f32;
+    let mut peak_col = 0.0f32;
     for y in 0..h {
         let mut rm = 0.0f32;
         for x in 0..w {
@@ -122,11 +125,18 @@ pub fn smart_auto_frame(
             col_mass[x as usize] += v;
         }
         row_mass[y as usize] = rm;
-        total_mass += rm;
+        if rm > peak_row {
+            peak_row = rm;
+        }
+    }
+    for &cm in &col_mass {
+        if cm > peak_col {
+            peak_col = cm;
+        }
     }
 
-    let (fy0, fy1) = quantile_bounds(&row_mass, total_mass, 0.01, 0.99);
-    let (fx0, fx1) = quantile_bounds(&col_mass, total_mass, 0.015, 0.985);
+    let (fy0, fy1) = presence_bounds(&row_mass, peak_row * 0.03);
+    let (fx0, fx1) = presence_bounds(&col_mass, peak_col * 0.03);
     let fw = (fx1 - fx0).max(4) as f32;
     let fh = (fy1 - fy0).max(4) as f32;
 
@@ -156,9 +166,11 @@ pub fn smart_auto_frame(
             (cx, cy, r)
         }
         SmartFrameFocus::PortraitHead | SmartFrameFocus::UpperBody => {
-            // Search band for head/face: top 4% .. 48% of foreground height
-            let band_top = fy0 + ((fh * 0.03).round() as u32);
-            let band_bot = (fy0 + ((fh * if is_full_or_three_quarter { 0.36 } else { 0.54 }).round() as u32))
+            // Search band for head/face: for tall full-body standing figures, a humanoid head
+            // sits in the top ~24% of the subject height; for busts/squares, top ~50%.
+            let band_top = fy0;
+            let band_frac = if is_full_or_three_quarter { 0.25 } else { 0.50 };
+            let band_bot = (fy0 + (fh * band_frac).round() as u32)
                 .min(fy1)
                 .max(band_top + 2);
 
@@ -170,10 +182,12 @@ pub fn smart_auto_frame(
 
             for y in band_top..band_bot {
                 let rel_y = (y - band_top) as f32 / (band_bot - band_top).max(1) as f32;
-                // Bell preference peaking around upper-middle of head band (eyes/helm area)
-                let y_prior = (1.0 - (rel_y - 0.44).abs() * 1.4).clamp(0.25, 1.0);
+                // Bell preference peaking around eye/face level of head band
+                let y_prior = (1.0 - (rel_y - 0.46).abs() * 1.35).clamp(0.25, 1.0);
                 let mut row_x0 = w;
                 let mut row_x1 = 0u32;
+                let mut row_wx = 0.0f32;
+                let mut row_w = 0.0f32;
                 for x in fx0..=fx1.min(w - 1) {
                     let idx = (y * w + x) as usize;
                     let m = fg[idx];
@@ -181,13 +195,19 @@ pub fn smart_auto_frame(
                         row_x0 = row_x0.min(x);
                         row_x1 = row_x1.max(x);
                     }
-                    // Combine foreground presence + facial detail + slight warm/skin/visor cue
                     let px = small.get_pixel(x, y);
                     let skin_cue = skin_or_focal_cue(px[0], px[1], px[2]);
-                    let weight = m * y_prior * (0.45 + 0.9 * (detail[idx] / 40.0).min(1.5) + 0.35 * skin_cue);
-                    w_x_sum += x as f32 * weight;
-                    w_y_sum += y as f32 * weight;
-                    w_total += weight;
+                    let weight = m * (0.45 + 0.9 * (detail[idx] / 40.0).min(1.5) + 0.40 * skin_cue);
+                    row_wx += x as f32 * weight;
+                    row_w += weight;
+                }
+                if row_w > 1e-4 {
+                    // Normalize per-row mass so wide armored shoulders NEVER drown out the narrower head!
+                    let row_cx = row_wx / row_w;
+                    let row_score = y_prior * (0.6 + 0.4 * (row_w / fw.max(1.0)).min(1.5));
+                    w_x_sum += row_cx * row_score;
+                    w_y_sum += y as f32 * row_score;
+                    w_total += row_score;
                 }
                 if row_x1 > row_x0 {
                     head_width_sum += (row_x1 - row_x0) as f32;
@@ -203,25 +223,25 @@ pub fn smart_auto_frame(
             let hy = if w_total > 1e-3 {
                 w_y_sum / w_total
             } else {
-                fy0 as f32 + fh * if is_full_or_three_quarter { 0.18 } else { 0.36 }
+                fy0 as f32 + fh * if is_full_or_three_quarter { 0.13 } else { 0.34 }
             };
 
             let avg_head_w = if head_rows > 0 {
                 head_width_sum / head_rows as f32
             } else {
-                fw * 0.45
+                fw * 0.42
             };
 
             // Estimate head+shoulders framing radius
             let base_r = if is_full_or_three_quarter {
-                let head_h_est = (fh * 0.22).max(avg_head_w * 0.72);
-                head_h_est.max(fw * 0.30).min(fw * 0.62)
+                let head_h_est = (fh * 0.18).max(avg_head_w * 0.85);
+                head_h_est.max(fw * 0.28).min(fw * 0.62)
             } else {
                 fw.min(fh) * 0.44
             };
             let r = match focus {
-                SmartFrameFocus::PortraitHead => base_r * 1.15,
-                SmartFrameFocus::UpperBody => base_r * 1.55,
+                SmartFrameFocus::PortraitHead => base_r * 1.18,
+                SmartFrameFocus::UpperBody => base_r * 1.60,
                 SmartFrameFocus::FullSubject => fw.max(fh) * 0.5,
             };
             (hx, hy, r.max(8.0))
@@ -268,10 +288,10 @@ pub fn smart_auto_frame(
     let mut tx = (target_x - target_w as f64 * 0.5) - (orig_fx as f64 - ow as f64 * 0.5) * scale;
     let mut ty = (target_y - target_h as f64 * 0.5) - (orig_fy as f64 - oh as f64 * 0.5) * scale;
 
-    // Ensure the subject's top crown (`bbox[1]`) stays comfortably inside the upper token edge (min ~8% headroom)
+    // Ensure the subject's top crown (`bbox[1]`) stays comfortably inside the upper token edge (min ~12% headroom)
     if focus != SmartFrameFocus::FullSubject {
         let crown_dst_y = target_h as f64 * 0.5 + ty + (bbox[1] as f64 - oh as f64 * 0.5) * scale;
-        let min_crown_y = target_h as f64 * 0.08;
+        let min_crown_y = target_h as f64 * 0.12;
         let max_crown_y = target_h as f64 * 0.24;
         if crown_dst_y < min_crown_y {
             ty += min_crown_y - crown_dst_y;
@@ -305,27 +325,18 @@ pub fn smart_auto_frame(
     }
 }
 
-fn quantile_bounds(hist: &[f32], total: f32, q_lo: f32, q_hi: f32) -> (u32, u32) {
-    if hist.is_empty() || total <= 1e-6 {
+fn presence_bounds(hist: &[f32], min_val: f32) -> (u32, u32) {
+    if hist.is_empty() || min_val <= 1e-6 {
         return (0, hist.len().saturating_sub(1) as u32);
     }
-    let lo_t = total * q_lo;
-    let hi_t = total * q_hi;
-    let mut acc = 0.0f32;
-    let mut lo = 0u32;
-    let mut hi = (hist.len() - 1) as u32;
-    let mut found_lo = false;
-    for (i, &v) in hist.iter().enumerate() {
-        acc += v;
-        if !found_lo && acc >= lo_t {
-            lo = i as u32;
-            found_lo = true;
-        }
-        if acc >= hi_t {
-            hi = i as u32;
-            break;
-        }
-    }
+    let lo = hist
+        .iter()
+        .position(|&v| v >= min_val)
+        .unwrap_or(0) as u32;
+    let hi = hist
+        .iter()
+        .rposition(|&v| v >= min_val)
+        .unwrap_or(hist.len().saturating_sub(1)) as u32;
     (lo, hi.max(lo))
 }
 

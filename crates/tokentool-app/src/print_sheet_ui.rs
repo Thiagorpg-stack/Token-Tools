@@ -76,13 +76,13 @@ impl PrintSheetState {
                     }
                     let mut added = 0usize;
                     for p in files {
-                        if let Ok(img) = image::open(&p) {
+                        if let Ok(img) = tokentool_core::open_rgba_image(&p) {
                             let stem = p
                                 .file_stem()
                                 .and_then(|s| s.to_str())
                                 .unwrap_or("token")
                                 .to_string();
-                            self.add_token(stem, img.to_rgba8(), 1);
+                            self.add_token(stem, img, 1);
                             added += 1;
                         }
                     }

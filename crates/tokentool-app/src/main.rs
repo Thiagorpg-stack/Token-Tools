@@ -620,11 +620,11 @@ fn run_cli_render(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     let out = out_path.ok_or("Missing required --out <file> argument")?;
     let portrait = match portrait_path {
-        Some(p) => Some(image::open(p)?.to_rgba8()),
+        Some(p) => Some(tokentool_core::open_rgba_image(&p)?),
         None => None,
     };
     let background = match background_path {
-        Some(p) => Some(image::open(p)?.to_rgba8()),
+        Some(p) => Some(tokentool_core::open_rgba_image(&p)?),
         None => None,
     };
     let overlay = match overlay_path {
@@ -754,8 +754,7 @@ fn run_cli_batch(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         if !p.is_file() {
             continue;
         }
-        if let Ok(img) = image::open(p) {
-            let rgba = img.to_rgba8();
+        if let Ok(rgba) = tokentool_core::open_rgba_image(p) {
             let tf = if smart_frame {
                 smart_auto_frame(
                     &rgba,
@@ -866,7 +865,7 @@ fn run_cli_print(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     let mut items = Vec::new();
     if inp.is_file() {
-        let img = image::open(&inp)?.to_rgba8();
+        let img = tokentool_core::open_rgba_image(&inp)?;
         let name = inp
             .file_stem()
             .and_then(|s| s.to_str())
@@ -882,7 +881,7 @@ fn run_cli_print(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         for entry in WalkDir::new(&inp).max_depth(3).into_iter().filter_map(Result::ok) {
             let p = entry.path();
             if p.is_file() {
-                if let Ok(img) = image::open(p) {
+                if let Ok(img) = tokentool_core::open_rgba_image(p) {
                     let name = p
                         .file_stem()
                         .and_then(|s| s.to_str())
@@ -890,7 +889,7 @@ fn run_cli_print(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                         .to_string();
                     items.push(PrintSheetItem {
                         name,
-                        image: img.to_rgba8(),
+                        image: img,
                         copies,
                         size_mm: None,
                     });
@@ -969,7 +968,7 @@ fn run_cli_animate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     let out = out_path.ok_or("Missing required --out <file.webp|file.gif> argument")?;
     let portrait = match portrait_path {
-        Some(p) => Some(image::open(p)?.to_rgba8()),
+        Some(p) => Some(tokentool_core::open_rgba_image(&p)?),
         None => None,
     };
     let overlay = match overlay_path {

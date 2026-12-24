@@ -7,6 +7,10 @@ edition.workspace = true
 name = "tokentool"
 path = "src/main.rs"
 
+[[bin]]
+name = "tokentool-e2e"
+path = "src/bin/e2e_suite.rs"
+
 [dependencies]
 tokentool-core = { path = "../tokentool-core" }
 tokentool-assets = { path = "../tokentool-assets" }
@@ -15,6 +19,9 @@ tokentool-platform = { path = "../tokentool-platform" }
 eframe.workspace = true
 egui.workspace = true
 image.workspace = true
+image-webp.workspace = true
+rayon.workspace = true
+zip.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 walkdir.workspace = true

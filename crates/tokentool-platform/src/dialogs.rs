@@ -6,11 +6,11 @@ pub fn pick_open_image(title: &str, initial_dir: Option<&Path>) -> Option<PathBu
         .set_title(title)
         .add_filter(
             "All Images",
-            &["png", "webp", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "psd"],
+            &["png", "webp", "jpg", "jpeg", "jfif", "gif", "bmp", "tif", "tiff", "psd"],
         )
         .add_filter("WebP Image", &["webp"])
         .add_filter("PNG Image", &["png"])
-        .add_filter("JPEG Image", &["jpg", "jpeg"])
+        .add_filter("JPEG Image", &["jpg", "jpeg", "jfif"])
         .add_filter("GIF Image", &["gif"])
         .add_filter("TIFF Image", &["tif", "tiff"]);
     if let Some(dir) = initial_dir.filter(|d| d.is_dir()) {
@@ -22,7 +22,7 @@ pub fn pick_open_image(title: &str, initial_dir: Option<&Path>) -> Option<PathBu
 pub fn pick_open_images_multi(title: &str, initial_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut dlg = rfd::FileDialog::new().set_title(title).add_filter(
         "All Images",
-        &["png", "webp", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "psd"],
+        &["png", "webp", "jpg", "jpeg", "jfif", "gif", "bmp", "tif", "tiff", "psd"],
     );
     if let Some(dir) = initial_dir.filter(|d| d.is_dir()) {
         dlg = dlg.set_directory(dir);

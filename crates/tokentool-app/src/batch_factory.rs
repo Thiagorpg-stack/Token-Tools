@@ -95,7 +95,7 @@ impl BatchFactoryState {
             let img_res = if ext == "psd" {
                 load_overlay(&p).map(|o| o.overlay_rgba).ok()
             } else {
-                image::open(&p).ok().map(|i| i.to_rgba8())
+                tokentool_core::open_rgba_image(&p).ok()
             };
             if let Some(rgba) = img_res {
                 let stem = p
@@ -539,7 +539,7 @@ fn is_batch_image(path: &std::path::Path) -> bool {
         .map(|e| {
             matches!(
                 e.to_ascii_lowercase().as_str(),
-                "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff" | "psd"
+                "png" | "jpg" | "jpeg" | "jfif" | "webp" | "gif" | "bmp" | "tif" | "tiff" | "psd"
             )
         })
         .unwrap_or(false)

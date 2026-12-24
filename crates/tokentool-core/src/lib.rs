@@ -45,7 +45,7 @@ pub use model::*;
 pub use naming::{clean_file_name, format_numbered_stem, search_url, unique_file_path};
 pub use overlay::{
     is_magenta_rgba, is_supported_overlay_path, load_overlay, load_overlay_thumbnail,
-    OverlayThumbCache,
+    open_rgba_image, OverlayThumbCache,
 };
 pub use storage::{
     compare_versions, default_app_home, is_newer_version, load_config, load_style_preset,

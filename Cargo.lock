@@ -3408,6 +3408,8 @@ dependencies = [
  "eframe",
  "egui",
  "image",
+ "image-webp",
+ "rayon",
  "tokentool-assets",
  "tokentool-core",
  "tokentool-pdf",
@@ -3415,6 +3417,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "walkdir",
+ "zip",
 ]
 
 [[package]]

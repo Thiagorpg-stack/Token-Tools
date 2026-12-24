@@ -1,5 +1,6 @@
 /target/
 /.tools/
+/e2e-output/
 *.rptok
 *.log
 .DS_Store

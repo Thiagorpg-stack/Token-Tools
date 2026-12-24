@@ -1173,9 +1173,7 @@ impl TokenToolApp {
                 .map(|o| o.overlay_rgba)
                 .map_err(|e| e.to_string())
         } else {
-            image::open(path)
-                .map(|i| i.to_rgba8())
-                .map_err(|e| e.to_string())
+            tokentool_core::open_rgba_image(path)
         };
 
         match img {

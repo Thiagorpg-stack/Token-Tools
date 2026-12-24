@@ -223,10 +223,11 @@ pub fn export_printable_pdf(
     let pages_id = doc.new_object_id();
     let mut page_ids = Vec::with_capacity(plan.page_count);
 
-    // Pre-encode each unique `(item_index, size_bucket)` once as a 300 DPI JPEG XObject!
-    let mut xobj_cache: HashMap<usize, (ObjectId, String)> = HashMap::new();
+    // Pre-encode each unique item once as a 300 DPI JPEG XObject + record whether corners are opaque (rectangular token vs circular)
+    let mut xobj_cache: HashMap<usize, (ObjectId, String, bool)> = HashMap::new();
     for (idx, item) in items.iter().enumerate() {
         let size_mm = item.size_mm.unwrap_or(cfg.default_size_mm).clamp(12.0, 180.0);
+        let is_rect_token = is_rectangular_token(&item.image);
         let rgb_card = match cfg.mode {
             PrintLayoutMode::FlatTokens => render_flat_token_300dpi(&item.image, size_mm, cfg.bleed_mm),
             PrintLayoutMode::PaperStandees => render_paper_standee_300dpi(&item.image, size_mm, cfg),
@@ -246,7 +247,7 @@ pub fn export_printable_pdf(
             jpeg_bytes,
         );
         let xobj_id = doc.add_object(img_stream);
-        xobj_cache.insert(idx, (xobj_id, format!("Im{idx}")));
+        xobj_cache.insert(idx, (xobj_id, format!("Im{idx}"), is_rect_token));
     }
 
     let page_w_pt = plan.page_w_mm * MM_TO_PT;
@@ -257,7 +258,7 @@ pub fn export_printable_pdf(
         let mut page_xobjs = lopdf::Dictionary::new();
 
         for slot in plan.slots.iter().filter(|s| s.page_index == page_idx) {
-            if let Some(&(xobj_id, ref res_name)) = xobj_cache.get(&slot.item_index) {
+            if let Some(&(xobj_id, ref res_name, is_rect_token)) = xobj_cache.get(&slot.item_index) {
                 page_xobjs.set(res_name.as_bytes().to_vec(), Object::Reference(xobj_id));
 
                 let x_pt = slot.x_mm * MM_TO_PT;
@@ -275,11 +276,22 @@ pub fn export_printable_pdf(
                     match cfg.mode {
                         PrintLayoutMode::FlatTokens => {
                             let bleed_pt = cfg.bleed_mm.clamp(0.0, 4.0) * MM_TO_PT;
-                            let cx = x_pt + w_pt * 0.5;
-                            let cy = y_pt + h_pt * 0.5;
-                            let r = ((w_pt.min(h_pt) * 0.5) - bleed_pt).max(4.0);
-                            // Crisp subtle circular cut guide (4-arc cubic Bezier circle)
-                            ops.push_str(&pdf_circle_stroke(cx, cy, r, 0.45, [0.45, 0.45, 0.45]));
+                            if is_rect_token {
+                                // Rectangular / Card token: crisp box cut line inside bleed margin
+                                let rx = x_pt + bleed_pt;
+                                let ry = y_pt + bleed_pt;
+                                let rw = (w_pt - bleed_pt * 2.0).max(4.0);
+                                let rh = (h_pt - bleed_pt * 2.0).max(4.0);
+                                ops.push_str(&format!(
+                                    "q 0.45 w 0.45 0.45 0.45 RG {rx:.3} {ry:.3} {rw:.3} {rh:.3} re S Q\n"
+                                ));
+                            } else {
+                                let cx = x_pt + w_pt * 0.5;
+                                let cy = y_pt + h_pt * 0.5;
+                                let r = ((w_pt.min(h_pt) * 0.5) - bleed_pt).max(4.0);
+                                // Crisp subtle circular cut guide (4-arc cubic Bezier circle)
+                                ops.push_str(&pdf_circle_stroke(cx, cy, r, 0.45, [0.45, 0.45, 0.45]));
+                            }
                             // Subtle corner crop ticks outside bleed box
                             ops.push_str(&pdf_corner_ticks(x_pt, y_pt, w_pt, h_pt, 2.5));
                         }
@@ -423,14 +435,15 @@ fn render_paper_standee_300dpi(
         }
     }
 
-    // Fit artwork cleanly inside `(w * 0.90, art_h * 0.92)` anchored near the base edge
-    let max_aw = ((w as f32) * 0.90).round().max(16.0) as u32;
-    let max_ah = ((art_h as f32) * 0.92).round().max(16.0) as u32;
-    let (sw, sh) = token.dimensions();
+    // Trim empty transparent margins so cutout sprites print heroically tall & full-scale!
+    let cropped = tokentool_core::auto_crop(token);
+    let max_aw = ((w as f32) * 0.92).round().max(16.0) as u32;
+    let max_ah = ((art_h as f32) * 0.94).round().max(16.0) as u32;
+    let (sw, sh) = cropped.dimensions();
     let scale = (max_aw as f32 / sw.max(1) as f32).min(max_ah as f32 / sh.max(1) as f32);
     let fw = ((sw as f32 * scale).round() as u32).max(1);
     let fh = ((sh as f32 * scale).round() as u32).max(1);
-    let front = image::imageops::resize(token, fw, fh, FilterType::Lanczos3);
+    let front = image::imageops::resize(&cropped, fw, fh, FilterType::Lanczos3);
 
     let ox = (w.saturating_sub(fw)) / 2;
     let front_top = base_h + art_h + art_h.saturating_sub(fh);
@@ -482,6 +495,21 @@ fn render_paper_standee_300dpi(
     }
 
     card
+}
+
+fn is_rectangular_token(img: &RgbaImage) -> bool {
+    let (w, h) = img.dimensions();
+    if w < 8 || h < 8 {
+        return false;
+    }
+    let inset = (w.min(h) / 24).max(2);
+    let corners = [
+        img.get_pixel(inset, inset)[3],
+        img.get_pixel(w - 1 - inset, inset)[3],
+        img.get_pixel(inset, h - 1 - inset)[3],
+        img.get_pixel(w - 1 - inset, h - 1 - inset)[3],
+    ];
+    corners.iter().filter(|&&a| a > 160).count() >= 3
 }
 
 fn encode_rgb_jpeg(img: &RgbImage, quality: u8) -> Result<Vec<u8>, String> {

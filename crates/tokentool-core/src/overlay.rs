@@ -6,8 +6,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-pub const SUPPORTED_OVERLAY_EXTENSIONS: &[&str] = &["psd", "png", "gif", "jpg", "jpeg", "bmp"];
-pub const SUPPORTED_RASTER_EXTENSIONS: &[&str] = &["png", "gif", "jpg", "jpeg", "bmp", "webp", "tif", "tiff"];
+pub const SUPPORTED_OVERLAY_EXTENSIONS: &[&str] = &["psd", "png", "gif", "jpg", "jpeg", "jfif", "bmp"];
+pub const SUPPORTED_RASTER_EXTENSIONS: &[&str] = &["png", "gif", "jpg", "jpeg", "jfif", "bmp", "webp", "tif", "tiff"];
 
 /// Fixed magenta tolerance in 0..=255 integer channel space (fixing Java v2.2.1's 0..1 float bug).
 pub const MAGENTA_COLOR_THRESHOLD: i16 = 2;
@@ -37,6 +37,18 @@ pub fn is_supported_overlay_path(path: &Path) -> bool {
         .and_then(|e| e.to_str())
         .map(|e| SUPPORTED_OVERLAY_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
         .unwrap_or(false)
+}
+
+/// Open any raster image (including `.jfif` or misnamed files) using magic-byte format detection.
+pub fn open_rgba_image(path: &Path) -> Result<RgbaImage, String> {
+    let reader = image::ImageReader::open(path)
+        .map_err(|e| format!("Failed opening {}: {e}", path.display()))?
+        .with_guessed_format()
+        .map_err(|e| format!("Failed detecting image format for {}: {e}", path.display()))?;
+    let dyn_img = reader
+        .decode()
+        .map_err(|e| format!("Failed decoding {}: {e}", path.display()))?;
+    Ok(dyn_img.to_rgba8())
 }
 
 pub fn is_psd_path(path: &Path) -> bool {
