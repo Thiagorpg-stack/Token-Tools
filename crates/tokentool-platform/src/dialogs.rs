@@ -19,6 +19,17 @@ pub fn pick_open_image(title: &str, initial_dir: Option<&Path>) -> Option<PathBu
     dlg.pick_file()
 }
 
+pub fn pick_open_images_multi(title: &str, initial_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut dlg = rfd::FileDialog::new().set_title(title).add_filter(
+        "All Images",
+        &["png", "webp", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "psd"],
+    );
+    if let Some(dir) = initial_dir.filter(|d| d.is_dir()) {
+        dlg = dlg.set_directory(dir);
+    }
+    dlg.pick_files().unwrap_or_default()
+}
+
 pub fn pick_open_pdf(initial_dir: Option<&Path>) -> Option<PathBuf> {
     let mut dlg = rfd::FileDialog::new()
         .set_title("Select PDF")
@@ -53,7 +64,6 @@ pub fn pick_save_token(
         .set_title("Save as Image")
         .set_file_name(initial_file_name);
 
-    // Put preferred format first so OS dialog selects it by default
     dlg = dlg.add_filter(preferred_format.description(), &[preferred_format.extension()]);
     for &fmt in OutputImageFormat::ALL {
         if fmt != preferred_format {
@@ -67,6 +77,38 @@ pub fn pick_save_token(
         dlg = dlg.set_directory(dir);
     }
     dlg.save_file()
+}
+
+pub fn pick_save_zip(initial_dir: Option<&Path>, default_name: &str) -> Option<PathBuf> {
+    let mut dlg = rfd::FileDialog::new()
+        .set_title("Export Batch ZIP Archive")
+        .set_file_name(default_name)
+        .add_filter("ZIP Archive", &["zip"]);
+    if let Some(dir) = initial_dir.filter(|d| d.is_dir()) {
+        dlg = dlg.set_directory(dir);
+    }
+    dlg.save_file()
+}
+
+pub fn pick_save_style_preset(initial_dir: Option<&Path>, default_name: &str) -> Option<PathBuf> {
+    let mut dlg = rfd::FileDialog::new()
+        .set_title("Save Style Preset")
+        .set_file_name(default_name)
+        .add_filter("TokenTool Style Preset", &["ttstyle"]);
+    if let Some(dir) = initial_dir.filter(|d| d.is_dir()) {
+        dlg = dlg.set_directory(dir);
+    }
+    dlg.save_file()
+}
+
+pub fn pick_open_style_preset(initial_dir: Option<&Path>) -> Option<PathBuf> {
+    let mut dlg = rfd::FileDialog::new()
+        .set_title("Load Style Preset")
+        .add_filter("TokenTool Style Preset", &["ttstyle"]);
+    if let Some(dir) = initial_dir.filter(|d| d.is_dir()) {
+        dlg = dlg.set_directory(dir);
+    }
+    dlg.pick_file()
 }
 
 pub fn pick_export_folder(initial_dir: Option<&Path>) -> Option<PathBuf> {

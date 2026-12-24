@@ -13,6 +13,7 @@ use tokentool_pdf::{ExtractedPdfImage, PageRenderResult, PdfDocumentHandle};
 pub enum PdfViewerAction {
     SetPortrait(RgbaImage, String),
     SetBackground(RgbaImage),
+    SendToBatch(Vec<(String, RgbaImage)>),
 }
 
 struct PageLoadResult {
@@ -547,6 +548,27 @@ impl PdfViewerState {
                                         let _ = tx.send(FolderPickResult::SaveAll(dir));
                                         ctx_c.request_repaint();
                                     });
+                                }
+                                if ui
+                                    .button("-> Batch")
+                                    .on_hover_text("Send visible images on this page to Batch Token Factory")
+                                    .clicked()
+                                {
+                                    if let Some(imgs) = self.page_images.get(&self.current_page) {
+                                        let min_d = self.min_dimension;
+                                        let batch: Vec<(String, RgbaImage)> = imgs
+                                            .iter()
+                                            .filter(|im| im.width >= min_d && im.height >= min_d)
+                                            .map(|im| (im.name.clone(), im.image.clone()))
+                                            .collect();
+                                        if !batch.is_empty() {
+                                            self.status = Some(format!(
+                                                "Sent {} image(s) to Batch Factory.",
+                                                batch.len()
+                                            ));
+                                            actions.push(PdfViewerAction::SendToBatch(batch));
+                                        }
+                                    }
                                 }
                             });
                         });

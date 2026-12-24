@@ -1,10 +1,34 @@
-use image::{GrayImage, RgbaImage};
+use image::{GrayImage, Luma, RgbaImage};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Preset overlay sizes when aspect-ratio lock is active (matches Java TokenTool 2.2.1).
 pub const OVERLAY_SIZE_STEPS: &[u32] = &[
     50, 64, 100, 128, 150, 200, 256, 300, 400, 500, 512, 600, 700, 750, 800, 900, 1000, 1024,
+];
+
+/// VTT grid-size presets: (label, grid_cells_multiplier).
+pub const GRID_SIZE_PRESETS: &[(&str, u32)] = &[
+    ("1x1 Med", 1),
+    ("2x2 Lrg", 2),
+    ("3x3 Huge", 3),
+    ("4x4 Garg", 4),
+    ("6x6 Col", 6),
+];
+
+/// Popular VTT pixels-per-grid-square presets (Roll20=70, Foundry=100/140, HD=256).
+pub const GRID_BASE_DPI_PRESETS: &[u32] = &[70, 100, 140, 256];
+
+/// One-click faction/rarity tint swatches: (name, [R, G, B, strength]).
+pub const FACTION_TINT_SWATCHES: &[(&str, [u8; 4])] = &[
+    ("None", [255, 255, 255, 0]),
+    ("Ally Blue", [55, 135, 240, 165]),
+    ("Enemy Red", [220, 45, 45, 175]),
+    ("Boss Gold", [235, 180, 40, 175]),
+    ("Poison Green", [55, 195, 75, 165]),
+    ("Arcane Purple", [155, 70, 230, 170]),
+    ("Frost Cyan", [65, 215, 235, 165]),
+    ("Shadow Slate", [75, 82, 98, 190]),
 ];
 
 pub const MIN_OVERLAY_SIZE: u32 = 50;
@@ -117,6 +141,10 @@ pub struct LayerTransform {
     pub translate_y: f64,
     pub scale: f64,
     pub rotation_deg: f64,
+    #[serde(default)]
+    pub flip_x: bool,
+    #[serde(default)]
+    pub flip_y: bool,
 }
 
 impl Default for LayerTransform {
@@ -126,6 +154,8 @@ impl Default for LayerTransform {
             translate_y: 0.0,
             scale: 1.0,
             rotation_deg: 0.0,
+            flip_x: false,
+            flip_y: false,
         }
     }
 }
@@ -138,6 +168,26 @@ impl LayerTransform {
             translate_y: 128.0,
             scale: 0.65,
             rotation_deg: 0.0,
+            flip_x: false,
+            flip_y: false,
+        }
+    }
+
+    /// Compute a centered transform that fits (`fill == false`) or covers (`fill == true`) `frame_w x frame_h`.
+    pub fn fit_to_frame(img_w: u32, img_h: u32, frame_w: u32, frame_h: u32, fill: bool) -> Self {
+        if img_w == 0 || img_h == 0 || frame_w == 0 || frame_h == 0 {
+            return Self::default();
+        }
+        let sx = frame_w as f64 / img_w as f64;
+        let sy = frame_h as f64 / img_h as f64;
+        let scale = if fill { sx.max(sy) } else { sx.min(sy) }.clamp(0.02, 50.0);
+        Self {
+            translate_x: 0.0,
+            translate_y: 0.0,
+            scale,
+            rotation_deg: 0.0,
+            flip_x: false,
+            flip_y: false,
         }
     }
 
@@ -158,9 +208,78 @@ impl LayerTransform {
         self.rotation_deg = next;
     }
 
+    pub fn rotate_step(&mut self, deg: f64) {
+        self.rotation_deg = (self.rotation_deg + deg) % 360.0;
+    }
+
     pub fn nudge(&mut self, dx: f64, dy: f64) {
         self.translate_x += dx;
         self.translate_y += dy;
+    }
+}
+
+fn default_shadow_blur() -> f32 {
+    6.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_export_quality() -> u8 {
+    90
+}
+
+fn default_grid_base_px() -> u32 {
+    140
+}
+
+/// Real-time HSL recoloring, colorize tint, and inner ring shadow for any overlay frame.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OverlayTint {
+    /// Hue rotation in degrees (-180..=180).
+    #[serde(default)]
+    pub hue_shift_deg: f32,
+    /// Saturation shift (-1.0..=1.0).
+    #[serde(default)]
+    pub saturation: f32,
+    /// Brightness/lightness shift (-1.0..=1.0).
+    #[serde(default)]
+    pub brightness: f32,
+    /// Colorize/multiply tint RGB + blend strength alpha (0 = off, 255 = full tint).
+    #[serde(default = "default_transparent_white")]
+    pub tint_color: [u8; 4],
+    /// Recessed inner shadow cast by the overlay border onto the portrait (0.0..=1.0).
+    #[serde(default)]
+    pub inner_shadow_opacity: f32,
+    /// Inner shadow blur radius in pixels (0.0..=24.0).
+    #[serde(default = "default_shadow_blur")]
+    pub inner_shadow_blur: f32,
+}
+
+fn default_transparent_white() -> [u8; 4] {
+    [255, 255, 255, 0]
+}
+
+impl Default for OverlayTint {
+    fn default() -> Self {
+        Self {
+            hue_shift_deg: 0.0,
+            saturation: 0.0,
+            brightness: 0.0,
+            tint_color: [255, 255, 255, 0],
+            inner_shadow_opacity: 0.0,
+            inner_shadow_blur: 6.0,
+        }
+    }
+}
+
+impl OverlayTint {
+    pub fn is_color_identity(&self) -> bool {
+        self.hue_shift_deg.abs() < 0.1
+            && self.saturation.abs() < 0.005
+            && self.brightness.abs() < 0.005
+            && self.tint_color[3] == 0
     }
 }
 
@@ -172,6 +291,33 @@ pub struct PortraitEffects {
     pub blur_radius: f32,
     /// 0.0..=1.0 (Glow highlight level)
     pub glow_level: f32,
+    /// -1.0..=1.0
+    #[serde(default)]
+    pub brightness: f32,
+    /// -1.0..=1.0
+    #[serde(default)]
+    pub contrast: f32,
+    /// -1.0..=1.0
+    #[serde(default)]
+    pub saturation: f32,
+    /// -180.0..=180.0
+    #[serde(default)]
+    pub hue_shift_deg: f32,
+    /// Convert portrait to grayscale (great for statues/petrified/undead).
+    #[serde(default)]
+    pub grayscale: bool,
+    /// Invert portrait RGB channels (great for shadow/spectral variants).
+    #[serde(default)]
+    pub invert: bool,
+    /// Portrait colorize tint RGB + strength alpha (0 = off).
+    #[serde(default = "default_transparent_white")]
+    pub tint_color: [u8; 4],
+    /// Soft outer drop shadow around the final token silhouette (0.0..=1.0).
+    #[serde(default)]
+    pub outer_shadow_opacity: f32,
+    /// Outer drop shadow blur radius (0.0..=24.0).
+    #[serde(default = "default_shadow_blur")]
+    pub outer_shadow_blur: f32,
 }
 
 impl Default for PortraitEffects {
@@ -180,11 +326,172 @@ impl Default for PortraitEffects {
             opacity: 1.0,
             blur_radius: 0.0,
             glow_level: 0.0,
+            brightness: 0.0,
+            contrast: 0.0,
+            saturation: 0.0,
+            hue_shift_deg: 0.0,
+            grayscale: false,
+            invert: false,
+            tint_color: [255, 255, 255, 0],
+            outer_shadow_opacity: 0.0,
+            outer_shadow_blur: 6.0,
         }
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+impl PortraitEffects {
+    pub fn has_tone_adjustments(&self) -> bool {
+        self.brightness.abs() > 0.005
+            || self.contrast.abs() > 0.005
+            || self.saturation.abs() > 0.005
+            || self.hue_shift_deg.abs() > 0.1
+            || self.grayscale
+            || self.invert
+            || self.tint_color[3] > 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BadgeCorner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+    BottomCenter,
+}
+
+impl Default for BadgeCorner {
+    fn default() -> Self {
+        Self::BottomRight
+    }
+}
+
+impl BadgeCorner {
+    pub const ALL: &'static [BadgeCorner] = &[
+        Self::TopLeft,
+        Self::TopRight,
+        Self::BottomLeft,
+        Self::BottomRight,
+        Self::BottomCenter,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TopLeft => "Top Left",
+            Self::TopRight => "Top Right",
+            Self::BottomLeft => "Bottom Left",
+            Self::BottomRight => "Bottom Right",
+            Self::BottomCenter => "Bottom Center",
+        }
+    }
+}
+
+/// Optional on-token number / letter / nameplate badge overlay.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TokenBadge {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_badge_text")]
+    pub text: String,
+    #[serde(default)]
+    pub corner: BadgeCorner,
+    #[serde(default = "default_badge_bg")]
+    pub bg_color: [u8; 4],
+    #[serde(default = "default_badge_fg")]
+    pub text_color: [u8; 4],
+    #[serde(default = "default_badge_outline")]
+    pub outline_color: [u8; 4],
+    /// Relative badge height as fraction of token size (0.14..=0.45).
+    #[serde(default = "default_badge_size")]
+    pub size_ratio: f32,
+}
+
+fn default_badge_text() -> String {
+    "1".to_string()
+}
+fn default_badge_bg() -> [u8; 4] {
+    [175, 32, 32, 235]
+}
+fn default_badge_fg() -> [u8; 4] {
+    [255, 255, 255, 255]
+}
+fn default_badge_outline() -> [u8; 4] {
+    [240, 200, 90, 255]
+}
+fn default_badge_size() -> f32 {
+    0.26
+}
+
+impl Default for TokenBadge {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            text: default_badge_text(),
+            corner: BadgeCorner::BottomRight,
+            bg_color: default_badge_bg(),
+            text_color: default_badge_fg(),
+            outline_color: default_badge_outline(),
+            size_ratio: default_badge_size(),
+        }
+    }
+}
+
+/// Non-destructive per-portrait masks stored in portrait-local pixel coordinates
+/// so zooming, panning, rotating, or swapping overlays keeps cuts & pop-outs aligned!
+#[derive(Clone, Debug, Default)]
+pub struct PortraitMasks {
+    /// Background-removal / eraser mask: 0 = keep original portrait alpha, 255 = fully erased.
+    pub erase_mask: Option<GrayImage>,
+    /// Pop-out ("3D frame break") mask: 0 = clipped behind/inside frame, >0 = rendered OVER frame!
+    pub popout_mask: Option<GrayImage>,
+}
+
+impl PortraitMasks {
+    pub fn ensure_erase_mask(&mut self, w: u32, h: u32) -> &mut GrayImage {
+        let needs_new = self
+            .erase_mask
+            .as_ref()
+            .map(|m| m.dimensions() != (w, h))
+            .unwrap_or(true);
+        if needs_new {
+            self.erase_mask = Some(GrayImage::from_pixel(w, h, Luma([0u8])));
+        }
+        self.erase_mask.as_mut().unwrap()
+    }
+
+    pub fn ensure_popout_mask(&mut self, w: u32, h: u32) -> &mut GrayImage {
+        let needs_new = self
+            .popout_mask
+            .as_ref()
+            .map(|m| m.dimensions() != (w, h))
+            .unwrap_or(true);
+        if needs_new {
+            self.popout_mask = Some(GrayImage::from_pixel(w, h, Luma([0u8])));
+        }
+        self.popout_mask.as_mut().unwrap()
+    }
+
+    pub fn has_erase(&self) -> bool {
+        self.erase_mask
+            .as_ref()
+            .map(|m| m.as_raw().iter().any(|&v| v > 0))
+            .unwrap_or(false)
+    }
+
+    pub fn has_popout(&self) -> bool {
+        self.popout_mask
+            .as_ref()
+            .map(|m| m.as_raw().iter().any(|&v| v > 0))
+            .unwrap_or(false)
+    }
+
+    pub fn clear_all(&mut self) {
+        self.erase_mask = None;
+        self.popout_mask = None;
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TokenComposition {
     /// RGBA sRGB color; alpha == 0 means transparent (no fill).
     pub background_color: [u8; 4],
@@ -200,6 +507,18 @@ pub struct TokenComposition {
     pub overlay_use_as_base: bool,
     /// "Clip Portrait": clips portrait and background against mask & centers export.
     pub clip_portrait: bool,
+    /// Real-time HSL recoloring, tint, and inner ring shadow for overlay frame.
+    #[serde(default)]
+    pub overlay_tint: OverlayTint,
+    /// Optional on-token number / letter / nameplate badge.
+    #[serde(default)]
+    pub badge: TokenBadge,
+    /// Auto-crop transparent margins before centering on export (can disable for asymmetric frames).
+    #[serde(default = "default_true")]
+    pub auto_crop_export: bool,
+    /// Encoder quality for lossy formats (1..=100, default 90).
+    #[serde(default = "default_export_quality")]
+    pub export_quality: u8,
 }
 
 impl Default for TokenComposition {
@@ -216,6 +535,105 @@ impl Default for TokenComposition {
             overlay_opacity: 1.0,
             overlay_use_as_base: false,
             clip_portrait: true,
+            overlay_tint: OverlayTint::default(),
+            badge: TokenBadge::default(),
+            auto_crop_export: true,
+            export_quality: default_export_quality(),
+        }
+    }
+}
+
+/// Reusable campaign/faction visual style preset (serializable to `.ttstyle` TOML).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StylePreset {
+    pub name: String,
+    pub overlay_path: Option<PathBuf>,
+    pub overlay_width: u32,
+    pub overlay_height: u32,
+    pub overlay_aspect_locked: bool,
+    pub overlay_opacity: f32,
+    pub overlay_use_as_base: bool,
+    pub clip_portrait: bool,
+    #[serde(default = "default_true")]
+    pub auto_crop_export: bool,
+    #[serde(default)]
+    pub overlay_tint: OverlayTint,
+    #[serde(default)]
+    pub background_color: [u8; 4],
+    #[serde(default)]
+    pub portrait_effects: PortraitEffects,
+    #[serde(default)]
+    pub badge: TokenBadge,
+    #[serde(default)]
+    pub token_format: OutputImageFormat,
+    #[serde(default = "default_export_quality")]
+    pub export_quality: u8,
+}
+
+impl StylePreset {
+    pub fn from_current(name: String, comp: &TokenComposition, save: &SaveOptions) -> Self {
+        Self {
+            name,
+            overlay_path: comp.overlay_path.clone(),
+            overlay_width: comp.overlay_width,
+            overlay_height: comp.overlay_height,
+            overlay_aspect_locked: comp.overlay_aspect_locked,
+            overlay_opacity: comp.overlay_opacity,
+            overlay_use_as_base: comp.overlay_use_as_base,
+            clip_portrait: comp.clip_portrait,
+            auto_crop_export: comp.auto_crop_export,
+            overlay_tint: comp.overlay_tint,
+            background_color: comp.background_color,
+            portrait_effects: comp.portrait_effects,
+            badge: comp.badge.clone(),
+            token_format: save.token_format,
+            export_quality: comp.export_quality,
+        }
+    }
+
+    pub fn apply_to(&self, comp: &mut TokenComposition, save: &mut SaveOptions) {
+        comp.overlay_path = self.overlay_path.clone();
+        comp.overlay_width = self.overlay_width;
+        comp.overlay_height = self.overlay_height;
+        comp.overlay_aspect_locked = self.overlay_aspect_locked;
+        comp.overlay_opacity = self.overlay_opacity;
+        comp.overlay_use_as_base = self.overlay_use_as_base;
+        comp.clip_portrait = self.clip_portrait;
+        comp.auto_crop_export = self.auto_crop_export;
+        comp.overlay_tint = self.overlay_tint;
+        comp.background_color = self.background_color;
+        comp.portrait_effects = self.portrait_effects;
+        comp.badge = self.badge.clone();
+        comp.export_quality = self.export_quality;
+        save.token_format = self.token_format;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MapPreviewStyle {
+    DungeonStone,
+    Grass,
+    Parchment,
+}
+
+impl Default for MapPreviewStyle {
+    fn default() -> Self {
+        Self::DungeonStone
+    }
+}
+
+impl MapPreviewStyle {
+    pub const ALL: &'static [MapPreviewStyle] = &[
+        Self::DungeonStone,
+        Self::Grass,
+        Self::Parchment,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DungeonStone => "Dungeon",
+            Self::Grass => "Grass",
+            Self::Parchment => "Parchment",
         }
     }
 }
@@ -328,6 +746,16 @@ pub struct AppConfig {
     pub save_options: SaveOptions,
     pub pdf: PdfPreferences,
     pub recent_overlays: Vec<PathBuf>,
+    #[serde(default)]
+    pub favorite_overlays: Vec<PathBuf>,
+    #[serde(default = "default_grid_base_px")]
+    pub grid_base_px: u32,
+    #[serde(default)]
+    pub show_map_preview: bool,
+    #[serde(default)]
+    pub map_preview_style: MapPreviewStyle,
+    #[serde(default)]
+    pub style_presets: Vec<StylePreset>,
     pub last_save_file: Option<PathBuf>,
     pub last_portrait_dir: Option<PathBuf>,
     pub last_background_dir: Option<PathBuf>,
@@ -346,6 +774,11 @@ impl Default for AppConfig {
             save_options: SaveOptions::default(),
             pdf: PdfPreferences::default(),
             recent_overlays: Vec::new(),
+            favorite_overlays: Vec::new(),
+            grid_base_px: default_grid_base_px(),
+            show_map_preview: false,
+            map_preview_style: MapPreviewStyle::DungeonStone,
+            style_presets: Vec::new(),
             last_save_file: None,
             last_portrait_dir: None,
             last_background_dir: None,
@@ -365,5 +798,19 @@ impl AppConfig {
         self.recent_overlays.retain(|p| p != &path);
         self.recent_overlays.insert(0, path);
         self.recent_overlays.truncate(MAX_RECENT_OVERLAYS);
+    }
+
+    pub fn is_favorite_overlay(&self, path: &Path) -> bool {
+        self.favorite_overlays.iter().any(|p| p == path)
+    }
+
+    pub fn toggle_favorite_overlay(&mut self, path: PathBuf) -> bool {
+        if let Some(pos) = self.favorite_overlays.iter().position(|p| p == &path) {
+            self.favorite_overlays.remove(pos);
+            false
+        } else {
+            self.favorite_overlays.push(path);
+            true
+        }
     }
 }

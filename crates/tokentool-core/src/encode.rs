@@ -1,4 +1,5 @@
 use crate::model::OutputImageFormat;
+use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage, RgbaImage};
 use md5::{Digest, Md5};
 use std::fs::{self, File};
@@ -18,7 +19,7 @@ pub enum EncodeError {
     Zip(#[from] zip::result::ZipError),
 }
 
-/// Flatten RGBA onto black opaque RGB (matches Java `writeTokenImage` `TYPE_INT_RGB` fallback for JPEG).
+/// Flatten RGBA onto opaque RGB (matches Java `writeTokenImage` `TYPE_INT_RGB` fallback for JPEG).
 pub fn flatten_rgba_to_rgb(img: &RgbaImage, bg: [u8; 3]) -> RgbImage {
     let (w, h) = img.dimensions();
     let mut rgb = RgbImage::new(w, h);
@@ -45,6 +46,14 @@ pub fn encode_image_bytes(
     img: &RgbaImage,
     format: OutputImageFormat,
 ) -> Result<Vec<u8>, EncodeError> {
+    encode_image_bytes_with_quality(img, format, 90)
+}
+
+pub fn encode_image_bytes_with_quality(
+    img: &RgbaImage,
+    format: OutputImageFormat,
+    quality: u8,
+) -> Result<Vec<u8>, EncodeError> {
     let mut cursor = Cursor::new(Vec::with_capacity(16 * 1024));
     match format {
         OutputImageFormat::Webp => {
@@ -55,7 +64,8 @@ pub fn encode_image_bytes(
         }
         OutputImageFormat::Jpg => {
             let rgb = flatten_rgba_to_rgb(img, [0, 0, 0]);
-            DynamicImage::ImageRgb8(rgb).write_to(&mut cursor, ImageFormat::Jpeg)?;
+            let mut enc = JpegEncoder::new_with_quality(&mut cursor, quality.clamp(10, 100));
+            enc.encode_image(&rgb)?;
         }
         OutputImageFormat::Gif => {
             DynamicImage::ImageRgba8(img.clone()).write_to(&mut cursor, ImageFormat::Gif)?;
@@ -72,12 +82,21 @@ pub fn write_image_file(
     format: OutputImageFormat,
     path: &Path,
 ) -> Result<(), EncodeError> {
+    write_image_file_with_quality(img, format, 90, path)
+}
+
+pub fn write_image_file_with_quality(
+    img: &RgbaImage,
+    format: OutputImageFormat,
+    quality: u8,
+    path: &Path,
+) -> Result<(), EncodeError> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
         }
     }
-    let bytes = encode_image_bytes(img, format)?;
+    let bytes = encode_image_bytes_with_quality(img, format, quality)?;
     fs::write(path, bytes)?;
     Ok(())
 }
@@ -107,7 +126,6 @@ pub fn write_rptok_file(
     let mut zip = ZipWriter::new(file);
     let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
 
-    // Asset files
     zip.start_file(format!("assets/{token_md5}.png"), opts)?;
     zip.write_all(&token_png)?;
     zip.start_file(format!("assets/{token_md5}"), opts)?;

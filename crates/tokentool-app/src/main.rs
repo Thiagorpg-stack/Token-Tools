@@ -1,3 +1,4 @@
+mod batch_factory;
 mod canvas;
 mod manage_overlays;
 mod pdf_viewer;
@@ -9,11 +10,13 @@ use egui::{Key, Modifiers, RichText, ViewportCommand};
 use std::io::Write;
 use std::path::PathBuf;
 use tokentool_assets::i18n::SUPPORTED_LOCALES;
-use tokentool_core::compositor::compose_token_for_export;
 use tokentool_core::{
-    load_overlay, write_image_file, write_rptok_file, ActiveLayer, AppPaths, OutputImageFormat,
+    auto_corner_remove_bg, compose_foundry_dynamic_subject, compose_token_for_export_with_masks,
+    load_overlay, run_batch_export, write_image_file_with_quality, write_rptok_file, ActiveLayer,
+    AppPaths, BatchInputItem, BatchOutputTarget, LayerTransform, OutputImageFormat, PortraitMasks,
     TokenComposition, WindowGeometry, RPTOOLS_URL,
 };
+use walkdir::WalkDir;
 
 use crate::manage_overlays::ManageOverlaysState;
 use crate::pdf_viewer::PdfViewerAction;
@@ -50,11 +53,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
-    // Optional headless CLI subcommand:
-    //   tokentool render --portrait <path> --overlay <path> --out <path> [--size 256] [--base] [--unclipped]
+    // Optional headless CLI subcommands:
+    //   tokentool render --portrait <p> --overlay <o> --out <out> [--size 256] [--tint r,g,b,a] [--badge 1] [--auto-bg] [--foundry-ring]
+    //   tokentool batch  --input <dir> --overlay <o> --out <dir|file.zip> [--size 256] [--format webp] [--tint r,g,b,a]
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("render") {
         return run_cli_render(&args[2..]);
+    }
+    if args.get(1).map(String::as_str) == Some("batch") {
+        return run_cli_batch(&args[2..]);
     }
 
     let cfg = tokentool_core::load_config(&paths);
@@ -63,8 +70,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("TokenTool (Rust)")
-            .with_inner_size([win.width.max(640.0), win.height.max(520.0)])
-            .with_min_inner_size([640.0, 520.0]),
+            .with_inner_size([win.width.max(720.0), win.height.max(560.0)])
+            .with_min_inner_size([680.0, 520.0]),
         ..Default::default()
     };
 
@@ -83,22 +90,32 @@ impl eframe::App for TokenToolApp {
         self.ensure_layer_textures(ctx);
         self.recompute_preview_if_dirty(ctx);
 
-        // Global keyboard shortcuts (Ctrl/Cmd + O/M/S/R/C/V/P/B)
-        // Extract shortcut inside `input_mut` and dispatch OUTSIDE so the egui Context
-        // write lock is never held while invoking app actions.
+        // Global keyboard shortcuts — extracted inside `input_mut` and dispatched OUTSIDE
+        // so the egui Context write lock is never held while invoking app actions.
         enum ShortcutAction {
             OpenPdf,
             ManageOverlays,
+            BatchFactory,
             SaveAs,
             CaptureScreen,
             Copy,
             Paste,
+            Undo,
+            Redo,
             LayerPortrait,
             LayerBackground,
         }
         let shortcut = if !ctx.wants_keyboard_input() {
             ctx.input_mut(|i| {
-                if i.consume_key(Modifiers::COMMAND, Key::O) {
+                if i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
+                    || i.consume_key(Modifiers::COMMAND, Key::Y)
+                {
+                    Some(ShortcutAction::Redo)
+                } else if i.consume_key(Modifiers::COMMAND, Key::Z) {
+                    Some(ShortcutAction::Undo)
+                } else if i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::B) {
+                    Some(ShortcutAction::BatchFactory)
+                } else if i.consume_key(Modifiers::COMMAND, Key::O) {
                     Some(ShortcutAction::OpenPdf)
                 } else if i.consume_key(Modifiers::COMMAND, Key::M) {
                     Some(ShortcutAction::ManageOverlays)
@@ -130,10 +147,13 @@ impl eframe::App for TokenToolApp {
                         self.paths.thumbs_cache_dir.clone(),
                     ));
                 }
+                ShortcutAction::BatchFactory => self.open_batch_factory(),
                 ShortcutAction::SaveAs => self.save_token_dialog(ctx),
                 ShortcutAction::CaptureScreen => self.start_screen_capture_async(ctx),
                 ShortcutAction::Copy => self.copy_token_to_clipboard(ctx),
                 ShortcutAction::Paste => self.paste_from_clipboard(ctx),
+                ShortcutAction::Undo => self.undo(ctx),
+                ShortcutAction::Redo => self.redo(ctx),
                 ShortcutAction::LayerPortrait => self.active_layer = ActiveLayer::Portrait,
                 ShortcutAction::LayerBackground => self.active_layer = ActiveLayer::Background,
             }
@@ -169,6 +189,11 @@ impl eframe::App for TokenToolApp {
                             self.paths.thumbs_cache_dir.clone(),
                         ));
                     }
+                    if ui.button("Batch Token Factory...  (Ctrl+Shift+B)").clicked() {
+                        ui.close_menu();
+                        self.open_batch_factory();
+                    }
+                    ui.separator();
                     if ui
                         .add_enabled(
                             !self.dialog_in_flight,
@@ -182,6 +207,16 @@ impl eframe::App for TokenToolApp {
                         ui.close_menu();
                         self.save_token_dialog(ctx);
                     }
+                    if ui
+                        .add_enabled(
+                            !self.dialog_in_flight,
+                            egui::Button::new("Export Foundry Dynamic Ring..."),
+                        )
+                        .clicked()
+                    {
+                        ui.close_menu();
+                        self.open_foundry_ring_save_async(ctx);
+                    }
                     ui.separator();
                     if ui.button(self.i18n.menu("menu.title.file.exit")).clicked() {
                         ui.close_menu();
@@ -190,6 +225,21 @@ impl eframe::App for TokenToolApp {
                 });
 
                 ui.menu_button(self.i18n.menu("menu.title.edit"), |ui| {
+                    if ui
+                        .add_enabled(self.can_undo(), egui::Button::new("Undo  (Ctrl+Z)"))
+                        .clicked()
+                    {
+                        ui.close_menu();
+                        self.undo(ctx);
+                    }
+                    if ui
+                        .add_enabled(self.can_redo(), egui::Button::new("Redo  (Ctrl+Y)"))
+                        .clicked()
+                    {
+                        ui.close_menu();
+                        self.redo(ctx);
+                    }
+                    ui.separator();
                     if ui
                         .add_enabled(
                             !self.capture_in_flight,
@@ -260,11 +310,11 @@ impl eframe::App for TokenToolApp {
             });
         });
 
-        // Right Studio Sidebar (235px fixed-minimum width matching TokenTool.fxml)
+        // Right Studio Sidebar
         egui::SidePanel::right("studio_sidebar")
-            .default_width(245.0)
-            .min_width(225.0)
-            .max_width(340.0)
+            .default_width(255.0)
+            .min_width(230.0)
+            .max_width(350.0)
             .resizable(true)
             .show(ctx, |ui| {
                 sidebar::draw_right_sidebar(self, ui);
@@ -277,8 +327,7 @@ impl eframe::App for TokenToolApp {
                 canvas::draw_composite_canvas(self, ui);
             });
 
-        // Single-context in-app windows: Manage Overlays & PDF Viewer
-        // (avoids eframe glow WGL multi-viewport freezes/crashes on Windows dual-GPU setups)
+        // Single-context in-app windows: Manage Overlays, PDF Viewer, Batch Token Factory
         if let Some(mut mgr) = self.manage_overlays.take() {
             let closed = mgr.show(ctx, &self.overlay_thumbs);
             if closed {
@@ -302,6 +351,14 @@ impl eframe::App for TokenToolApp {
                         self.active_layer = ActiveLayer::Background;
                         self.set_background(ctx, img);
                     }
+                    PdfViewerAction::SendToBatch(items) => {
+                        let fw = self.config.composition.overlay_width;
+                        let fh = self.config.composition.overlay_height;
+                        self.open_batch_factory();
+                        if let Some(ref mut bf) = self.batch_factory {
+                            bf.push_images(items, fw, fh);
+                        }
+                    }
                 }
             }
             if closed {
@@ -310,6 +367,18 @@ impl eframe::App for TokenToolApp {
                 self.config.pdf.last_export_dir = pdf.last_export_dir;
             } else {
                 self.pdf_viewer = Some(pdf);
+            }
+        }
+
+        if let Some(mut bf) = self.batch_factory.take() {
+            let closed = bf.show(
+                ctx,
+                &self.config.composition,
+                self.current_overlay.as_ref(),
+                self.background_image.as_ref(),
+            );
+            if !closed {
+                self.batch_factory = Some(bf);
             }
         }
 
@@ -383,13 +452,27 @@ impl eframe::App for TokenToolApp {
     }
 }
 
+fn parse_rgba_csv(s: &str) -> Option<[u8; 4]> {
+    let parts: Vec<u8> = s
+        .split(',')
+        .filter_map(|p| p.trim().parse::<u8>().ok())
+        .collect();
+    match parts.as_slice() {
+        [r, g, b] => Some([*r, *g, *b, 180]),
+        [r, g, b, a] => Some([*r, *g, *b, *a]),
+        _ => None,
+    }
+}
+
 fn run_cli_render(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut portrait_path: Option<PathBuf> = None;
     let mut background_path: Option<PathBuf> = None;
     let mut overlay_path: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
+    let mut auto_bg = false;
+    let mut foundry_ring = false;
     let mut comp = TokenComposition::default();
-    comp.portrait_transform = tokentool_core::LayerTransform::default();
+    comp.portrait_transform = LayerTransform::default();
 
     let mut i = 0;
     while i < args.len() {
@@ -423,6 +506,29 @@ fn run_cli_render(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     comp.portrait_transform.scale = s;
                 }
             }
+            "--tint" => {
+                i += 1;
+                if let Some(rgba) = args.get(i).and_then(|s| parse_rgba_csv(s)) {
+                    comp.overlay_tint.tint_color = rgba;
+                }
+            }
+            "--inner-shadow" => {
+                i += 1;
+                if let Some(op) = args.get(i).and_then(|s| s.parse::<f32>().ok()) {
+                    comp.overlay_tint.inner_shadow_opacity = op.clamp(0.0, 1.0);
+                }
+            }
+            "--badge" => {
+                i += 1;
+                if let Some(txt) = args.get(i) {
+                    comp.badge.enabled = true;
+                    comp.badge.text = txt.clone();
+                }
+            }
+            "--grayscale" => comp.portrait_effects.grayscale = true,
+            "--flip-x" => comp.portrait_transform.flip_x = true,
+            "--auto-bg" => auto_bg = true,
+            "--foundry-ring" => foundry_ring = true,
             "--base" => comp.overlay_use_as_base = true,
             "--unclipped" => comp.clip_portrait = false,
             _ => {}
@@ -444,23 +550,36 @@ fn run_cli_render(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         None => None,
     };
 
-    let result = compose_token_for_export(
-        &comp,
-        overlay.as_ref(),
-        background.as_ref(),
-        portrait.as_ref(),
-        (comp.overlay_width, comp.overlay_height),
-    );
-    let ext = out
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("webp");
+    let mut masks = PortraitMasks::default();
+    if auto_bg {
+        if let Some(ref p) = portrait {
+            masks.erase_mask = Some(auto_corner_remove_bg(p, 18.0, 1.5));
+        }
+    }
+
+    let result = if foundry_ring {
+        let port = portrait
+            .as_ref()
+            .ok_or("--foundry-ring requires --portrait <file>")?;
+        compose_foundry_dynamic_subject(&comp, port, Some(&masks), comp.overlay_width, 0.80)
+    } else {
+        compose_token_for_export_with_masks(
+            &comp,
+            overlay.as_ref(),
+            background.as_ref(),
+            portrait.as_ref(),
+            Some(&masks),
+            (comp.overlay_width, comp.overlay_height),
+        )
+    };
+
+    let ext = out.extension().and_then(|e| e.to_str()).unwrap_or("webp");
     if ext.eq_ignore_ascii_case("rptok") {
         let stem = out.file_stem().and_then(|s| s.to_str()).unwrap_or("token");
         write_rptok_file(stem, &result, portrait.as_ref(), &out)?;
     } else {
         let fmt = OutputImageFormat::from_extension(ext).unwrap_or(OutputImageFormat::Webp);
-        write_image_file(&result, fmt, &out)?;
+        write_image_file_with_quality(&result, fmt, comp.export_quality, &out)?;
     }
     println!(
         "Rendered {} ({}x{})",
@@ -468,5 +587,104 @@ fn run_cli_render(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         result.width(),
         result.height()
     );
+    Ok(())
+}
+
+fn run_cli_batch(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut input_dir: Option<PathBuf> = None;
+    let mut overlay_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut format = OutputImageFormat::Webp;
+    let mut fill = true;
+    let mut comp = TokenComposition::default();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--input" => {
+                i += 1;
+                input_dir = args.get(i).map(PathBuf::from);
+            }
+            "--overlay" => {
+                i += 1;
+                overlay_path = args.get(i).map(PathBuf::from);
+            }
+            "--out" => {
+                i += 1;
+                out_path = args.get(i).map(PathBuf::from);
+            }
+            "--size" => {
+                i += 1;
+                if let Some(s) = args.get(i).and_then(|s| s.parse::<u32>().ok()) {
+                    comp.overlay_width = s;
+                    comp.overlay_height = s;
+                }
+            }
+            "--format" => {
+                i += 1;
+                if let Some(f) = args.get(i).and_then(|s| OutputImageFormat::from_extension(s)) {
+                    format = f;
+                }
+            }
+            "--tint" => {
+                i += 1;
+                if let Some(rgba) = args.get(i).and_then(|s| parse_rgba_csv(s)) {
+                    comp.overlay_tint.tint_color = rgba;
+                }
+            }
+            "--fit" => fill = false,
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let in_dir = input_dir.ok_or("Missing required --input <dir> argument")?;
+    let out = out_path.ok_or("Missing required --out <dir|file.zip> argument")?;
+    let overlay = match overlay_path {
+        Some(p) => Some(load_overlay(&p)?),
+        None => None,
+    };
+
+    let mut items = Vec::new();
+    for entry in WalkDir::new(&in_dir).max_depth(3).into_iter().filter_map(Result::ok) {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        if let Ok(img) = image::open(p) {
+            let rgba = img.to_rgba8();
+            let tf = LayerTransform::fit_to_frame(
+                rgba.width(),
+                rgba.height(),
+                comp.overlay_width,
+                comp.overlay_height,
+                fill,
+            );
+            let name = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("token")
+                .to_string();
+            items.push(BatchInputItem {
+                name,
+                portrait: rgba,
+                transform: tf,
+            });
+        }
+    }
+
+    let target = if out
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("zip"))
+        .unwrap_or(false)
+    {
+        BatchOutputTarget::ZipArchive(out.clone())
+    } else {
+        BatchOutputTarget::Directory(out.clone())
+    };
+
+    let count = run_batch_export(&items, &comp, overlay.as_ref(), None, format, &target)?;
+    println!("Batch exported {count} token(s) to {}", out.display());
     Ok(())
 }

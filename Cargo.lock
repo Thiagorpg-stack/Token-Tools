@@ -3431,12 +3431,14 @@ dependencies = [
 name = "tokentool-core"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "directories",
  "hex",
  "image",
  "md-5",
  "percent-encoding",
  "psd",
+ "rayon",
  "regex",
  "serde",
  "thiserror 2.0.24",

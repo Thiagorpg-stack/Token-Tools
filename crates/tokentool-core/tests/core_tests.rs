@@ -148,6 +148,7 @@ fn test_compose_normal_vs_send_to_back_and_effects() {
         opacity: 0.8,
         blur_radius: 4.0,
         glow_level: 0.5,
+        ..PortraitEffects::default()
     };
     let fx = compose_token(&comp, Some(&overlay), None, Some(&portrait), (64, 64));
     assert!(fx.width() > 0 && fx.height() > 0);
@@ -200,4 +201,267 @@ fn test_naming_and_version_comparison() {
     assert!(is_newer_version("2.1", "2"));
     assert!(!is_newer_version("2.1", "2.1.0"));
     assert!(!is_newer_version("DEVELOPMENT", "2.1"));
+}
+
+#[test]
+fn test_overlay_hsl_tinting_and_inner_shadow() {
+    let mut ov_rgba = RgbaImage::from_pixel(64, 64, Rgba([0, 0, 0, 0]));
+    // Silver ring border (top/bottom/left/right 8px)
+    for y in 0..64 {
+        for x in 0..64 {
+            if x < 8 || x >= 56 || y < 8 || y >= 56 {
+                ov_rgba.put_pixel(x, y, Rgba([190, 190, 190, 255]));
+            }
+        }
+    }
+    let tint = OverlayTint {
+        hue_shift_deg: 0.0,
+        saturation: 0.0,
+        brightness: 0.0,
+        tint_color: [220, 40, 40, 200],
+        inner_shadow_opacity: 0.6,
+        inner_shadow_blur: 4.0,
+    };
+    let tinted = apply_overlay_tint(&ov_rgba, &tint);
+    let corner = tinted.get_pixel(2, 2).0;
+    assert!(corner[0] > corner[1] + 50 && corner[0] > corner[2] + 50, "border should be tinted red, got {corner:?}");
+    assert_eq!(tinted.get_pixel(32, 32)[3], 0, "transparent center must stay transparent");
+
+    // Inner shadow darkens bright portrait pixels right next to the border
+    let overlay = LoadedOverlay {
+        overlay_rgba: ov_rgba,
+        mask_alpha: GrayImage::from_pixel(64, 64, Luma([0])),
+        source_format: OverlaySourceFormat::Psd,
+        native_width: 64,
+        native_height: 64,
+        name: "ring".into(),
+        file_type_label: "PSD".into(),
+    };
+    let white_portrait = RgbaImage::from_pixel(64, 64, Rgba([255, 255, 255, 255]));
+    let mut comp = TokenComposition::default();
+    comp.overlay_width = 64;
+    comp.overlay_height = 64;
+    comp.portrait_transform = LayerTransform::default();
+    comp.overlay_tint = tint;
+    let out = compose_token(&comp, Some(&overlay), None, Some(&white_portrait), (64, 64));
+    let near_edge = out.get_pixel(10, 10).0;
+    let center = out.get_pixel(32, 32).0;
+    assert!(near_edge[0] < center[0], "inner shadow should darken interior near border: {near_edge:?} vs {center:?}");
+}
+
+#[test]
+fn test_portrait_tone_grading_and_flip() {
+    // Left half red, right half blue
+    let mut portrait = RgbaImage::new(32, 32);
+    for y in 0..32 {
+        for x in 0..32 {
+            let c = if x < 16 { Rgba([240, 20, 20, 255]) } else { Rgba([20, 20, 240, 255]) };
+            portrait.put_pixel(x, y, c);
+        }
+    }
+    let mut comp = TokenComposition::default();
+    comp.overlay_width = 32;
+    comp.overlay_height = 32;
+    comp.portrait_transform = LayerTransform {
+        flip_x: true,
+        ..LayerTransform::default()
+    };
+    comp.auto_crop_export = false;
+
+    let flipped = compose_token(&comp, None, None, Some(&portrait), (32, 32));
+    // After flip_x, left side should now be blue!
+    let left_px = flipped.get_pixel(4, 16).0;
+    assert!(left_px[2] > 200 && left_px[0] < 50, "flip_x should move blue to left: {left_px:?}");
+
+    // Grayscale mode makes R == G == B
+    comp.portrait_effects.grayscale = true;
+    let gray = compose_token(&comp, None, None, Some(&portrait), (32, 32));
+    let gpx = gray.get_pixel(4, 16).0;
+    assert!((gpx[0] as i16 - gpx[1] as i16).abs() <= 1 && (gpx[1] as i16 - gpx[2] as i16).abs() <= 1);
+}
+
+#[test]
+fn test_popout_frame_break_renders_over_overlay_and_outside_clip() {
+    // 64x64 overlay: solid red frame covering top half (y < 20), mask cuts out y < 12!
+    let mut ov_rgba = RgbaImage::from_pixel(64, 64, Rgba([0, 0, 0, 0]));
+    let mut mask = GrayImage::from_pixel(64, 64, Luma([0]));
+    for y in 0..20 {
+        for x in 0..64 {
+            ov_rgba.put_pixel(x, y, Rgba([255, 0, 0, 255]));
+            if y < 12 {
+                mask.put_pixel(x, y, Luma([255]));
+            }
+        }
+    }
+    let overlay = LoadedOverlay {
+        overlay_rgba: ov_rgba,
+        mask_alpha: mask,
+        source_format: OverlaySourceFormat::Psd,
+        native_width: 64,
+        native_height: 64,
+        name: "frame".into(),
+        file_type_label: "PSD".into(),
+    };
+    // Green portrait (64x64)
+    let portrait = RgbaImage::from_pixel(64, 64, Rgba([0, 220, 0, 255]));
+    let mut masks = PortraitMasks::default();
+    let pm = masks.ensure_popout_mask(64, 64);
+    // Paint center-top pop-out region (x=24..40, y=0..24) breaking OVER the red frame!
+    fill_mask_polygon(pm, &[(24.0, 0.0), (40.0, 0.0), (40.0, 24.0), (24.0, 24.0)], 255);
+
+    let mut comp = TokenComposition::default();
+    comp.overlay_width = 64;
+    comp.overlay_height = 64;
+    comp.portrait_transform = LayerTransform::default();
+    comp.clip_portrait = true;
+    comp.auto_crop_export = false;
+
+    let out = compose_token_with_masks(&comp, Some(&overlay), None, Some(&portrait), Some(&masks), (64, 64));
+    // Working canvas is padded by 16px on each side (96x96) when pop-out is active:
+    // Overlay top-left is at (16, 16); popped-out center-top (32+16, 10+16) = (48, 26) must be GREEN (over red frame!)
+    let pop_px = out.get_pixel(48, 26).0;
+    assert!(pop_px[1] > 180 && pop_px[0] < 40, "pop-out region must render green OVER red frame, got {pop_px:?}");
+    // Non-popped corner on red frame (4+16, 16+16) = (20, 32) must still be RED!
+    let frame_px = out.get_pixel(20, 32).0;
+    assert!(frame_px[0] > 200 && frame_px[1] < 40, "non-popout frame must remain red, got {frame_px:?}");
+}
+
+#[test]
+fn test_auto_corner_bg_removal_magic_wand_brush_and_polygon() {
+    // 64x64 white background with a 24x24 solid blue square subject in the center
+    let mut img = RgbaImage::from_pixel(64, 64, Rgba([250, 250, 250, 255]));
+    for y in 20..44 {
+        for x in 20..44 {
+            img.put_pixel(x, y, Rgba([20, 60, 220, 255]));
+        }
+    }
+    let erase_mask = auto_corner_remove_bg(&img, 12.0, 0.0);
+    assert_eq!(erase_mask.get_pixel(2, 2)[0], 255, "white corner must be marked erased");
+    assert_eq!(erase_mask.get_pixel(32, 32)[0], 0, "blue subject center must be preserved");
+
+    let cutout = apply_erase_mask(&img, &erase_mask, true);
+    assert_eq!(cutout.get_pixel(2, 2)[3], 0, "erased corner must be transparent");
+    assert_eq!(cutout.get_pixel(32, 32)[3], 255, "subject center must stay opaque");
+
+    // Brush stroke + magic wand restore
+    let mut m = GrayImage::from_pixel(64, 64, Luma([0]));
+    paint_mask_stroke(&mut m, (10.0, 10.0), (50.0, 10.0), 4.0, 0.8, 255);
+    assert_eq!(m.get_pixel(30, 10)[0], 255);
+    magic_wand_mask(&img, &mut m, 32, 32, 10.0, true, true, 0.0);
+    assert_eq!(m.get_pixel(32, 32)[0], 255);
+}
+
+#[test]
+fn test_badge_rendering_and_swarm_multi_variants() {
+    let mut img = RgbaImage::from_pixel(128, 128, Rgba([40, 80, 120, 255]));
+    let mut badge = TokenBadge::default();
+    badge.enabled = true;
+    badge.text = "7".into();
+    badge.corner = BadgeCorner::BottomRight;
+    draw_token_badge(&mut img, &badge);
+    // Bottom-right region around badge center should now be crimson badge bg or white text, not original blue
+    let p = img.get_pixel(110, 110).0;
+    assert!(p[0] > 100, "badge must paint over bottom-right corner, got {p:?}");
+
+    let tmp_dir = std::env::temp_dir().join("tokentool_rs_swarm_test");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let comp = TokenComposition {
+        overlay_width: 64,
+        overlay_height: 64,
+        portrait_transform: LayerTransform::default(),
+        ..TokenComposition::default()
+    };
+    let port = RgbaImage::from_pixel(64, 64, Rgba([90, 140, 200, 255]));
+    let paths = export_swarm_variants(
+        &comp,
+        None,
+        None,
+        Some(&port),
+        None,
+        (64, 64),
+        &tmp_dir,
+        "Goblin",
+        OutputImageFormat::Png,
+        4,
+        false,
+        true,
+    )
+    .expect("swarm export");
+    assert_eq!(paths.len(), 4);
+    assert!(tmp_dir.join("Goblin_1.png").is_file());
+    assert!(tmp_dir.join("Goblin_4.png").is_file());
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_parallel_batch_export_dir_and_zip() {
+    let tmp_dir = std::env::temp_dir().join("tokentool_rs_batch_test");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let out_dir = tmp_dir.join("dir_out");
+    let out_zip = tmp_dir.join("tokens.zip");
+
+    let items = vec![
+        BatchInputItem {
+            name: "Orc".into(),
+            portrait: RgbaImage::from_pixel(48, 48, Rgba([40, 160, 40, 255])),
+            transform: LayerTransform::default(),
+        },
+        BatchInputItem {
+            name: "Orc".into(), // duplicate name must auto-deduplicate to Orc_2
+            portrait: RgbaImage::from_pixel(48, 48, Rgba([160, 40, 40, 255])),
+            transform: LayerTransform::default(),
+        },
+    ];
+    let comp = TokenComposition {
+        overlay_width: 64,
+        overlay_height: 64,
+        ..TokenComposition::default()
+    };
+    let n1 = run_batch_export(
+        &items,
+        &comp,
+        None,
+        None,
+        OutputImageFormat::Png,
+        &BatchOutputTarget::Directory(out_dir.clone()),
+    )
+    .expect("batch dir");
+    assert_eq!(n1, 2);
+    assert!(out_dir.join("Orc.png").is_file());
+    assert!(out_dir.join("Orc_2.png").is_file());
+
+    let n2 = run_batch_export(
+        &items,
+        &comp,
+        None,
+        None,
+        OutputImageFormat::Webp,
+        &BatchOutputTarget::ZipArchive(out_zip.clone()),
+    )
+    .expect("batch zip");
+    assert_eq!(n2, 2);
+    assert!(out_zip.is_file());
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_foundry_dynamic_ring_and_style_preset_roundtrip() {
+    let portrait = RgbaImage::from_pixel(100, 100, Rgba([200, 120, 60, 255]));
+    let mut comp = TokenComposition::default();
+    comp.overlay_width = 256;
+    comp.overlay_height = 256;
+    comp.portrait_transform = LayerTransform::fit_to_frame(100, 100, 256, 256, false);
+
+    let foundry = compose_foundry_dynamic_subject(&comp, &portrait, None, 256, 0.80);
+    assert_eq!(foundry.dimensions(), (256, 256));
+    assert_eq!(foundry.get_pixel(0, 0)[3], 0, "outer ring headroom must be transparent");
+    assert_eq!(foundry.get_pixel(128, 128)[3], 255, "subject center must be opaque");
+
+    let save = SaveOptions::default();
+    let preset = StylePreset::from_current("Tormenta Boss".into(), &comp, &save);
+    let tmp = std::env::temp_dir().join("tokentool_rs_preset.ttstyle");
+    save_style_preset(&tmp, &preset).expect("save preset");
+    let loaded = load_style_preset(&tmp).expect("load preset");
+    assert_eq!(loaded, preset);
+    let _ = std::fs::remove_file(&tmp);
 }

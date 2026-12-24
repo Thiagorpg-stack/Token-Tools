@@ -1,26 +1,32 @@
 use egui::{ColorImage, TextureHandle, TextureOptions};
 use image::RgbaImage;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use tokentool_assets::{
     default_demo_overlay, default_demo_portrait, discover_installed_jimage, I18n,
 };
-use tokentool_core::compositor::compose_token_for_export;
+use tokentool_core::compositor::apply_portrait_effects;
 use tokentool_core::naming::build_output_path;
 use tokentool_core::{
-    compose_portrait_with_background, compose_token, is_supported_overlay_path, load_config,
-    load_overlay, save_config, write_image_file, write_rptok_file, ActiveLayer, AppConfig,
-    AppPaths, LayerTransform, LoadedOverlay, OutputImageFormat, OverlayThumbCache,
-    TokenComposition, WindowGeometry,
+    apply_erase_mask, apply_overlay_tint, auto_corner_remove_bg, compose_foundry_dynamic_subject,
+    compose_portrait_with_background, compose_token_for_export_with_masks,
+    compose_token_with_masks, encode_image_bytes_with_quality, export_swarm_variants,
+    is_supported_overlay_path, load_config, load_overlay, load_style_preset, save_config,
+    save_style_preset, write_image_file_with_quality, write_rptok_file, ActiveLayer, AppConfig,
+    AppPaths, LayerTransform, LoadedOverlay, OutputImageFormat, OverlayThumbCache, PortraitMasks,
+    StylePreset, TokenComposition, WindowGeometry,
 };
 use tokentool_platform::{CaptureRect, ClipboardPayload};
 use walkdir::WalkDir;
 
+use crate::batch_factory::BatchFactoryState;
 use crate::manage_overlays::ManageOverlaysState;
 use crate::pdf_viewer::PdfViewerState;
 use crate::region_selector::initial_capture_rect;
+
+const MAX_UNDO_HISTORY: usize = 40;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AccordionSection {
@@ -28,6 +34,44 @@ pub enum AccordionSection {
     Background,
     Portrait,
     Overlay,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CanvasTool {
+    Move,
+    PopOutBrush,
+    ClipBrush,
+    PopOutLasso,
+    MagicWand,
+    EraserBrush,
+    RestoreBrush,
+}
+
+impl CanvasTool {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Move => "Move",
+            Self::PopOutBrush => "Pop-Out",
+            Self::ClipBrush => "Clip",
+            Self::PopOutLasso => "Lasso",
+            Self::MagicWand => "Wand",
+            Self::EraserBrush => "Erase",
+            Self::RestoreBrush => "Restore",
+        }
+    }
+
+    pub fn is_brush(self) -> bool {
+        matches!(
+            self,
+            Self::PopOutBrush | Self::ClipBrush | Self::EraserBrush | Self::RestoreBrush
+        )
+    }
+}
+
+#[derive(Clone)]
+pub struct UndoSnapshot {
+    pub composition: TokenComposition,
+    pub masks: PortraitMasks,
 }
 
 #[derive(Clone, Debug)]
@@ -51,6 +95,11 @@ pub enum AsyncUiEvent {
         path: Option<PathBuf>,
         suffix_snapshot: String,
     },
+    PickedSaveFoundry(Option<PathBuf>),
+    PickedSwarmDir(Option<PathBuf>),
+    SwarmExportDone(Result<(usize, PathBuf), String>),
+    PickedSavePreset(Option<PathBuf>),
+    PickedLoadPreset(Option<PathBuf>),
     PickedPortraitImage(Option<PathBuf>),
     PickedBackgroundImage(Option<PathBuf>),
     ClipboardPasted(Result<ClipboardPayload, String>),
@@ -65,18 +114,45 @@ pub struct TokenToolApp {
     pub active_layer: ActiveLayer,
     pub open_section: AccordionSection,
 
+    // Interactive editing tools & masks
+    pub active_tool: CanvasTool,
+    pub brush_radius: f32,
+    pub brush_hardness: f32,
+    pub wand_tolerance: f32,
+    pub wand_contiguous: bool,
+    pub wand_feather: f32,
+    pub lasso_points: Vec<(f32, f32)>,
+    pub last_brush_pt: Option<(f32, f32)>,
+    pub stroke_undo_pushed: bool,
+    pub portrait_masks: PortraitMasks,
+
+    // Undo / Redo stacks
+    pub undo_stack: VecDeque<UndoSnapshot>,
+    pub redo_stack: VecDeque<UndoSnapshot>,
+
     // Layer images & GPU textures
     pub portrait_image: Option<RgbaImage>,
     pub portrait_tex: Option<TextureHandle>,
+    pub popout_tex: Option<TextureHandle>,
+    pub portrait_display_dirty: bool,
     pub background_image: Option<RgbaImage>,
     pub background_tex: Option<TextureHandle>,
     pub current_overlay: Option<LoadedOverlay>,
     pub overlay_tex: Option<TextureHandle>,
+    pub overlay_tint_dirty: bool,
     pub preview_image: Option<RgbaImage>,
     pub preview_tex: Option<TextureHandle>,
+    pub preview_est_bytes: Option<usize>,
     pub preview_dirty: bool,
     pub last_canvas_size: (u32, u32),
     pub checker_tex: Option<TextureHandle>,
+
+    // Sidebar UI helpers
+    pub overlay_search: String,
+    pub swarm_count: usize,
+    pub swarm_use_letters: bool,
+    pub swarm_cycle_tints: bool,
+    pub preset_name_input: String,
 
     // Overlay tree & background thumbnail loader
     pub overlay_tree: OverlayDirNode,
@@ -94,6 +170,7 @@ pub struct TokenToolApp {
     // Secondary in-app windows / modals
     pub manage_overlays: Option<ManageOverlaysState>,
     pub pdf_viewer: Option<PdfViewerState>,
+    pub batch_factory: Option<BatchFactoryState>,
     pub show_credits: bool,
     pub show_reset_confirm: bool,
 
@@ -104,7 +181,6 @@ pub struct TokenToolApp {
 impl TokenToolApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let jimage = discover_installed_jimage();
-        // Load custom Horta font if available from installed JImage
         if let Some(ref jimg) = jimage {
             if let Ok(Some(font_bytes)) =
                 tokentool_assets::extract_jimage_entry(jimg, "net/rptools/tokentool/fonts/Horta.ttf")
@@ -126,7 +202,6 @@ impl TokenToolApp {
         let paths = AppPaths::discover(config.custom_overlay_dir.as_deref());
         let _ = paths.ensure_dirs();
 
-        // First-run: if overlays dir is empty and installed JImage exists, install defaults!
         let has_overlays = WalkDir::new(&paths.overlays_dir)
             .into_iter()
             .filter_map(Result::ok)
@@ -139,7 +214,6 @@ impl TokenToolApp {
 
         let i18n = I18n::load_for_locale(&config.locale, jimage.as_deref());
 
-        // Restore cached last portrait / background, or load default demo assets
         let portrait_image = if paths.last_portrait_path().is_file() {
             image::open(paths.last_portrait_path())
                 .ok()
@@ -174,17 +248,38 @@ impl TokenToolApp {
             i18n,
             active_layer: ActiveLayer::Portrait,
             open_section: AccordionSection::Overlay,
+            active_tool: CanvasTool::Move,
+            brush_radius: 26.0,
+            brush_hardness: 0.72,
+            wand_tolerance: 18.0,
+            wand_contiguous: true,
+            wand_feather: 1.5,
+            lasso_points: Vec::new(),
+            last_brush_pt: None,
+            stroke_undo_pushed: false,
+            portrait_masks: PortraitMasks::default(),
+            undo_stack: VecDeque::with_capacity(MAX_UNDO_HISTORY),
+            redo_stack: VecDeque::with_capacity(MAX_UNDO_HISTORY),
             portrait_image,
             portrait_tex: None,
+            popout_tex: None,
+            portrait_display_dirty: true,
             background_image,
             background_tex: None,
             current_overlay,
             overlay_tex: None,
+            overlay_tint_dirty: true,
             preview_image: None,
             preview_tex: None,
+            preview_est_bytes: None,
             preview_dirty: true,
             last_canvas_size: (571, 769),
             checker_tex: None,
+            overlay_search: String::new(),
+            swarm_count: 4,
+            swarm_use_letters: false,
+            swarm_cycle_tints: false,
+            preset_name_input: String::new(),
             overlay_tree,
             overlay_thumbs: HashMap::new(),
             thumb_rx: None,
@@ -196,6 +291,7 @@ impl TokenToolApp {
             capture_in_flight: false,
             manage_overlays: None,
             pdf_viewer: None,
+            batch_factory: None,
             show_credits: false,
             show_reset_confirm: false,
             status_msg: None,
@@ -210,6 +306,110 @@ impl TokenToolApp {
             msg.into(),
             std::time::Instant::now() + std::time::Duration::from_secs(4),
         ));
+    }
+
+    pub fn push_undo_snapshot(&mut self) {
+        let snap = UndoSnapshot {
+            composition: self.config.composition.clone(),
+            masks: self.portrait_masks.clone(),
+        };
+        if self.undo_stack.len() >= MAX_UNDO_HISTORY {
+            self.undo_stack.pop_front();
+        }
+        self.undo_stack.push_back(snap);
+        self.redo_stack.clear();
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    pub fn undo(&mut self, ctx: &egui::Context) {
+        let Some(prev) = self.undo_stack.pop_back() else {
+            return;
+        };
+        let cur = UndoSnapshot {
+            composition: self.config.composition.clone(),
+            masks: self.portrait_masks.clone(),
+        };
+        if self.redo_stack.len() >= MAX_UNDO_HISTORY {
+            self.redo_stack.pop_front();
+        }
+        self.redo_stack.push_back(cur);
+        self.apply_undo_snapshot(ctx, prev);
+        self.set_status(ctx, "Undo");
+    }
+
+    pub fn redo(&mut self, ctx: &egui::Context) {
+        let Some(next) = self.redo_stack.pop_back() else {
+            return;
+        };
+        let cur = UndoSnapshot {
+            composition: self.config.composition.clone(),
+            masks: self.portrait_masks.clone(),
+        };
+        if self.undo_stack.len() >= MAX_UNDO_HISTORY {
+            self.undo_stack.pop_front();
+        }
+        self.undo_stack.push_back(cur);
+        self.apply_undo_snapshot(ctx, next);
+        self.set_status(ctx, "Redo");
+    }
+
+    fn apply_undo_snapshot(&mut self, ctx: &egui::Context, snap: UndoSnapshot) {
+        let overlay_changed = self.config.composition.overlay_path != snap.composition.overlay_path;
+        self.config.composition = snap.composition;
+        self.portrait_masks = snap.masks;
+        if overlay_changed {
+            if let Some(p) = self.config.composition.overlay_path.clone() {
+                if p.is_file() {
+                    if let Ok(loaded) = load_overlay(&p) {
+                        self.current_overlay = Some(loaded);
+                    }
+                }
+            }
+        }
+        self.overlay_tint_dirty = true;
+        self.portrait_display_dirty = true;
+        self.preview_dirty = true;
+        ctx.request_repaint();
+    }
+
+    pub fn run_auto_corner_bg_remove(&mut self, ctx: &egui::Context) {
+        if self.portrait_image.is_none() {
+            self.set_status(ctx, "No portrait image loaded");
+            return;
+        }
+        self.push_undo_snapshot();
+        let mask = auto_corner_remove_bg(
+            self.portrait_image.as_ref().unwrap(),
+            self.wand_tolerance,
+            self.wand_feather,
+        );
+        self.portrait_masks.erase_mask = Some(mask);
+        self.portrait_display_dirty = true;
+        self.preview_dirty = true;
+        self.set_status(ctx, "Auto-removed portrait background (Ctrl+Z to undo)");
+    }
+
+    pub fn fit_active_layer(&mut self, fill: bool) {
+        let (fw, fh) = (
+            self.config.composition.overlay_width,
+            self.config.composition.overlay_height,
+        );
+        let dims = match self.active_layer {
+            ActiveLayer::Portrait => self.portrait_image.as_ref().map(|i| i.dimensions()),
+            ActiveLayer::Background => self.background_image.as_ref().map(|i| i.dimensions()),
+        };
+        if let Some((iw, ih)) = dims {
+            self.push_undo_snapshot();
+            *self.active_transform_mut() = LayerTransform::fit_to_frame(iw, ih, fw, fh, fill);
+            self.preview_dirty = true;
+        }
     }
 
     pub fn poll_async_events(&mut self, ctx: &egui::Context) {
@@ -232,6 +432,60 @@ impl TokenToolApp {
                     self.dialog_in_flight = false;
                     if let Some(chosen) = path {
                         self.finish_save_token(ctx, chosen, suffix_snapshot);
+                    }
+                }
+                AsyncUiEvent::PickedSaveFoundry(path_opt) => {
+                    self.dialog_in_flight = false;
+                    if let Some(chosen) = path_opt {
+                        self.finish_save_foundry_ring(ctx, chosen);
+                    }
+                }
+                AsyncUiEvent::PickedSwarmDir(dir_opt) => {
+                    if let Some(dir) = dir_opt {
+                        self.start_swarm_export_worker(ctx, dir);
+                    } else {
+                        self.dialog_in_flight = false;
+                    }
+                }
+                AsyncUiEvent::SwarmExportDone(res) => {
+                    self.dialog_in_flight = false;
+                    match res {
+                        Ok((n, dir)) => {
+                            self.set_status(ctx, format!("Exported {n} swarm tokens to {}", dir.display()));
+                        }
+                        Err(e) => {
+                            self.set_status(ctx, format!("Swarm export failed: {e}"));
+                        }
+                    }
+                }
+                AsyncUiEvent::PickedSavePreset(path_opt) => {
+                    self.dialog_in_flight = false;
+                    if let Some(p) = path_opt {
+                        let name = p
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("Custom Style")
+                            .to_string();
+                        let preset = StylePreset::from_current(
+                            name,
+                            &self.config.composition,
+                            &self.config.save_options,
+                        );
+                        match save_style_preset(&p, &preset) {
+                            Ok(()) => self.set_status(ctx, format!("Saved preset {}", p.display())),
+                            Err(e) => self.set_status(ctx, format!("Preset save error: {e}")),
+                        }
+                    }
+                }
+                AsyncUiEvent::PickedLoadPreset(path_opt) => {
+                    self.dialog_in_flight = false;
+                    if let Some(p) = path_opt {
+                        match load_style_preset(&p) {
+                            Ok(preset) => {
+                                self.apply_style_preset(ctx, &preset);
+                            }
+                            Err(e) => self.set_status(ctx, format!("Preset load error: {e}")),
+                        }
                     }
                 }
                 AsyncUiEvent::PickedPortraitImage(path_opt) => {
@@ -304,6 +558,37 @@ impl TokenToolApp {
         }
     }
 
+    pub fn apply_style_preset(&mut self, ctx: &egui::Context, preset: &StylePreset) {
+        self.push_undo_snapshot();
+        preset.apply_to(&mut self.config.composition, &mut self.config.save_options);
+        if let Some(ref ov_path) = self.config.composition.overlay_path.clone() {
+            if ov_path.is_file() {
+                if let Ok(loaded) = load_overlay(ov_path) {
+                    self.current_overlay = Some(loaded);
+                }
+            }
+        }
+        self.overlay_tint_dirty = true;
+        self.portrait_display_dirty = true;
+        self.preview_dirty = true;
+        self.set_status(ctx, format!("Applied preset '{}'", preset.name));
+    }
+
+    pub fn open_batch_factory(&mut self) {
+        if self.batch_factory.is_none() {
+            let init_dir = self
+                .config
+                .last_save_file
+                .as_deref()
+                .and_then(|p| p.parent())
+                .map(Path::to_path_buf);
+            self.batch_factory = Some(BatchFactoryState::new(
+                self.config.save_options.token_format,
+                init_dir,
+            ));
+        }
+    }
+
     pub fn open_pdf_dialog_async(&mut self, ctx: &egui::Context) {
         if self.dialog_in_flight {
             return;
@@ -347,6 +632,159 @@ impl TokenToolApp {
             let picked =
                 tokentool_platform::pick_open_image("Select Background Image", init_dir.as_deref());
             let _ = tx.send(AsyncUiEvent::PickedBackgroundImage(picked));
+            ctx_c.request_repaint();
+        });
+    }
+
+    pub fn open_foundry_ring_save_async(&mut self, ctx: &egui::Context) {
+        if self.dialog_in_flight {
+            return;
+        }
+        if self.portrait_image.is_none() {
+            self.set_status(ctx, "Load a portrait image first");
+            return;
+        }
+        self.dialog_in_flight = true;
+        let init_dir = self
+            .config
+            .last_save_file
+            .as_deref()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf);
+        let init_name = format!(
+            "{}_foundry_ring.{}",
+            self.config.save_options.token_name,
+            self.config.save_options.token_format.extension()
+        );
+        let fmt = self.config.save_options.token_format;
+        let tx = self.async_tx.clone();
+        let ctx_c = ctx.clone();
+        std::thread::spawn(move || {
+            let picked =
+                tokentool_platform::pick_save_token(init_dir.as_deref(), &init_name, fmt, false);
+            let _ = tx.send(AsyncUiEvent::PickedSaveFoundry(picked));
+            ctx_c.request_repaint();
+        });
+    }
+
+    fn finish_save_foundry_ring(&mut self, ctx: &egui::Context, chosen: PathBuf) {
+        let Some(ref port) = self.portrait_image else {
+            return;
+        };
+        let target_sz = self
+            .config
+            .composition
+            .overlay_width
+            .max(self.config.composition.overlay_height)
+            .max(256);
+        let img = compose_foundry_dynamic_subject(
+            &self.config.composition,
+            port,
+            Some(&self.portrait_masks),
+            target_sz,
+            0.80,
+        );
+        let ext = chosen.extension().and_then(|e| e.to_str()).unwrap_or("webp");
+        let fmt = OutputImageFormat::from_extension(ext).unwrap_or(OutputImageFormat::Webp);
+        match write_image_file_with_quality(&img, fmt, self.config.composition.export_quality, &chosen)
+        {
+            Ok(()) => {
+                self.config.last_save_file = Some(chosen.clone());
+                self.set_status(ctx, format!("Exported Foundry Dynamic Ring: {}", chosen.display()));
+            }
+            Err(e) => {
+                self.set_status(ctx, format!("Foundry export error: {e}"));
+            }
+        }
+    }
+
+    pub fn open_swarm_export_async(&mut self, ctx: &egui::Context) {
+        if self.dialog_in_flight {
+            return;
+        }
+        self.dialog_in_flight = true;
+        let init_dir = self
+            .config
+            .last_save_file
+            .as_deref()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf);
+        let tx = self.async_tx.clone();
+        let ctx_c = ctx.clone();
+        std::thread::spawn(move || {
+            let dir = tokentool_platform::pick_export_folder(init_dir.as_deref());
+            let _ = tx.send(AsyncUiEvent::PickedSwarmDir(dir));
+            ctx_c.request_repaint();
+        });
+    }
+
+    fn start_swarm_export_worker(&mut self, ctx: &egui::Context, out_dir: PathBuf) {
+        let comp = self.config.composition.clone();
+        let overlay = self.current_overlay.clone();
+        let bg = self.background_image.clone();
+        let port = self.portrait_image.clone();
+        let masks = self.portrait_masks.clone();
+        let canvas_sz = self.last_canvas_size;
+        let base_name = self.config.save_options.token_name.clone();
+        let fmt = self.config.save_options.token_format;
+        let count = self.swarm_count;
+        let use_letters = self.swarm_use_letters;
+        let cycle_tints = self.swarm_cycle_tints;
+        let tx = self.async_tx.clone();
+        let ctx_c = ctx.clone();
+        self.set_status(ctx, format!("Generating {count} swarm variants..."));
+
+        std::thread::spawn(move || {
+            let res = export_swarm_variants(
+                &comp,
+                overlay.as_ref(),
+                bg.as_ref(),
+                port.as_ref(),
+                Some(&masks),
+                canvas_sz,
+                &out_dir,
+                &base_name,
+                fmt,
+                count,
+                use_letters,
+                cycle_tints,
+            )
+            .map(|v| (v.len(), out_dir))
+            .map_err(|e| e.to_string());
+            let _ = tx.send(AsyncUiEvent::SwarmExportDone(res));
+            ctx_c.request_repaint();
+        });
+    }
+
+    pub fn open_save_preset_async(&mut self, ctx: &egui::Context) {
+        if self.dialog_in_flight {
+            return;
+        }
+        self.dialog_in_flight = true;
+        let name = if self.preset_name_input.trim().is_empty() {
+            "custom_style.ttstyle".to_string()
+        } else {
+            format!("{}.ttstyle", tokentool_core::clean_file_name(&self.preset_name_input))
+        };
+        let tx = self.async_tx.clone();
+        let ctx_c = ctx.clone();
+        std::thread::spawn(move || {
+            let p = tokentool_platform::pick_save_style_preset(None, &name);
+            let _ = tx.send(AsyncUiEvent::PickedSavePreset(p));
+            ctx_c.request_repaint();
+        });
+    }
+
+    pub fn open_load_preset_async(&mut self, ctx: &egui::Context) {
+        if self.dialog_in_flight {
+            return;
+        }
+        self.dialog_in_flight = true;
+        let tx = self.async_tx.clone();
+        let ctx_c = ctx.clone();
+        std::thread::spawn(move || {
+            let p = tokentool_platform::pick_open_style_preset(None);
+            let _ = tx.send(AsyncUiEvent::PickedLoadPreset(p));
             ctx_c.request_repaint();
         });
     }
@@ -494,9 +932,10 @@ impl TokenToolApp {
     pub fn select_overlay_path(&mut self, ctx: &egui::Context, path: &Path) {
         match load_overlay(path) {
             Ok(loaded) => {
+                self.push_undo_snapshot();
                 self.config.composition.overlay_path = Some(path.to_path_buf());
-                self.overlay_tex = Some(rgba_to_texture(ctx, "active_overlay", &loaded.overlay_rgba));
                 self.current_overlay = Some(loaded);
+                self.overlay_tint_dirty = true;
                 self.preview_dirty = true;
             }
             Err(e) => {
@@ -512,16 +951,27 @@ impl TokenToolApp {
         img: RgbaImage,
         suggested_name: Option<&str>,
     ) {
-        self.portrait_tex = Some(rgba_to_texture(ctx, "active_portrait", &img));
+        self.push_undo_snapshot();
+        let (iw, ih) = img.dimensions();
+        let (fw, fh) = (
+            self.config.composition.overlay_width,
+            self.config.composition.overlay_height,
+        );
         self.portrait_image = Some(img);
-        self.config.composition.portrait_transform = LayerTransform::default();
+        self.portrait_masks.clear_all();
+        self.lasso_points.clear();
+        self.config.composition.portrait_transform =
+            LayerTransform::fit_to_frame(iw, ih, fw, fh, true);
         if let Some(name) = suggested_name {
             self.update_token_name_if_unnumbered(name);
         }
+        self.portrait_display_dirty = true;
         self.preview_dirty = true;
+        ctx.request_repaint();
     }
 
     pub fn set_background(&mut self, ctx: &egui::Context, img: RgbaImage) {
+        self.push_undo_snapshot();
         self.background_tex = Some(rgba_to_texture(ctx, "active_background", &img));
         self.background_image = Some(img);
         self.config.composition.background_transform = LayerTransform::default();
@@ -623,26 +1073,69 @@ impl TokenToolApp {
     }
 
     pub fn ensure_layer_textures(&mut self, ctx: &egui::Context) {
-        if self.portrait_tex.is_none() {
+        if self.portrait_display_dirty || self.portrait_tex.is_none() {
+            self.portrait_display_dirty = false;
             if let Some(ref img) = self.portrait_image {
-                self.portrait_tex = Some(rgba_to_texture(ctx, "active_portrait", img));
+                let erased = if let Some(ref em) = self.portrait_masks.erase_mask {
+                    apply_erase_mask(img, em, false)
+                } else {
+                    img.clone()
+                };
+                // Apply fast tone grading (skip heavy blur on live canvas quad if large; full preview shows blur)
+                let mut canvas_fx = self.config.composition.portrait_effects;
+                canvas_fx.blur_radius = 0.0;
+                canvas_fx.glow_level = 0.0;
+                let display = apply_portrait_effects(&erased, &canvas_fx);
+                self.portrait_tex = Some(rgba_to_texture(ctx, "active_portrait", &display));
+
+                if let Some(ref pop) = self.portrait_masks.popout_mask {
+                    if self.portrait_masks.has_popout() && pop.dimensions() == display.dimensions() {
+                        let (w, h) = display.dimensions();
+                        let mut pop_img = RgbaImage::from_pixel(w, h, image::Rgba([0, 0, 0, 0]));
+                        for y in 0..h {
+                            for x in 0..w {
+                                let m = pop.get_pixel(x, y)[0];
+                                if m > 0 {
+                                    let mut p = *display.get_pixel(x, y);
+                                    if m < 255 {
+                                        p[3] = ((p[3] as u32 * m as u32) / 255) as u8;
+                                    }
+                                    pop_img.put_pixel(x, y, p);
+                                }
+                            }
+                        }
+                        self.popout_tex = Some(rgba_to_texture(ctx, "active_popout", &pop_img));
+                    } else {
+                        self.popout_tex = None;
+                    }
+                } else {
+                    self.popout_tex = None;
+                }
+            } else {
+                self.portrait_tex = None;
+                self.popout_tex = None;
             }
         }
+
         if self.background_tex.is_none() {
             if let Some(ref img) = self.background_image {
                 self.background_tex = Some(rgba_to_texture(ctx, "active_background", img));
             }
         }
-        if self.overlay_tex.is_none() {
+
+        if self.overlay_tint_dirty || self.overlay_tex.is_none() {
+            self.overlay_tint_dirty = false;
             if let Some(ref ov) = self.current_overlay {
-                self.overlay_tex = Some(rgba_to_texture(ctx, "active_overlay", &ov.overlay_rgba));
+                let tinted = apply_overlay_tint(&ov.overlay_rgba, &self.config.composition.overlay_tint);
+                self.overlay_tex = Some(rgba_to_texture(ctx, "active_overlay", &tinted));
+            } else {
+                self.overlay_tex = None;
             }
         }
     }
 
     /// Recomputes the 200x200 sidebar preview at capped preview resolution (<= 256px)
     /// so continuous drags & sliders stay 60 FPS even on 2048x2048 backgrounds.
-    /// Actual exports always use `render_export_token()` at full requested dimensions.
     pub fn recompute_preview_if_dirty(&mut self, ctx: &egui::Context) {
         if !self.preview_dirty {
             return;
@@ -667,6 +1160,8 @@ impl TokenToolApp {
             preview_comp.background_transform.translate_y *= scale;
             preview_comp.background_transform.scale *= scale;
             preview_comp.portrait_effects.blur_radius *= scale as f32;
+            preview_comp.overlay_tint.inner_shadow_blur *= scale as f32;
+            preview_comp.portrait_effects.outer_shadow_blur *= scale as f32;
             preview_canvas = (
                 ((preview_canvas.0 as f64) * scale).round().max(64.0) as u32,
                 ((preview_canvas.1 as f64) * scale).round().max(64.0) as u32,
@@ -694,39 +1189,59 @@ impl TokenToolApp {
             }
         }
 
-        let composed = compose_token(
+        let composed = compose_token_with_masks(
             &preview_comp,
             self.current_overlay.as_ref(),
             self.background_image.as_ref(),
             self.portrait_image.as_ref(),
+            Some(&self.portrait_masks),
             preview_canvas,
         );
+        // Fast approximate file size estimate at preview scale (extrapolated by pixel area ratio)
+        let area_ratio = ((self.config.composition.overlay_width as f64
+            * self.config.composition.overlay_height as f64)
+            / (composed.width().max(1) as f64 * composed.height().max(1) as f64))
+            .clamp(1.0, 25.0);
+        self.preview_est_bytes = encode_image_bytes_with_quality(
+            &composed,
+            self.config.save_options.token_format,
+            self.config.composition.export_quality,
+        )
+        .ok()
+        .map(|b| ((b.len() as f64) * area_ratio.powf(0.85)).round() as usize);
+
         self.preview_tex = Some(rgba_to_texture(ctx, "token_preview", &composed));
         self.preview_image = Some(composed);
     }
 
     pub fn render_export_token(&self) -> RgbaImage {
-        compose_token_for_export(
+        compose_token_for_export_with_masks(
             &self.config.composition,
             self.current_overlay.as_ref(),
             self.background_image.as_ref(),
             self.portrait_image.as_ref(),
+            Some(&self.portrait_masks),
             self.last_canvas_size,
         )
     }
 
     pub fn render_export_portrait(&self) -> Option<RgbaImage> {
         let port = self.portrait_image.as_ref()?;
+        let cleaned = if let Some(ref em) = self.portrait_masks.erase_mask {
+            apply_erase_mask(port, em, true)
+        } else {
+            port.clone()
+        };
         if self.config.save_options.use_background_on_drag
             && (self.config.composition.background_color[3] > 0 || self.background_image.is_some())
         {
             Some(compose_portrait_with_background(
-                port,
+                &cleaned,
                 self.config.composition.background_color,
                 self.background_image.as_ref(),
             ))
         } else {
-            Some(port.clone())
+            Some(cleaned)
         }
     }
 
@@ -800,7 +1315,12 @@ impl TokenToolApp {
             let fmt = OutputImageFormat::from_extension(&ext)
                 .unwrap_or(self.config.save_options.token_format);
             self.config.save_options.token_format = fmt;
-            write_image_file(&token_img, fmt, &chosen)
+            write_image_file_with_quality(
+                &token_img,
+                fmt,
+                self.config.composition.export_quality,
+                &chosen,
+            )
         };
 
         match res {
@@ -838,8 +1358,13 @@ impl TokenToolApp {
             &mut self.config.save_options.file_name_suffix,
             true,
         );
-        let written =
-            write_image_file(&token_img, self.config.save_options.token_format, &tmp_path).is_ok();
+        let written = write_image_file_with_quality(
+            &token_img,
+            self.config.save_options.token_format,
+            self.config.composition.export_quality,
+            &tmp_path,
+        )
+        .is_ok();
         match tokentool_platform::clipboard_copy_token(
             &token_img,
             written.then_some(tmp_path.as_path()),
@@ -898,8 +1423,13 @@ impl TokenToolApp {
                 &mut self.config.save_options.file_name_suffix,
                 false,
             );
-            if write_image_file(&token_img, self.config.save_options.token_format, &token_path)
-                .is_ok()
+            if write_image_file_with_quality(
+                &token_img,
+                self.config.save_options.token_format,
+                self.config.composition.export_quality,
+                &token_path,
+            )
+            .is_ok()
             {
                 drag_files.push(token_path);
             }
@@ -921,7 +1451,14 @@ impl TokenToolApp {
                         self.config.save_options.portrait_format
                     };
                     let ppath = portrait_path.with_extension(pfmt.extension());
-                    if write_image_file(&port_img, pfmt, &ppath).is_ok() {
+                    if write_image_file_with_quality(
+                        &port_img,
+                        pfmt,
+                        self.config.composition.export_quality,
+                        &ppath,
+                    )
+                    .is_ok()
+                    {
                         drag_files.push(ppath);
                     }
                 }
@@ -949,14 +1486,21 @@ impl TokenToolApp {
     }
 
     pub fn reset_all_settings(&mut self, ctx: &egui::Context) {
+        self.push_undo_snapshot();
         self.config = AppConfig::default();
         self.portrait_image = Some(default_demo_portrait());
+        self.portrait_masks.clear_all();
+        self.lasso_points.clear();
         self.portrait_tex = None;
+        self.popout_tex = None;
+        self.portrait_display_dirty = true;
         self.background_image = None;
         self.background_tex = None;
         self.current_overlay = Some(default_demo_overlay(&self.paths.overlays_dir));
         self.overlay_tex = None;
+        self.overlay_tint_dirty = true;
         self.active_layer = ActiveLayer::Portrait;
+        self.active_tool = CanvasTool::Move;
         self.config.composition = TokenComposition::default();
         let _ = std::fs::remove_file(self.paths.last_portrait_path());
         let _ = std::fs::remove_file(self.paths.last_background_path());

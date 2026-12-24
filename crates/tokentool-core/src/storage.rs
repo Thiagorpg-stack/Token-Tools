@@ -1,4 +1,4 @@
-use crate::model::AppConfig;
+use crate::model::{AppConfig, StylePreset};
 use directories::{BaseDirs, ProjectDirs};
 use std::cmp::Ordering;
 use std::fs;
@@ -86,6 +86,22 @@ pub fn save_config(paths: &AppPaths, cfg: &AppConfig) -> std::io::Result<()> {
     let toml_str = toml::to_string_pretty(cfg)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
     fs::write(&paths.config_file, toml_str)
+}
+
+pub fn save_style_preset(path: &Path, preset: &StylePreset) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let toml_str = toml::to_string_pretty(preset)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    fs::write(path, toml_str)
+}
+
+pub fn load_style_preset(path: &Path) -> std::io::Result<StylePreset> {
+    let text = fs::read_to_string(path)?;
+    toml::from_str(&text).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 /// Compare dot-separated version strings (matching `AppSetup.isNewerVersion`).
