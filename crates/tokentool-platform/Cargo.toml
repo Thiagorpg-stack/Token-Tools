@@ -2,16 +2,48 @@
 name = "tokentool-platform"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description.workspace = true
 
 [dependencies]
 tokentool-core = { path = "../tokentool-core" }
 image.workspace = true
-arboard.workspace = true
 rfd.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+arboard.workspace = true
 ureq.workspace = true
 open.workspace = true
-thiserror.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = ["implement"] }
 windows-core = "0.58"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+js-sys.workspace = true
+web-sys = { workspace = true, features = [
+    "Window",
+    "Document",
+    "Element",
+    "HtmlElement",
+    "HtmlAnchorElement",
+    "HtmlCanvasElement",
+    "HtmlMediaElement",
+    "HtmlVideoElement",
+    "CanvasRenderingContext2d",
+    "ImageData",
+    "Blob",
+    "BlobPropertyBag",
+    "Url",
+    "Navigator",
+    "Clipboard",
+    "MediaDevices",
+    "MediaStream",
+    "MediaStreamTrack",
+    "DisplayMediaStreamConstraints",
+    "Response",
+] }

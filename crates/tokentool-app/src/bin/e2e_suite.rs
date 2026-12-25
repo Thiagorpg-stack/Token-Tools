@@ -3,6 +3,16 @@
 //! using real portraits & overlays, validates every output programmatically, and writes an
 //! interactive HTML visual gallery (`index.html`) for effortless visual inspection.
 
+#[cfg(target_arch = "wasm32")]
+fn main() {}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    native_suite::run_main()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod native_suite {
 use image::{GrayImage, Luma, RgbaImage};
 use std::collections::BTreeMap;
 use std::fs;
@@ -96,7 +106,7 @@ struct LoadedPortrait {
     image: RgbaImage,
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+pub fn run_main() -> Result<(), Box<dyn std::error::Error>> {
     let t0 = Instant::now();
     let args: Vec<String> = std::env::args().collect();
 
@@ -1275,6 +1285,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     SmartFrameFocus::PortraitHead,
                 )
                 .transform,
+                masks: None,
             })
             .collect();
 
@@ -2096,3 +2107,4 @@ fn write_html_gallery(out_dir: &Path, records: &[TestRecord], elapsed_s: f64) ->
     html.push_str("</body></html>");
     fs::write(out_dir.join("index.html"), html)
 }
+} // mod native_suite

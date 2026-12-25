@@ -1,125 +1,229 @@
 use crate::state::{CanvasTool, TokenToolApp};
+use crate::theme;
+use crate::widgets;
 use egui::{
-    Align2, Color32, Key, Mesh, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, Ui, Vec2,
+    Align2, Color32, FontId, Key, Mesh, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
+    TextureHandle, Ui, Vec2,
 };
-use std::path::Path;
 use tokentool_core::compositor::compute_fit_size;
 use tokentool_core::{
     canvas_offset_to_portrait_pixel, fill_mask_polygon, magic_wand_mask, paint_mask_stroke,
-    ActiveLayer, LayerTransform, SmartFrameFocus,
+    ActiveLayer, LayerTransform,
 };
 
-/// Render the left interactive compositing workspace:
-/// - Top quick-action & Pop-Out/Mask tool strip
-/// - Checkered WYSIWYG canvas with live tinted overlay, flip/rotate/zoom, Pop-Out top layer,
-///   interactive brush/lasso/magic-wand tools, floating layer switcher, and drag-in drop zones.
-pub fn draw_composite_canvas(app: &mut TokenToolApp, ui: &mut Ui) {
-    draw_canvas_toolbar(app, ui);
-    ui.add_space(2.0);
+const RULER_SIZE: f32 = 18.0;
+const TOOL_STRIP_W: f32 = 40.0;
+const FOOTER_H: f32 = 26.0;
 
-    let avail = ui.available_size();
-    let (rect, response) = ui.allocate_exact_size(avail, Sense::click_and_drag());
+/// Render the central darkroom token viewport:
+/// - Optional 40px left vertical monochrome tool strip (Pro Mode / Cutout & FX)
+/// - Optional 18px top & left pixel rulers
+/// - Checkered WYSIWYG artboard with `#00A8FF` crop-frame ticks & Hold-to-Compare original mode
+/// - Explicit dual drop targets (Main Canvas = Portrait, Bottom Inset Strip = Background)
+/// - 26px bottom status & zoom footer
+pub fn draw_composite_canvas(app: &mut TokenToolApp, ui: &mut Ui) {
+    let show_tool_strip = app.is_pro_tools_visible();
+    let total_rect = ui.available_rect_before_wrap();
+
+    // Split off the 26px bottom footer bar first
+    let main_h = (total_rect.height() - FOOTER_H).max(120.0);
+    let main_rect = Rect::from_min_size(total_rect.min, Vec2::new(total_rect.width(), main_h));
+    let footer_rect = Rect::from_min_size(
+        Pos2::new(total_rect.left(), main_rect.bottom()),
+        Vec2::new(total_rect.width(), FOOTER_H),
+    );
+
+    // Optional 40px left monochrome tool strip
+    let viewport_rect = if show_tool_strip {
+        let strip_rect = Rect::from_min_size(main_rect.min, Vec2::new(TOOL_STRIP_W, main_rect.height()));
+        draw_left_tool_strip(app, ui, strip_rect);
+        Rect::from_min_max(
+            Pos2::new(strip_rect.right(), main_rect.top()),
+            main_rect.max,
+        )
+    } else {
+        main_rect
+    };
+
+    // Optional 18px top & left pixel rulers
+    let show_rulers = app.config.show_rulers;
+    let canvas_rect = if show_rulers {
+        Rect::from_min_max(
+            Pos2::new(viewport_rect.left() + RULER_SIZE, viewport_rect.top() + RULER_SIZE),
+            viewport_rect.max,
+        )
+    } else {
+        viewport_rect
+    };
+
+    // Allocate interactive canvas area
+    let mut canvas_ui = ui.new_child(egui::UiBuilder::new().max_rect(canvas_rect));
+    let (rect, response) =
+        canvas_ui.allocate_exact_size(canvas_rect.size(), Sense::click_and_drag());
+    app.last_viewport_px = rect.size();
+    let vz = app.effective_view_zoom(rect.size());
     app.last_canvas_size = (
-        rect.width().round().max(64.0) as u32,
-        rect.height().round().max(64.0) as u32,
+        (rect.width() / vz).round().max(64.0) as u32,
+        (rect.height() / vz).round().max(64.0) as u32,
     );
 
     let painter = ui.painter_at(rect);
 
-    // 1. Checkered transparency backdrop (20x20 grid.png equivalent)
+    // 1. Darkroom viewport fill + subtle checkerboard well
+    painter.rect_filled(rect, 0.0, theme::BG_VIEWPORT);
+
     let checker = app.ensure_checker_texture(ui.ctx());
     let uv = Rect::from_min_max(
         Pos2::ZERO,
-        Pos2::new(rect.width() / 20.0, rect.height() / 20.0),
+        Pos2::new(rect.width() / 16.0, rect.height() / 16.0),
     );
-    painter.image(checker.id(), rect, uv, Color32::WHITE);
+    painter.image(
+        checker.id(),
+        rect,
+        uv,
+        Color32::from_rgba_unmultiplied(255, 255, 255, 195),
+    );
 
     // 2. Background solid color fill
     let [br, bg, bb, ba] = app.config.composition.background_color;
-    if ba > 0 {
+    if ba > 0 && !app.compare_original {
         painter.rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(br, bg, bb, ba));
     }
 
     let center = rect.center();
 
-    // 3. Draw Background Image layer
-    if let Some(ref bg_tex) = app.background_tex {
-        paint_transformed_texture(
-            &painter,
-            bg_tex,
-            center,
-            &app.config.composition.background_transform,
-            1.0,
+    // Compute overlay bounds for guides and ticks (scaled by viewport zoom `vz`)
+    let overlay_rect = app.current_overlay.as_ref().map(|ov| {
+        let (fit_w, fit_h) = compute_fit_size(
+            ov.native_width,
+            ov.native_height,
+            app.config.composition.overlay_width,
+            app.config.composition.overlay_height,
+            app.config.composition.overlay_aspect_locked,
         );
-    }
+        Rect::from_center_size(center, Vec2::new(fit_w as f32 * vz, fit_h as f32 * vz))
+    });
 
-    let draw_overlay_layer = |app: &TokenToolApp| {
-        if let (Some(ref ov_tex), Some(ref ov)) = (&app.overlay_tex, &app.current_overlay) {
-            let (fit_w, fit_h) = compute_fit_size(
-                ov.native_width,
-                ov.native_height,
-                app.config.composition.overlay_width,
-                app.config.composition.overlay_height,
-                app.config.composition.overlay_aspect_locked,
-            );
-            let ov_rect = Rect::from_center_size(center, Vec2::new(fit_w as f32, fit_h as f32));
-            let alpha = (app.config.composition.overlay_opacity.clamp(0.0, 1.0) * 255.0) as u8;
-            painter.image(
-                ov_tex.id(),
-                ov_rect,
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                Color32::from_rgba_unmultiplied(255, 255, 255, alpha),
-            );
-            painter.rect_stroke(
-                ov_rect,
-                0.0,
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0, 0, 0, 90)),
-                StrokeKind::Outside,
-            );
-        }
-    };
-
-    let draw_portrait_layer = |app: &TokenToolApp| {
-        if let Some(ref port_tex) = app.portrait_tex {
+    if app.compare_original {
+        // Hold/Toggle Compare Original: show raw unmasked portrait cleanly
+        if let Some(ref raw_tex) = app.raw_portrait_tex {
             paint_transformed_texture(
                 &painter,
-                port_tex,
+                raw_tex,
+                center,
+                &app.config.composition.portrait_transform,
+                1.0,
+                vz,
+            );
+        }
+        let pill = Rect::from_min_size(Pos2::new(rect.left() + 12.0, rect.top() + 10.0), Vec2::new(112.0, 20.0));
+        painter.rect(
+            pill,
+            theme::RADIUS_SM,
+            theme::BG_HEADER,
+            Stroke::new(1.0_f32, theme::ACCENT),
+            StrokeKind::Inside,
+        );
+        painter.text(
+            pill.center(),
+            Align2::CENTER_CENTER,
+            app.i18n.t("ORIGINAL (RAW)"),
+            FontId::monospace(10.0),
+            theme::ICON_ACTIVE,
+        );
+    } else {
+        // 3. Draw Background Image layer
+        if let Some(ref bg_tex) = app.background_tex {
+            paint_transformed_texture(
+                &painter,
+                bg_tex,
+                center,
+                &app.config.composition.background_transform,
+                1.0,
+                vz,
+            );
+        }
+
+        let draw_overlay_layer = |app: &TokenToolApp| {
+            if let (Some(ref ov_tex), Some(ov_rect)) = (&app.overlay_tex, overlay_rect) {
+                let alpha = (app.config.composition.overlay_opacity.clamp(0.0, 1.0) * 255.0) as u8;
+                painter.image(
+                    ov_tex.id(),
+                    ov_rect,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, alpha),
+                );
+            }
+        };
+
+        let draw_portrait_layer = |app: &TokenToolApp| {
+            if let Some(ref port_tex) = app.portrait_tex {
+                paint_transformed_texture(
+                    &painter,
+                    port_tex,
+                    center,
+                    &app.config.composition.portrait_transform,
+                    app.config.composition.portrait_effects.opacity,
+                    vz,
+                );
+            }
+        };
+
+        // 4. Respect "Send to Back" (overlay_use_as_base) Z-order
+        if app.config.composition.overlay_use_as_base {
+            draw_overlay_layer(app);
+            draw_portrait_layer(app);
+        } else {
+            draw_portrait_layer(app);
+            draw_overlay_layer(app);
+        }
+
+        // 4b. Live Pop-Out ("3D Frame Break") layer rendered ON TOP of overlay!
+        if let Some(ref pop_tex) = app.popout_tex {
+            paint_transformed_texture(
+                &painter,
+                pop_tex,
                 center,
                 &app.config.composition.portrait_transform,
                 app.config.composition.portrait_effects.opacity,
+                vz,
             );
         }
-    };
-
-    // 4. Respect "Send to Back" (overlay_use_as_base) Z-order
-    if app.config.composition.overlay_use_as_base {
-        draw_overlay_layer(app);
-        draw_portrait_layer(app);
-    } else {
-        draw_portrait_layer(app);
-        draw_overlay_layer(app);
     }
 
-    // 4b. Live Pop-Out ("3D Frame Break") layer rendered ON TOP of overlay!
-    if let Some(ref pop_tex) = app.popout_tex {
-        paint_transformed_texture(
-            &painter,
-            pop_tex,
-            center,
-            &app.config.composition.portrait_transform,
-            app.config.composition.portrait_effects.opacity,
+    // 5. Crisp #00A8FF crop-frame corner ticks & subtle artboard caption above frame
+    if let Some(ov_rect) = overlay_rect {
+        painter.rect_stroke(
+            ov_rect,
+            0.0,
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0x00, 0xA8, 0xFF, 90)),
+            StrokeKind::Outside,
+        );
+        draw_crop_ticks(&painter, ov_rect, theme::OVERLAY_GUIDE);
+
+        let caption = format!(
+            "{}  •  {}x{} px  ({:.0}%)",
+            app.portrait_display_name,
+            app.config.composition.overlay_width,
+            app.config.composition.overlay_height,
+            vz * 100.0
+        );
+        let cap_pos = Pos2::new(ov_rect.left(), (ov_rect.top() - 10.0).max(rect.top() + 10.0));
+        painter.text(
+            cap_pos,
+            Align2::LEFT_BOTTOM,
+            caption,
+            FontId::monospace(10.0),
+            theme::TEXT_DIM,
         );
     }
 
-    // 5. Outer 2px black border
-    painter.rect_stroke(
-        rect,
-        0.0,
-        Stroke::new(2.0_f32, Color32::BLACK),
-        StrokeKind::Inside,
-    );
+    // Paint pixel rulers (18px top & left)
+    if show_rulers {
+        draw_pixel_rulers(ui, viewport_rect, canvas_rect, center, vz);
+    }
 
-    // 6. Drag-and-drop hover highlights (15% outer border = Background yellow, inner 70% = Portrait green)
+    // 6. Explicit dual Drag-and-Drop zones (Main Canvas = Portrait, Bottom 68px Inset Strip = Background)
     let (hovered_files, dropped_files, pointer_pos, shift_down) = ui.ctx().input(|i| {
         (
             i.raw.hovered_files.clone(),
@@ -129,42 +233,65 @@ pub fn draw_composite_canvas(app: &mut TokenToolApp, ui: &mut Ui) {
         )
     });
 
-    if !hovered_files.is_empty() && app.batch_factory.is_none() {
-        let margin = rect.width().min(rect.height()) * 0.15;
-        let inner = rect.shrink(margin);
-        let in_border = pointer_pos
-            .map(|p| rect.contains(p) && !inner.contains(p))
-            .unwrap_or(false);
+    let bg_strip_h = 68.0_f32.min(rect.height() * 0.25);
+    let bg_strip = Rect::from_min_max(
+        Pos2::new(rect.left() + 14.0, rect.bottom() - bg_strip_h - 10.0),
+        Pos2::new(rect.right() - 14.0, rect.bottom() - 10.0),
+    );
+    let main_drop = Rect::from_min_max(
+        Pos2::new(rect.left() + 14.0, rect.top() + 14.0),
+        Pos2::new(rect.right() - 14.0, bg_strip.top() - 8.0),
+    );
 
-        if in_border {
-            app.active_layer = ActiveLayer::Background;
-            let yellow = Color32::from_rgba_unmultiplied(255, 255, 0, 0x55);
-            painter.rect_stroke(rect, 0.0, Stroke::new(margin, yellow), StrokeKind::Inside);
-            painter.text(
-                Pos2::new(rect.center().x, rect.top() + margin * 0.5),
-                Align2::CENTER_CENTER,
-                "Drop to set Background Layer",
-                egui::FontId::proportional(14.0),
-                Color32::BLACK,
-            );
+    if !hovered_files.is_empty() {
+        let in_bg = pointer_pos.map(|p| bg_strip.contains(p)).unwrap_or(false);
+
+        painter.rect_filled(rect, 0.0, Color32::from_black_alpha(150));
+
+        // Portrait main drop card
+        let port_fill = if !in_bg {
+            Color32::from_rgba_unmultiplied(0x1D, 0x31, 0x4F, 185)
         } else {
-            app.active_layer = ActiveLayer::Portrait;
-            let green = Color32::from_rgba_unmultiplied(0, 255, 0, 0x55);
-            painter.rect_filled(inner, 0.0, green);
-            painter.text(
-                inner.center(),
-                Align2::CENTER_CENTER,
-                "Drop to set Portrait Layer",
-                egui::FontId::proportional(16.0),
-                Color32::BLACK,
-            );
-        }
+            Color32::from_rgba_unmultiplied(0x21, 0x21, 0x21, 175)
+        };
+        let port_stroke = if !in_bg {
+            Stroke::new(2.0_f32, theme::ACCENT)
+        } else {
+            Stroke::new(1.0_f32, theme::STROKE)
+        };
+        painter.rect(main_drop, theme::RADIUS, port_fill, port_stroke, StrokeKind::Inside);
+        painter.text(
+            main_drop.center(),
+            Align2::CENTER_CENTER,
+            app.i18n.t("Drop Image or PDF here as PORTRAIT"),
+            FontId::proportional(15.0),
+            if !in_bg { theme::ICON_ACTIVE } else { theme::TEXT_DIM },
+        );
+
+        // Background bottom inset strip
+        let bg_fill = if in_bg {
+            Color32::from_rgba_unmultiplied(0x1D, 0x31, 0x4F, 210)
+        } else {
+            Color32::from_rgba_unmultiplied(0x21, 0x21, 0x21, 185)
+        };
+        let bg_stroke = if in_bg {
+            Stroke::new(2.0_f32, theme::OVERLAY_GUIDE)
+        } else {
+            Stroke::new(1.0_f32, theme::STROKE)
+        };
+        painter.rect(bg_strip, theme::RADIUS, bg_fill, bg_stroke, StrokeKind::Inside);
+        painter.text(
+            bg_strip.center(),
+            Align2::CENTER_CENTER,
+            app.i18n.t("Or drop here to set BACKGROUND LAYER"),
+            FontId::proportional(12.5),
+            if in_bg { theme::ICON_ACTIVE } else { theme::TEXT },
+        );
     }
 
-    if !dropped_files.is_empty() && app.batch_factory.is_none() {
+    if !dropped_files.is_empty() {
         let target = pointer_pos.map(|p| {
-            let margin = rect.width().min(rect.height()) * 0.15;
-            if rect.contains(p) && !rect.shrink(margin).contains(p) {
+            if bg_strip.contains(p) {
                 ActiveLayer::Background
             } else {
                 ActiveLayer::Portrait
@@ -174,17 +301,20 @@ pub fn draw_composite_canvas(app: &mut TokenToolApp, ui: &mut Ui) {
             if let Some(path) = file.path {
                 app.load_file_into_layer(ui.ctx(), &path, target);
             } else if let Some(bytes) = file.bytes {
-                if let Ok(img) = image::load_from_memory(&bytes) {
-                    let stem = Path::new(&file.name).file_stem().and_then(|s| s.to_str());
-                    app.active_layer = target.unwrap_or(app.active_layer);
-                    app.load_image_into_active_layer(ui.ctx(), img.to_rgba8(), stem);
-                }
+                app.load_bytes_into_layer(ui.ctx(), &file.name, &bytes, target);
             }
         }
     }
 
-    // 7. Interactive Tool Handling (Move / Pop-Out Brush / Clip Brush / Lasso / Magic Wand / Eraser / Restore)
-    match app.active_tool {
+    // 7. Interactive Tool Handling (Move / Brushes / Lasso / Magic Wand)
+    // Blocked while Compare Original is active so users cannot invisibly mutate layers underneath.
+    let active_tool = if show_tool_strip {
+        app.active_tool
+    } else {
+        CanvasTool::Move
+    };
+    if !app.compare_original {
+    match active_tool {
         CanvasTool::Move => {
             if response.drag_started() {
                 app.push_undo_snapshot();
@@ -193,7 +323,7 @@ pub fn draw_composite_canvas(app: &mut TokenToolApp, ui: &mut Ui) {
                 let delta = response.drag_delta();
                 if delta != Vec2::ZERO {
                     app.active_transform_mut()
-                        .nudge(delta.x as f64, delta.y as f64);
+                        .nudge(delta.x as f64 / vz as f64, delta.y as f64 / vz as f64);
                     app.preview_dirty = true;
                 }
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -215,7 +345,7 @@ pub fn draw_composite_canvas(app: &mut TokenToolApp, ui: &mut Ui) {
                         CanvasTool::RestoreBrush => Color32::from_rgb(75, 180, 250),
                         _ => Color32::WHITE,
                     };
-                    painter.circle_stroke(pos, app.brush_radius, Stroke::new(1.5_f32, ring_color));
+                    painter.circle_stroke(pos, app.brush_radius * vz, Stroke::new(1.5_f32, ring_color));
                 }
             }
 
@@ -228,8 +358,8 @@ pub fn draw_composite_canvas(app: &mut TokenToolApp, ui: &mut Ui) {
                 ) {
                     let tf = app.config.composition.portrait_transform;
                     if let Some(pt) = canvas_offset_to_portrait_pixel(
-                        (pos.x - center.x) as f64,
-                        (pos.y - center.y) as f64,
+                        (pos.x - center.x) as f64 / vz as f64,
+                        (pos.y - center.y) as f64 / vz as f64,
                         pw,
                         ph,
                         &tf,
@@ -282,8 +412,8 @@ pub fn draw_composite_canvas(app: &mut TokenToolApp, ui: &mut Ui) {
                 ) {
                     let tf = app.config.composition.portrait_transform;
                     if let Some(pt) = canvas_offset_to_portrait_pixel(
-                        (pos.x - center.x) as f64,
-                        (pos.y - center.y) as f64,
+                        (pos.x - center.x) as f64 / vz as f64,
+                        (pos.y - center.y) as f64 / vz as f64,
                         pw,
                         ph,
                         &tf,
@@ -292,7 +422,6 @@ pub fn draw_composite_canvas(app: &mut TokenToolApp, ui: &mut Ui) {
                     }
                 }
             }
-            // Right-click or Enter commits polygon into Pop-Out mask!
             let commit_lasso = response.secondary_clicked()
                 || (!ui.ctx().wants_keyboard_input()
                     && ui.ctx().input(|i| i.key_pressed(Key::Enter)));
@@ -310,15 +439,15 @@ pub fn draw_composite_canvas(app: &mut TokenToolApp, ui: &mut Ui) {
             if !ui.ctx().wants_keyboard_input() && ui.ctx().input(|i| i.key_pressed(Key::Escape)) {
                 app.lasso_points.clear();
             }
-
-            // Render active polygon rubber-band overlay on canvas
             if !app.lasso_points.is_empty() {
                 if let Some((pw, ph)) = app.portrait_image.as_ref().map(|i| i.dimensions()) {
                     let tf = app.config.composition.portrait_transform;
                     let screen_pts: Vec<Pos2> = app
                         .lasso_points
                         .iter()
-                        .map(|&(px, py)| portrait_pixel_to_canvas_pos(px, py, pw, ph, &tf, center))
+                        .map(|&(px, py)| {
+                            portrait_pixel_to_canvas_pos(px, py, pw, ph, &tf, center, vz)
+                        })
                         .collect();
                     let stroke = Stroke::new(2.0_f32, Color32::from_rgb(70, 240, 120));
                     for pair in screen_pts.windows(2) {
@@ -328,7 +457,10 @@ pub fn draw_composite_canvas(app: &mut TokenToolApp, ui: &mut Ui) {
                         if rect.contains(cur) {
                             painter.line_segment(
                                 [last, cur],
-                                Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(70, 240, 120, 160)),
+                                Stroke::new(
+                                    1.5_f32,
+                                    Color32::from_rgba_unmultiplied(70, 240, 120, 160),
+                                ),
                             );
                         }
                     }
@@ -347,8 +479,8 @@ pub fn draw_composite_canvas(app: &mut TokenToolApp, ui: &mut Ui) {
                     let (pw, ph) = port.dimensions();
                     let tf = app.config.composition.portrait_transform;
                     if let Some((px, py)) = canvas_offset_to_portrait_pixel(
-                        (pos.x - center.x) as f64,
-                        (pos.y - center.y) as f64,
+                        (pos.x - center.x) as f64 / vz as f64,
+                        (pos.y - center.y) as f64 / vz as f64,
                         pw,
                         ph,
                         &tf,
@@ -375,7 +507,7 @@ pub fn draw_composite_canvas(app: &mut TokenToolApp, ui: &mut Ui) {
                             app.set_status(
                                 ui.ctx(),
                                 if erase {
-                                    "Magic Wand erased region (Shift+Click restores, Ctrl+Z undo)"
+                                    "Magic Wand erased region (Shift+Click restores)"
                                 } else {
                                     "Magic Wand restored region"
                                 },
@@ -386,42 +518,49 @@ pub fn draw_composite_canvas(app: &mut TokenToolApp, ui: &mut Ui) {
             }
         }
     }
+    } // !app.compare_original
 
     if response.clicked() {
         response.request_focus();
     }
 
-    // 8. Scroll wheel zoom / Shift+Scroll rotate / Ctrl fine mode / pinch zoom
+    // 8. Scroll wheel: Ctrl+Scroll / Pinch = Viewport Zoom (frame + portrait together),
+    //    Scroll = Layer Zoom, Shift+Scroll = Rotate, Alt+Scroll = Brush Size
     if response.hovered() {
-        let (scroll, zoom_delta, mods) = ui.ctx().input(|i| {
-            (i.raw_scroll_delta, i.zoom_delta(), i.modifiers)
-        });
-        if scroll != Vec2::ZERO {
-            if app.active_tool.is_brush() && mods.alt {
-                app.brush_radius = (app.brush_radius + scroll.y * 0.15).clamp(3.0, 140.0);
-            } else if mods.shift {
+        let (scroll, zoom_delta, mods) = ui
+            .ctx()
+            .input(|i| (i.raw_scroll_delta, i.zoom_delta(), i.modifiers));
+        // egui 0.31 already turns Ctrl+Scroll & pinch into `zoom_delta()`; never apply BOTH in the same frame!
+        if (zoom_delta - 1.0).abs() > 0.001 {
+            app.step_view_zoom(zoom_delta.clamp(0.75, 1.35));
+        } else if scroll != Vec2::ZERO {
+            if active_tool.is_brush() && mods.alt {
+                app.brush_radius = (app.brush_radius + scroll.y * 0.15).clamp(4.0, 140.0);
+            } else if mods.ctrl || mods.command {
+                if scroll.y.abs() > 0.0 {
+                    let factor = 1.0025_f32.powf(scroll.y).clamp(0.75, 1.35);
+                    app.step_view_zoom(factor);
+                }
+            } else if !app.compare_original && mods.shift {
                 let d = if scroll.y.abs() > 0.0 {
                     scroll.y as f64
                 } else {
                     scroll.x as f64
                 };
-                app.active_transform_mut().apply_scroll_rotate(d, mods.ctrl);
+                app.push_undo_coalesced("wheel_rotate");
+                app.active_transform_mut().apply_scroll_rotate(d, false);
                 app.preview_dirty = true;
-            } else if scroll.y.abs() > 0.0 {
+            } else if !app.compare_original && scroll.y.abs() > 0.0 {
+                app.push_undo_coalesced("wheel_zoom");
                 app.active_transform_mut()
-                    .apply_scroll_zoom(scroll.y as f64, mods.ctrl);
+                    .apply_scroll_zoom(scroll.y as f64, false);
                 app.preview_dirty = true;
             }
         }
-        if (zoom_delta - 1.0).abs() > 0.001 {
-            let tf = app.active_transform_mut();
-            tf.scale = (tf.scale * zoom_delta as f64).clamp(0.02, 50.0);
-            app.preview_dirty = true;
-        }
     }
 
-    // 9. 8-direction 1px keyboard nudging when canvas has focus
-    if !ui.ctx().wants_keyboard_input() {
+    // 9. 8-direction 1px keyboard nudging
+    if !app.compare_original && !ui.ctx().wants_keyboard_input() {
         let (dx, dy) = ui.ctx().input(|i| {
             let mut dx = 0.0;
             let mut dy = 0.0;
@@ -456,230 +595,291 @@ pub fn draw_composite_canvas(app: &mut TokenToolApp, ui: &mut Ui) {
             (dx, dy)
         });
         if dx != 0.0 || dy != 0.0 {
+            app.push_undo_coalesced("nudge_keys");
             app.active_transform_mut().nudge(dx, dy);
             app.preview_dirty = true;
         }
     }
 
-    // 10. Floating top-right Layer Selector button
-    let layer_btn_pos = Pos2::new(rect.right() - 150.0, rect.top() + 10.0);
-    egui::Area::new(egui::Id::new("floating_layer_menu"))
-        .fixed_pos(layer_btn_pos)
-        .order(egui::Order::Foreground)
-        .show(ui.ctx(), |ui| {
-            egui::Frame::NONE
-                .fill(Color32::from_rgba_unmultiplied(35, 38, 46, 210))
-                .corner_radius(4.0)
-                .inner_margin(egui::Margin::symmetric(8, 4))
-                .show(ui, |ui| {
-                    let current_label = match app.active_layer {
-                        ActiveLayer::Portrait => format!(
-                            "{}{}",
-                            app.i18n.get("controls.layers.menu.item.portrait"),
-                            app.i18n.get("controls.layers.menu.layer.text")
-                        ),
-                        ActiveLayer::Background => format!(
-                            "{}{}",
-                            app.i18n.get("controls.layers.menu.item.background"),
-                            app.i18n.get("controls.layers.menu.layer.text")
-                        ),
-                    };
-                    egui::ComboBox::from_id_salt("active_layer_combo")
-                        .selected_text(egui::RichText::new(current_label).strong().italics())
-                        .width(125.0)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut app.active_layer,
-                                ActiveLayer::Background,
-                                "Background (Ctrl+B)",
-                            );
-                            ui.selectable_value(
-                                &mut app.active_layer,
-                                ActiveLayer::Portrait,
-                                "Portrait (Ctrl+P)",
-                            );
-                        });
-                });
-        });
+    // 10. Bottom 26px Viewport Status & Zoom Footer
+    draw_viewport_footer(app, ui, footer_rect, active_tool, vz);
 }
 
-fn draw_canvas_toolbar(app: &mut TokenToolApp, ui: &mut Ui) {
-    egui::Frame::NONE
-        .fill(Color32::from_rgb(32, 35, 42))
-        .corner_radius(4.0)
-        .inner_margin(egui::Margin::symmetric(6, 4))
-        .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                // Undo / Redo
-                if ui
-                    .add_enabled(app.can_undo(), egui::Button::new("Undo").small())
-                    .on_hover_text("Undo (Ctrl+Z)")
-                    .clicked()
-                {
-                    app.undo(ui.ctx());
-                }
-                if ui
-                    .add_enabled(app.can_redo(), egui::Button::new("Redo").small())
-                    .on_hover_text("Redo (Ctrl+Y)")
-                    .clicked()
-                {
-                    app.redo(ui.ctx());
-                }
+fn draw_left_tool_strip(app: &mut TokenToolApp, ui: &mut Ui, strip_rect: Rect) {
+    let painter = ui.painter();
+    painter.rect_filled(strip_rect, 0.0, theme::BG_PANEL);
+    painter.line_segment(
+        [
+            Pos2::new(strip_rect.right(), strip_rect.top()),
+            Pos2::new(strip_rect.right(), strip_rect.bottom()),
+        ],
+        Stroke::new(1.0_f32, theme::DIVIDER),
+    );
 
-                ui.separator();
+    let mut strip_ui = ui.new_child(egui::UiBuilder::new().max_rect(strip_rect));
+    strip_ui.vertical_centered(|ui| {
+        ui.add_space(6.0);
+        ui.spacing_mut().item_spacing.y = 3.0;
+        for (idx, &tool) in CanvasTool::ALL.iter().enumerate() {
+            if idx == 1 || idx == 4 {
+                // Subtle hairline grouping: Move | Pop-Out/Clip/Lasso | Wand/Erase/Restore
+                let (sep_r, _) = ui.allocate_exact_size(Vec2::new(24.0, 6.0), Sense::hover());
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(sep_r.left(), sep_r.center().y),
+                        Pos2::new(sep_r.right(), sep_r.center().y),
+                    ],
+                    Stroke::new(1.0_f32, theme::DIVIDER),
+                );
+            }
+            if widgets::tool_strip_button(
+                ui,
+                &mut app.icons,
+                tool.icon(),
+                app.active_tool == tool,
+                app.i18n.t(tool.tooltip()),
+            )
+            .clicked()
+            {
+                app.active_tool = tool;
+                if tool != CanvasTool::PopOutLasso {
+                    app.lasso_points.clear();
+                }
+            }
+        }
+    });
+}
 
-                // Quick transform helpers
-                if ui.small_button("Fit").on_hover_text("Fit entire layer inside frame").clicked() {
-                    app.fit_active_layer(false);
-                }
-                if ui.small_button("Fill").on_hover_text("Scale layer to fill frame").clicked() {
-                    app.fit_active_layer(true);
-                }
-                if ui
-                    .small_button("Smart Frame")
-                    .on_hover_text("Auto-detect character head & shoulders and center cleanly in token ring")
-                    .clicked()
-                {
-                    app.run_smart_auto_frame(ui.ctx(), SmartFrameFocus::PortraitHead);
-                }
-                if ui.small_button("1:1").on_hover_text("Reset layer to 100% scale & center").clicked() {
-                    app.push_undo_snapshot();
-                    *app.active_transform_mut() = LayerTransform::default();
-                    app.preview_dirty = true;
-                }
-                if ui.small_button("Flip H").on_hover_text("Mirror active layer horizontally").clicked() {
-                    app.push_undo_snapshot();
-                    let tf = app.active_transform_mut();
-                    tf.flip_x = !tf.flip_x;
-                    app.preview_dirty = true;
-                }
-                if ui.small_button("Flip V").on_hover_text("Mirror active layer vertically").clicked() {
-                    app.push_undo_snapshot();
-                    let tf = app.active_transform_mut();
-                    tf.flip_y = !tf.flip_y;
-                    app.preview_dirty = true;
-                }
-                if ui.small_button("-90°").on_hover_text("Rotate 90° counter-clockwise").clicked() {
-                    app.push_undo_snapshot();
-                    app.active_transform_mut().rotate_step(-90.0);
-                    app.preview_dirty = true;
-                }
-                if ui.small_button("+90°").on_hover_text("Rotate 90° clockwise").clicked() {
-                    app.push_undo_snapshot();
-                    app.active_transform_mut().rotate_step(90.0);
-                    app.preview_dirty = true;
-                }
+fn draw_pixel_rulers(ui: &mut Ui, viewport_rect: Rect, canvas_rect: Rect, center: Pos2, vz: f32) {
+    let p = ui.painter();
+    let top_rect = Rect::from_min_max(
+        Pos2::new(canvas_rect.left(), viewport_rect.top()),
+        Pos2::new(viewport_rect.right(), canvas_rect.top()),
+    );
+    let left_rect = Rect::from_min_max(
+        Pos2::new(viewport_rect.left(), canvas_rect.top()),
+        Pos2::new(canvas_rect.left(), viewport_rect.bottom()),
+    );
+    let corner_rect = Rect::from_min_max(viewport_rect.min, canvas_rect.min);
 
-                ui.separator();
+    p.rect_filled(top_rect, 0.0, theme::BG_RULER);
+    p.rect_filled(left_rect, 0.0, theme::BG_RULER);
+    p.rect_filled(corner_rect, 0.0, theme::BG_HEADER);
+    p.line_segment(
+        [
+            Pos2::new(viewport_rect.left(), canvas_rect.top()),
+            Pos2::new(viewport_rect.right(), canvas_rect.top()),
+        ],
+        Stroke::new(1.0_f32, theme::DIVIDER),
+    );
+    p.line_segment(
+        [
+            Pos2::new(canvas_rect.left(), viewport_rect.top()),
+            Pos2::new(canvas_rect.left(), viewport_rect.bottom()),
+        ],
+        Stroke::new(1.0_f32, theme::DIVIDER),
+    );
 
-                // Tool selector: Move + Pop-Out + Background Removal
-                let tools = [
-                    (CanvasTool::Move, "Drag to pan, Scroll to zoom, Shift+Scroll to rotate"),
-                    (CanvasTool::PopOutBrush, "Paint parts of portrait to break OVER the border (3D Pop-Out)"),
-                    (CanvasTool::ClipBrush, "Push popped-out areas back behind the border"),
-                    (CanvasTool::PopOutLasso, "Click polygon vertices around head/weapon; Right-Click or Enter to pop out"),
-                    (CanvasTool::MagicWand, "Click background to erase matching colors (Shift+Click restores)"),
-                    (CanvasTool::EraserBrush, "Manually erase portrait background pixels"),
-                    (CanvasTool::RestoreBrush, "Restore erased portrait pixels"),
-                ];
-                for (tool, tip) in tools {
-                    let selected = app.active_tool == tool;
-                    if ui
-                        .selectable_label(selected, tool.label())
-                        .on_hover_text(tip)
-                        .clicked()
-                    {
-                        app.active_tool = tool;
-                        if tool != CanvasTool::PopOutLasso {
-                            app.lasso_points.clear();
-                        }
-                    }
-                }
+    let tick_col = Color32::from_rgb(0x52, 0x52, 0x52);
+    // Choose readable logical pixel tick spacing for current viewport magnification
+    let (step, major_step): (i32, i32) = if vz >= 3.0 {
+        (5, 25)
+    } else if vz >= 1.6 {
+        (10, 50)
+    } else if vz >= 0.75 {
+        (20, 100)
+    } else {
+        (50, 200)
+    };
 
-                if ui
-                    .small_button("Auto-BG")
-                    .on_hover_text("1-Click Auto-Corner background removal (flood-fills from portrait corners)")
-                    .clicked()
-                {
-                    app.run_auto_corner_bg_remove(ui.ctx());
-                }
-                if ui
-                    .add_enabled(!app.ai_bg_busy, egui::Button::new("AI Cutout").small())
-                    .on_hover_text("Smart foreground segmentation (handles gradient & textured backgrounds, or local ONNX model if installed)")
-                    .clicked()
-                {
-                    app.run_smart_ai_bg_remove(ui.ctx());
-                }
-                if ui
-                    .small_button("Auto Pop-Out")
-                    .on_hover_text("1-Click 3D Pop-Out: cleanly breaks head/helmet/weapon over the top rim with 3D contact shadow while keeping side borders intact")
-                    .clicked()
-                {
-                    app.run_auto_popout(ui.ctx());
-                }
-            });
+    // Horizontal ticks in logical pixels centered on canvas center.x
+    let first_x = (((canvas_rect.left() - center.x) / (step as f32 * vz)).floor() as i32) * step;
+    let last_x = (((canvas_rect.right() - center.x) / (step as f32 * vz)).ceil() as i32) * step;
+    let mut ox = first_x;
+    while ox <= last_x {
+        let sx = center.x + ox as f32 * vz;
+        if sx >= canvas_rect.left() && sx <= canvas_rect.right() {
+            let major = ox % major_step == 0;
+            let th = if major { 8.0 } else { 4.0 };
+            p.line_segment(
+                [
+                    Pos2::new(sx, top_rect.bottom() - th),
+                    Pos2::new(sx, top_rect.bottom()),
+                ],
+                Stroke::new(1.0_f32, tick_col),
+            );
+            if major {
+                p.text(
+                    Pos2::new(sx + 2.0, top_rect.top() + 2.0),
+                    Align2::LEFT_TOP,
+                    format!("{ox}"),
+                    FontId::monospace(8.5),
+                    theme::TEXT_MUTED,
+                );
+            }
+        }
+        ox += step;
+    }
 
-            // Contextual second row when a brush, lasso, or magic wand tool is active
-            if app.active_tool != CanvasTool::Move {
-                ui.add_space(2.0);
-                ui.horizontal_wrapped(|ui| {
-                    if app.active_tool.is_brush() {
-                        ui.label("Brush:");
-                        ui.add(
-                            egui::Slider::new(&mut app.brush_radius, 3.0..=120.0)
-                                .suffix("px")
-                                .fixed_decimals(0),
-                        );
-                        ui.label("Hardness:");
-                        ui.add(egui::Slider::new(&mut app.brush_hardness, 0.0..=1.0).fixed_decimals(2));
-                    } else if app.active_tool == CanvasTool::MagicWand {
-                        ui.label("Tolerance:");
-                        ui.add(egui::Slider::new(&mut app.wand_tolerance, 2.0..=60.0).fixed_decimals(0));
-                        ui.checkbox(&mut app.wand_contiguous, "Contiguous");
-                        ui.label("Feather:");
-                        ui.add(egui::Slider::new(&mut app.wand_feather, 0.0..=5.0).fixed_decimals(1));
-                    } else if app.active_tool == CanvasTool::PopOutLasso {
-                        ui.label(format!("Vertices: {}", app.lasso_points.len()));
-                        if ui
-                            .add_enabled(app.lasso_points.len() >= 3, egui::Button::new("Fill Pop-Out").small())
-                            .clicked()
-                        {
-                            if let Some((pw, ph)) = app.portrait_image.as_ref().map(|i| i.dimensions()) {
-                                app.push_undo_snapshot();
-                                let pts = std::mem::take(&mut app.lasso_points);
-                                let m = app.portrait_masks.ensure_popout_mask(pw, ph);
-                                fill_mask_polygon(m, &pts, 255);
-                                app.portrait_display_dirty = true;
-                                app.preview_dirty = true;
-                            }
-                        }
-                        if ui
-                            .add_enabled(!app.lasso_points.is_empty(), egui::Button::new("Cancel").small())
-                            .clicked()
-                        {
-                            app.lasso_points.clear();
-                        }
-                    }
+    // Vertical ticks in logical pixels centered on canvas center.y
+    let first_y = (((canvas_rect.top() - center.y) / (step as f32 * vz)).floor() as i32) * step;
+    let last_y = (((canvas_rect.bottom() - center.y) / (step as f32 * vz)).ceil() as i32) * step;
+    let mut oy = first_y;
+    while oy <= last_y {
+        let sy = center.y + oy as f32 * vz;
+        if sy >= canvas_rect.top() && sy <= canvas_rect.bottom() {
+            let major = oy % major_step == 0;
+            let tw = if major { 8.0 } else { 4.0 };
+            p.line_segment(
+                [
+                    Pos2::new(left_rect.right() - tw, sy),
+                    Pos2::new(left_rect.right(), sy),
+                ],
+                Stroke::new(1.0_f32, tick_col),
+            );
+        }
+        oy += step;
+    }
+}
 
-                    if app.portrait_masks.has_popout() {
-                        if ui.small_button("Clear Pop-Out").clicked() {
-                            app.push_undo_snapshot();
-                            app.portrait_masks.popout_mask = None;
-                            app.portrait_display_dirty = true;
-                            app.preview_dirty = true;
-                        }
-                    }
-                    if app.portrait_masks.has_erase() {
-                        if ui.small_button("Clear Erase").clicked() {
-                            app.push_undo_snapshot();
-                            app.portrait_masks.erase_mask = None;
-                            app.portrait_display_dirty = true;
-                            app.preview_dirty = true;
-                        }
-                    }
-                });
+fn draw_crop_ticks(painter: &egui::Painter, r: Rect, col: Color32) {
+    let s = Stroke::new(1.2_f32, col);
+    let len = 9.0;
+    let gap = 3.0;
+    // Top-left
+    painter.line_segment([Pos2::new(r.left() - gap - len, r.top()), Pos2::new(r.left() - gap, r.top())], s);
+    painter.line_segment([Pos2::new(r.left(), r.top() - gap - len), Pos2::new(r.left(), r.top() - gap)], s);
+    // Top-right
+    painter.line_segment([Pos2::new(r.right() + gap, r.top()), Pos2::new(r.right() + gap + len, r.top())], s);
+    painter.line_segment([Pos2::new(r.right(), r.top() - gap - len), Pos2::new(r.right(), r.top() - gap)], s);
+    // Bottom-left
+    painter.line_segment([Pos2::new(r.left() - gap - len, r.bottom()), Pos2::new(r.left() - gap, r.bottom())], s);
+    painter.line_segment([Pos2::new(r.left(), r.bottom() + gap), Pos2::new(r.left(), r.bottom() + gap + len)], s);
+    // Bottom-right
+    painter.line_segment([Pos2::new(r.right() + gap, r.bottom()), Pos2::new(r.right() + gap + len, r.bottom())], s);
+    painter.line_segment([Pos2::new(r.right(), r.bottom() + gap), Pos2::new(r.right(), r.bottom() + gap + len)], s);
+}
+
+fn draw_viewport_footer(
+    app: &mut TokenToolApp,
+    ui: &mut Ui,
+    footer_rect: Rect,
+    active_tool: CanvasTool,
+    vz: f32,
+) {
+    let i18n = app.i18n.clone();
+    let p = ui.painter();
+    p.rect_filled(footer_rect, 0.0, theme::BG_PANEL);
+    p.line_segment(
+        [
+            Pos2::new(footer_rect.left(), footer_rect.top()),
+            Pos2::new(footer_rect.right(), footer_rect.top()),
+        ],
+        Stroke::new(1.0_f32, theme::DIVIDER),
+    );
+
+    let mut f_ui =
+        ui.new_child(egui::UiBuilder::new().max_rect(footer_rect.shrink2(Vec2::new(8.0, 2.0))));
+    f_ui.horizontal_centered(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+
+        // 1. Viewport Zoom (magnifies Frame + Portrait together without changing output px!)
+        if widgets::desktop_button(ui, "−", false)
+            .on_hover_text(i18n.t("Zoom Out Viewport (Ctrl+-)"))
+            .clicked()
+        {
+            app.step_view_zoom(1.0 / 1.25);
+        }
+
+        let mut view_pct = vz * 100.0;
+        ui.allocate_ui(Vec2::new(98.0, 20.0), |ui| {
+            if widgets::scrub_bar_f32(
+                ui,
+                "footer_view_zoom",
+                i18n.t("Canvas"),
+                &mut view_pct,
+                25.0..=800.0,
+                "%",
+                0,
+            ) {
+                app.set_manual_view_zoom(view_pct / 100.0);
             }
         });
+
+        if widgets::desktop_button(ui, "+", false)
+            .on_hover_text(i18n.t("Zoom In Viewport (Ctrl++)"))
+            .clicked()
+        {
+            app.step_view_zoom(1.25);
+        }
+
+        if widgets::desktop_button(ui, i18n.t("Auto"), app.view_zoom_auto)
+            .on_hover_text(i18n.t("Auto-fit frame comfortably to screen (Ctrl+0)"))
+            .clicked()
+        {
+            app.view_zoom_auto = true;
+        }
+
+        if widgets::desktop_button(ui, "1:1", !app.view_zoom_auto && (vz - 1.0).abs() < 0.01)
+            .on_hover_text(i18n.t("Actual output pixels 100% (Ctrl+1)"))
+            .clicked()
+        {
+            app.set_manual_view_zoom(1.0);
+        }
+
+        widgets::toolbar_separator(ui);
+
+        // 2. Active Layer scale & position readout
+        let tf = *app.active_transform_mut();
+        let mut layer_pct = (tf.scale * 100.0) as f32;
+        let layer_lbl = match app.active_layer {
+            ActiveLayer::Portrait => i18n.t("Portrait"),
+            ActiveLayer::Background => i18n.t("Background"),
+        };
+        ui.allocate_ui(Vec2::new(112.0, 20.0), |ui| {
+            if widgets::scrub_bar_f32(
+                ui,
+                "footer_layer_scale",
+                layer_lbl,
+                &mut layer_pct,
+                5.0..=500.0,
+                "%",
+                0,
+            ) {
+                app.push_undo_coalesced("footer_layer_scale");
+                app.active_transform_mut().scale = (layer_pct as f64 / 100.0).clamp(0.02, 50.0);
+                app.preview_dirty = true;
+            }
+        });
+
+        ui.label(
+            RichText::new(format!(
+                "Rot {:.0}°  X {:.0}, Y {:.0}",
+                tf.rotation_deg, tf.translate_x, tf.translate_y
+            ))
+            .size(10.0)
+            .monospace()
+            .color(theme::TEXT_DIM),
+        );
+
+        if ui.available_width() > 200.0 {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let hint_en = match active_tool {
+                    CanvasTool::Move => "Ctrl+Wheel view zoom  •  Wheel layer  •  Shift+Wheel rotate",
+                    CanvasTool::PopOutBrush => "Paint over border to 3D Pop-Out  •  Alt+Wheel brush size",
+                    CanvasTool::ClipBrush => "Paint to push subject behind border  •  Alt+Wheel size",
+                    CanvasTool::PopOutLasso => "Click polygon vertices  •  Right-Click or Enter to apply",
+                    CanvasTool::MagicWand => "Click background color to erase  •  Shift+Click restores",
+                    CanvasTool::EraserBrush => "Paint to erase portrait background  •  Alt+Wheel size",
+                    CanvasTool::RestoreBrush => "Paint to restore erased portrait  •  Alt+Wheel size",
+                };
+                ui.add(
+                    egui::Label::new(RichText::new(i18n.t(hint_en)).size(10.0).color(theme::TEXT_MUTED))
+                        .truncate(),
+                );
+            });
+        }
+    });
 }
 
 fn portrait_pixel_to_canvas_pos(
@@ -689,6 +889,7 @@ fn portrait_pixel_to_canvas_pos(
     ph: u32,
     tf: &LayerTransform,
     center: Pos2,
+    vz: f32,
 ) -> Pos2 {
     let mut lx = (px as f64 - pw as f64 * 0.5) * tf.scale;
     let mut ly = (py as f64 - ph as f64 * 0.5) * tf.scale;
@@ -704,8 +905,8 @@ fn portrait_pixel_to_canvas_pos(
     let rx = lx * cos_r - ly * sin_r;
     let ry = lx * sin_r + ly * cos_r;
     Pos2::new(
-        center.x + (rx + tf.translate_x) as f32,
-        center.y + (ry + tf.translate_y) as f32,
+        center.x + ((rx + tf.translate_x) * vz as f64) as f32,
+        center.y + ((ry + tf.translate_y) * vz as f64) as f32,
     )
 }
 
@@ -716,12 +917,13 @@ fn paint_transformed_texture(
     canvas_center: Pos2,
     tf: &LayerTransform,
     opacity: f32,
+    vz: f32,
 ) {
     let size = tex.size_vec2();
-    let hw = (size.x as f64 * tf.scale * 0.5) as f32;
-    let hh = (size.y as f64 * tf.scale * 0.5) as f32;
-    let cx = canvas_center.x + tf.translate_x as f32;
-    let cy = canvas_center.y + tf.translate_y as f32;
+    let hw = (size.x as f64 * tf.scale * vz as f64 * 0.5) as f32;
+    let hh = (size.y as f64 * tf.scale * vz as f64 * 0.5) as f32;
+    let cx = canvas_center.x + (tf.translate_x * vz as f64) as f32;
+    let cy = canvas_center.y + (tf.translate_y * vz as f64) as f32;
 
     let rad = (tf.rotation_deg as f32).to_radians();
     let (sin_r, cos_r) = rad.sin_cos();

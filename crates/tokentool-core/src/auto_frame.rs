@@ -168,11 +168,12 @@ pub fn smart_auto_frame(
         SmartFrameFocus::PortraitHead | SmartFrameFocus::UpperBody => {
             // Search band for head/face: for tall full-body standing figures, a humanoid head
             // sits in the top ~24% of the subject height; for busts/squares, top ~50%.
-            let band_top = fy0;
+            let band_top = fy0.min(h.saturating_sub(1));
             let band_frac = if is_full_or_three_quarter { 0.25 } else { 0.50 };
-            let band_bot = (fy0 + (fh * band_frac).round() as u32)
-                .min(fy1)
-                .max(band_top + 2);
+            let band_bot = (band_top + (fh * band_frac).round() as u32)
+                .min(fy1.saturating_add(1))
+                .max(band_top.saturating_add(1))
+                .min(h);
 
             let mut w_x_sum = 0.0f32;
             let mut w_y_sum = 0.0f32;

@@ -410,11 +410,13 @@ fn test_parallel_batch_export_dir_and_zip() {
             name: "Orc".into(),
             portrait: RgbaImage::from_pixel(48, 48, Rgba([40, 160, 40, 255])),
             transform: LayerTransform::default(),
+            masks: None,
         },
         BatchInputItem {
             name: "Orc".into(), // duplicate name must auto-deduplicate to Orc_2
             portrait: RgbaImage::from_pixel(48, 48, Rgba([160, 40, 40, 255])),
             transform: LayerTransform::default(),
+            masks: None,
         },
     ];
     let comp = TokenComposition {
@@ -819,4 +821,209 @@ fn test_smart_cutout_pocket_speck_cleanup_and_foundry_circular_clip() {
     assert_eq!(ring_out.get_pixel(128, 245)[3], 0, "bottom outside Foundry circle must be transparent");
     // Top-left outside circle (40, 40 -> dist=124 > 102.4) MUST be clipped transparent!
     assert_eq!(ring_out.get_pixel(40, 40)[3], 0, "corner outside Foundry circle must be transparent");
+}
+
+#[test]
+fn test_p0_security_and_bug_regressions() {
+    // 1. Unicode PT-BR filename preservation + path traversal & Windows device blocking
+    assert_eq!(clean_file_name("Dragão Vermelho"), "Dragão Vermelho");
+    assert_eq!(clean_file_name("Ameaça Élfica... "), "Ameaça Élfica");
+    assert_eq!(clean_file_name(".."), "");
+    assert_eq!(clean_file_name("."), "");
+    assert_eq!(clean_file_name("CON"), "_CON");
+    assert_eq!(clean_file_name("nul.png"), "_nul.png");
+    assert_eq!(strip_invalid_filename_chars("Dragão: 1*"), "Dragão_ 1_");
+    assert!(is_unsafe_unc_path(Path::new(r"\\attacker\share\evil.png")));
+    assert!(is_unsafe_unc_path(Path::new("//attacker/share/evil.png")));
+    assert!(!is_unsafe_unc_path(Path::new(r"C:\Users\hero\token.png")));
+
+    // 2. Diamond / Hexagon / Octagon tips must stay intact inside the canvas (BUG-09)
+    for shape in [FrameShape::Diamond, FrameShape::Hexagon, FrameShape::Octagon] {
+        let mut spec = ProceduralFrameSpec::default();
+        spec.shape = shape;
+        spec.size = 128;
+        spec.drop_shadow = false;
+        let ov = generate_procedural_overlay(&spec);
+        // Very top/bottom/left/right border pixels must be masked exterior (no clipped open holes!)
+        assert_eq!(ov.mask_alpha.get_pixel(64, 0)[0], 255, "{shape:?} top edge must be masked exterior");
+        assert_eq!(ov.mask_alpha.get_pixel(64, 127)[0], 255, "{shape:?} bottom edge must be masked exterior");
+        assert_eq!(ov.mask_alpha.get_pixel(0, 64)[0], 255, "{shape:?} left edge must be masked exterior");
+        assert_eq!(ov.mask_alpha.get_pixel(127, 64)[0], 255, "{shape:?} right edge must be masked exterior");
+    }
+
+    // 3. SpinOverlay rotates mask_alpha alongside overlay_rgba (BUG-10)
+    let mut dspec = ProceduralFrameSpec::default();
+    dspec.shape = FrameShape::Diamond;
+    dspec.size = 128;
+    let diamond = generate_procedural_overlay(&dspec);
+    let solid_port = RgbaImage::from_pixel(128, 128, Rgba([50, 180, 90, 255]));
+    let mut comp = TokenComposition::default();
+    comp.overlay_width = 128;
+    comp.overlay_height = 128;
+    comp.portrait_transform = LayerTransform::default();
+    let anim_spec = TokenAnimationSpec {
+        effect: TokenAnimationEffect::SpinOverlay,
+        ..TokenAnimationSpec::default()
+    };
+    // At phase=0.125 (45 deg rotation), diamond becomes axis-aligned square: top-mid (64, 6) is now cut out!
+    let f0 = render_animation_frame(&comp, Some(&diamond), None, Some(&solid_port), None, &anim_spec, 0.0);
+    let f45 = render_animation_frame(&comp, Some(&diamond), None, Some(&solid_port), None, &anim_spec, 0.125);
+    assert_ne!(f0.as_raw(), f45.as_raw(), "SpinOverlay must rotate frame & mask");
+
+    // 4. fill_mask_polygon on 0-dim mask & out-of-bounds polygon must NOT panic or paint edges (BUG-05)
+    let mut zero_mask = GrayImage::new(0, 0);
+    fill_mask_polygon(&mut zero_mask, &[(0.0, 0.0), (10.0, 0.0), (5.0, 10.0)], 255);
+    let mut oob_mask = GrayImage::from_pixel(32, 32, Luma([0]));
+    fill_mask_polygon(&mut oob_mask, &[(-50.0, -50.0), (-10.0, -50.0), (-30.0, -10.0)], 255);
+    assert!(oob_mask.as_raw().iter().all(|&v| v == 0), "out-of-bounds polygon must not paint border stripes");
+
+    // 5. smart_auto_frame on bottom-row-only opaque pixels must NOT panic (BUG-04)
+    let mut bottom_only = RgbaImage::from_pixel(64, 64, Rgba([0, 0, 0, 0]));
+    for x in 10..54 {
+        bottom_only.put_pixel(x, 63, Rgba([220, 180, 140, 255]));
+    }
+    let _ = smart_auto_frame(&bottom_only, None, 128, 128, SmartFrameFocus::PortraitHead);
+
+    // 6. compute_auto_popout_mask with mismatched erase_mask dims must NOT panic (BUG-01 defense)
+    let small_mask = GrayImage::from_pixel(32, 32, Luma([0]));
+    let big_port = RgbaImage::from_pixel(96, 96, Rgba([100, 120, 140, 255]));
+    let (_, pop) = compute_auto_popout_mask(&big_port, Some(&small_mask), &comp);
+    assert_eq!(pop.dimensions(), (96, 96));
+
+    // 7. Malicious TOML preset with NaN/Inf/UNC/huge dimensions is sanitized (HIGH-SEC-03)
+    let evil_toml = r#"
+        name = "Evil"
+        overlay_path = "\\\\evil.example\\share\\ntlm.png"
+        overlay_width = 999999
+        overlay_height = 999999
+        overlay_opacity = nan
+        [portrait_effects]
+        outer_shadow_blur = inf
+        blur_radius = nan
+    "#;
+    let parsed = style_preset_from_toml_string(evil_toml).expect("parse sanitized preset");
+    assert!(parsed.overlay_path.is_none(), "UNC overlay_path must be stripped");
+    assert!(parsed.overlay_width <= 4096 && parsed.overlay_height <= 4096);
+    assert!(parsed.overlay_opacity.is_finite());
+    assert!(parsed.portrait_effects.outer_shadow_blur.is_finite());
+    assert!(parsed.portrait_effects.blur_radius.is_finite());
+
+    // 8. Malicious PSD header claiming 30000x30000 must be rejected immediately without OOM (CRIT-SEC-04)
+    let mut bomb_psd = vec![0u8; 64];
+    bomb_psd[0..4].copy_from_slice(b"8BPS");
+    bomb_psd[4..6].copy_from_slice(&1u16.to_be_bytes());
+    bomb_psd[14..18].copy_from_slice(&30_000u32.to_be_bytes());
+    bomb_psd[18..22].copy_from_slice(&30_000u32.to_be_bytes());
+    bomb_psd[22..24].copy_from_slice(&8u16.to_be_bytes());
+    bomb_psd[24..26].copy_from_slice(&3u16.to_be_bytes());
+    assert!(
+        load_overlay_from_bytes("bomb", "psd", &bomb_psd).is_err(),
+        "30000x30000 PSD bomb must fail safely"
+    );
+}
+
+#[test]
+fn test_p1_compositor_quality_foundry_and_batch_masks() {
+    // 1. Inner shadow must NOT leak outside the clipped border exterior (BUG-09)
+    let mut spec = ProceduralFrameSpec::default();
+    spec.size = 128;
+    spec.drop_shadow = false;
+    let ov = generate_procedural_overlay(&spec);
+    let portrait = RgbaImage::from_pixel(128, 128, Rgba([240, 240, 240, 255]));
+    let mut comp = TokenComposition::default();
+    comp.overlay_width = 128;
+    comp.overlay_height = 128;
+    comp.portrait_transform = LayerTransform::default();
+    comp.overlay_tint.inner_shadow_opacity = 0.85;
+    comp.overlay_tint.inner_shadow_blur = 6.0;
+    comp.auto_crop_export = false;
+    let out = compose_token(&comp, Some(&ov), None, Some(&portrait), (128, 128));
+    // Corners (0,0) and (127,127) are outside the circular frame and must remain strictly transparent!
+    assert_eq!(out.get_pixel(0, 0)[3], 0, "top-left exterior must not leak inner shadow");
+    assert_eq!(out.get_pixel(127, 127)[3], 0, "bottom-right exterior must not leak inner shadow");
+
+    // 2. Smooth anti-aliased clipping preserves fractional mask alpha (not harsh 0/255 cutoff)
+    let mut soft_mask = GrayImage::from_pixel(32, 32, Luma([0]));
+    soft_mask.put_pixel(16, 16, Luma([128])); // 50% masked
+    let soft_ov = LoadedOverlay {
+        overlay_rgba: RgbaImage::from_pixel(32, 32, Rgba([0, 0, 0, 0])),
+        mask_alpha: soft_mask,
+        source_format: OverlaySourceFormat::Psd,
+        native_width: 32,
+        native_height: 32,
+        name: "soft".into(),
+        file_type_label: "PSD".into(),
+    };
+    let solid = RgbaImage::from_pixel(32, 32, Rgba([200, 100, 50, 255]));
+    let mut c32 = TokenComposition::default();
+    c32.overlay_width = 32;
+    c32.overlay_height = 32;
+    c32.portrait_transform = LayerTransform::default();
+    c32.auto_crop_export = false;
+    let clipped = compose_token(&c32, Some(&soft_ov), None, Some(&solid), (32, 32));
+    let mid_alpha = clipped.get_pixel(16, 16)[3];
+    assert!(
+        (110..=145).contains(&mid_alpha),
+        "50% mask alpha must produce smooth ~127 alpha, got {mid_alpha}"
+    );
+
+    // 3. Glow must weight by bloom alpha so transparent corners never brighten into a square halo
+    let mut center_dot = RgbaImage::from_pixel(64, 64, Rgba([0, 0, 0, 0]));
+    for y in 24..40 {
+        for x in 24..40 {
+            center_dot.put_pixel(x, y, Rgba([255, 220, 180, 255]));
+        }
+    }
+    let mut glow_comp = TokenComposition::default();
+    glow_comp.overlay_width = 64;
+    glow_comp.overlay_height = 64;
+    glow_comp.portrait_transform = LayerTransform::default();
+    glow_comp.portrait_effects.glow_level = 1.0;
+    glow_comp.auto_crop_export = false;
+    let glowed = compose_token(&glow_comp, None, None, Some(&center_dot), (64, 64));
+    assert_eq!(glowed.get_pixel(0, 0)[3], 0, "transparent corner must stay transparent under glow");
+
+    // 4. FoundryDynamicRing preset matches its PNG subtitle
+    let mut fcomp = TokenComposition::default();
+    let mut fsave = SaveOptions::default();
+    let mut grid_px = 140u32;
+    VttExportPreset::FoundryDynamicRing.apply_to(&mut fcomp, &mut fsave, &mut grid_px);
+    assert_eq!(fsave.token_format, OutputImageFormat::Png);
+
+    // 5. Batch export preserves PortraitMasks (erase_mask makes erased corners transparent)
+    let tmp_dir = std::env::temp_dir().join("tokentool_rs_p1_batch_masks");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let mut em = GrayImage::from_pixel(64, 64, Luma([255]));
+    for y in 20..44 {
+        for x in 20..44 {
+            em.put_pixel(x, y, Luma([0]));
+        }
+    }
+    let item = BatchInputItem {
+        name: "masked_hero".into(),
+        portrait: RgbaImage::from_pixel(64, 64, Rgba([80, 160, 240, 255])),
+        transform: LayerTransform::default(),
+        masks: Some(PortraitMasks {
+            erase_mask: Some(em),
+            popout_mask: None,
+        }),
+    };
+    let mut bcomp = TokenComposition::default();
+    bcomp.overlay_width = 64;
+    bcomp.overlay_height = 64;
+    bcomp.auto_crop_export = false;
+    let written = run_batch_export(
+        &[item],
+        &bcomp,
+        None,
+        None,
+        OutputImageFormat::Png,
+        &BatchOutputTarget::Directory(tmp_dir.clone()),
+    )
+    .expect("batch export with masks");
+    assert_eq!(written, 1);
+    let rendered = open_rgba_image(&tmp_dir.join("masked_hero.png")).expect("read batch output");
+    assert_eq!(rendered.get_pixel(2, 2)[3], 0, "batch export must apply erase_mask");
+    assert_eq!(rendered.get_pixel(32, 32)[3], 255, "batch export must preserve non-erased subject");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

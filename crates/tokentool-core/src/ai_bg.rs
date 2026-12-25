@@ -9,11 +9,17 @@
 use image::{imageops::FilterType, GrayImage, Luma, RgbaImage};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+#[cfg(not(target_arch = "wasm32"))]
+use std::process::{Command, Stdio};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::OnceLock;
 
 pub const DEFAULT_ONNX_MODEL_FILENAME: &str = "u2netp.onnx";
 pub const DEFAULT_ONNX_MODEL_URL: &str =
     "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx";
+pub const DEFAULT_ONNX_MODEL_SHA256: &str =
+    "309c8469258dda742793dce0ebea8e6dd393174f89934733ecc8b14c76f4ddd8";
+pub const MAX_ONNX_MODEL_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct AiBgBackendStatus {
@@ -37,64 +43,217 @@ impl AiBgBackendStatus {
                 )
             }
         } else {
-            "Built-in Smart Cutout (Offline)".to_string()
+            #[cfg(target_arch = "wasm32")]
+            {
+                "Built-in Smart Cutout (Browser WASM)".to_string()
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                "Built-in Smart Cutout (Offline)".to_string()
+            }
         }
     }
 }
 
 /// Inspect `~/.tokentool-rptools/ai/` for installed ONNX segmentation models and runtime availability.
 pub fn detect_ai_bg_status(ai_dir: &Path) -> AiBgBackendStatus {
-    let preferred = [
-        "rmbg-1.4.onnx",
-        "isnet-general-use.onnx",
-        "u2net.onnx",
-        "u2netp.onnx",
-    ];
-    let mut installed_model = None;
-    if ai_dir.is_dir() {
-        for name in preferred {
-            let p = ai_dir.join(name);
-            if p.is_file() {
-                installed_model = Some(p);
-                break;
+    #[cfg(target_arch = "wasm32")]
+    {
+        return AiBgBackendStatus {
+            ai_dir: ai_dir.to_path_buf(),
+            installed_model: None,
+            onnx_runner_available: false,
+        };
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let preferred = [
+            "rmbg-1.4.onnx",
+            "isnet-general-use.onnx",
+            "u2net.onnx",
+            "u2netp.onnx",
+        ];
+        let mut installed_model = None;
+        if ai_dir.is_dir() {
+            for name in preferred {
+                let p = ai_dir.join(name);
+                if p.is_file() {
+                    installed_model = Some(p);
+                    break;
+                }
+            }
+            if installed_model.is_none() {
+                if let Ok(rd) = std::fs::read_dir(ai_dir) {
+                    for entry in rd.flatten() {
+                        let p = entry.path();
+                        if p.extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.eq_ignore_ascii_case("onnx"))
+                            .unwrap_or(false)
+                        {
+                            installed_model = Some(p);
+                            break;
+                        }
+                    }
+                }
             }
         }
-        if installed_model.is_none() {
-            if let Ok(rd) = std::fs::read_dir(ai_dir) {
-                for entry in rd.flatten() {
-                    let p = entry.path();
-                    if p.extension()
-                        .and_then(|e| e.to_str())
-                        .map(|e| e.eq_ignore_ascii_case("onnx"))
-                        .unwrap_or(false)
+
+        let onnx_runner_available = installed_model.is_some() && probe_local_onnx_runner();
+        AiBgBackendStatus {
+            ai_dir: ai_dir.to_path_buf(),
+            installed_model,
+            onnx_runner_available,
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_trusted_python_exe() -> Option<PathBuf> {
+    let cwd_canon = std::env::current_dir()
+        .ok()
+        .and_then(|d| std::fs::canonicalize(d).ok());
+
+    let is_safe_dir = |dir: &Path| -> bool {
+        if dir.as_os_str().is_empty() || dir == Path::new(".") {
+            return false;
+        }
+        // Skip CWD so an attacker-controlled `python.exe` inside Downloads or an extracted folder is never run.
+        if let (Some(ref cwd_c), Ok(dir_c)) = (&cwd_canon, std::fs::canonicalize(dir)) {
+            if &dir_c == cwd_c {
+                return false;
+            }
+        }
+        true
+    };
+
+    #[cfg(windows)]
+    let exe_names = ["python.exe", "python3.exe"];
+    #[cfg(not(windows))]
+    let exe_names = ["python3", "python"];
+
+    if let Some(path_os) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_os) {
+            if !is_safe_dir(&dir) {
+                continue;
+            }
+            for name in exe_names {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    // Skip Windows Microsoft Store stub (`WindowsApps\python.exe`) which fails with exit code 9009
+                    #[cfg(windows)]
+                    if candidate
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains(r"\windowsapps\")
                     {
-                        installed_model = Some(p);
-                        break;
+                        continue;
                     }
+                    return Some(candidate);
                 }
             }
         }
     }
 
-    let onnx_runner_available = installed_model.is_some() && probe_local_onnx_runner();
-    AiBgBackendStatus {
-        ai_dir: ai_dir.to_path_buf(),
-        installed_model,
-        onnx_runner_available,
+    #[cfg(windows)]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let py_base = PathBuf::from(local).join("Programs").join("Python");
+            if let Ok(rd) = std::fs::read_dir(&py_base) {
+                let mut dirs: Vec<PathBuf> = rd
+                    .filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect();
+                dirs.sort();
+                dirs.reverse();
+                for d in dirs {
+                    let exe = d.join("python.exe");
+                    if exe.is_file() {
+                        return Some(exe);
+                    }
+                }
+            }
+        }
     }
+    None
 }
 
-fn probe_local_onnx_runner() -> bool {
-    let mut cmd = Command::new("python");
-    cmd.args(["-c", "import onnxruntime, numpy, PIL; print('ok')"]);
+#[cfg(not(target_arch = "wasm32"))]
+fn configure_safe_python_cmd(py_exe: &Path, work_dir: &Path) -> Command {
+    let mut cmd = Command::new(py_exe);
+    cmd.current_dir(work_dir)
+        .env_remove("PYTHONPATH")
+        .env_remove("PYTHONHOME")
+        .env_remove("PYTHONSTARTUP")
+        .env_remove("PYTHONUSERBASE")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    cmd.output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    cmd
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn wait_with_timeout(
+    mut child: std::process::Child,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, String> {
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                return child
+                    .wait_with_output()
+                    .map_err(|e| format!("Failed collecting runner output: {e}"));
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("ONNX runner timed out".to_string());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                return Err(format!("ONNX runner wait error: {e}"));
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn cached_python_onnx_exe() -> Option<&'static PathBuf> {
+    static CACHED: OnceLock<Option<PathBuf>> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let py_exe = resolve_trusted_python_exe()?;
+            let tmp = tempfile::tempdir().ok()?;
+            let mut cmd = configure_safe_python_cmd(&py_exe, tmp.path());
+            cmd.args([
+                "-c",
+                "import os, sys; sys.path = [p for p in sys.path if p not in ('', '.', os.getcwd())]; import onnxruntime, numpy, PIL; print('ok')",
+            ]);
+            let child = cmd.spawn().ok()?;
+            let out = wait_with_timeout(child, std::time::Duration::from_secs(12)).ok()?;
+            if out.status.success() {
+                Some(py_exe)
+            } else {
+                None
+            }
+        })
+        .as_ref()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn probe_local_onnx_runner() -> bool {
+    cached_python_onnx_exe().is_some()
 }
 
 fn has_transparent_perimeter(portrait: &RgbaImage) -> bool {
@@ -147,6 +306,7 @@ pub fn smart_ai_remove_bg(
         );
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(dir) = ai_dir {
         let status = detect_ai_bg_status(dir);
         if status.onnx_runner_available {
@@ -184,31 +344,36 @@ pub fn smart_ai_remove_bg(
             }
         }
     }
+    #[cfg(target_arch = "wasm32")]
+    let _ = ai_dir;
     let mask = smart_foreground_cutout(portrait, sensitivity);
     (mask, "Built-in Smart Cutout".to_string())
 }
 
 /// Execute a local `.onnx` saliency model (`u2netp`, `u2net`, `isnet`, `rmbg-1.4`) out-of-process
 /// via installed Python `onnxruntime` + `PIL` + `numpy` (zero fragile C ABI / DLL crashes).
+#[cfg(not(target_arch = "wasm32"))]
 fn run_local_onnx_segmentation(
     portrait: &RgbaImage,
     model_path: &Path,
 ) -> Result<GrayImage, String> {
-    let tmp_dir = std::env::temp_dir().join("tokentool_ai_bg");
-    let _ = std::fs::create_dir_all(&tmp_dir);
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let in_png = tmp_dir.join(format!("in_{stamp}.png"));
-    let out_png = tmp_dir.join(format!("out_{stamp}.png"));
+    let py_exe = cached_python_onnx_exe()
+        .ok_or_else(|| "Trusted Python ONNX runtime not available".to_string())?;
+    let tmp_dir = tempfile::Builder::new()
+        .prefix("tokentool_ai_bg_")
+        .tempdir()
+        .map_err(|e| format!("Failed creating temp directory: {e}"))?;
+    let in_png = tmp_dir.path().join("in.png");
+    let out_png = tmp_dir.path().join("out.png");
 
     portrait
         .save(&in_png)
         .map_err(|e| format!("Failed writing temp input: {e}"))?;
 
     let py_script = r#"
-import sys, numpy as np, onnxruntime as ort
+import os, sys
+sys.path = [p for p in sys.path if p not in ('', '.', os.getcwd())]
+import numpy as np, onnxruntime as ort
 from PIL import Image
 
 model_path, in_path, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -250,31 +415,25 @@ erase = np.clip((1.0 - pred) * 255.0, 0, 255).astype(np.uint8)
 Image.fromarray(erase, mode="L").resize((ow, oh), Image.Resampling.BILINEAR).save(out_path)
 "#;
 
-    let mut cmd = Command::new("python");
+    let mut cmd = configure_safe_python_cmd(py_exe, tmp_dir.path());
     cmd.arg("-c")
         .arg(py_script)
         .arg(model_path)
         .arg(&in_png)
         .arg(&out_png);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
 
-    let output = cmd.output().map_err(|e| format!("ONNX runner spawn failed: {e}"))?;
-    let _ = std::fs::remove_file(&in_png);
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("ONNX runner spawn failed: {e}"))?;
+    let output = wait_with_timeout(child, std::time::Duration::from_secs(60))?;
     if !output.status.success() {
-        let _ = std::fs::remove_file(&out_png);
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("ONNX runner failed: {stderr}"));
     }
 
-    let mask_res = image::open(&out_png)
+    image::open(&out_png)
         .map(|img| img.to_luma8())
-        .map_err(|e| format!("Failed reading ONNX output mask: {e}"));
-    let _ = std::fs::remove_file(&out_png);
-    mask_res
+        .map_err(|e| format!("Failed reading ONNX output mask: {e}"))
 }
 
 /// Pure-Rust zero-download **Smart Foreground Cutout** designed for RPG portraits & illustrations
@@ -488,6 +647,7 @@ pub fn smart_foreground_cutout(portrait: &RgbaImage, sensitivity: f32) -> GrayIm
     full_erase
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn sample_fullres_border_clusters(portrait: &RgbaImage) -> Vec<[f32; 3]> {
     let (w, h) = portrait.dimensions();
     let step = (w.max(h) / 64).max(1);

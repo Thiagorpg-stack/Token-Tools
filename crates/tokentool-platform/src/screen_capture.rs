@@ -121,6 +121,8 @@ fn win_capture_rect(
         };
 
         let mut bgra = vec![0u8; (width as usize) * (height as usize) * 4];
+        // Deselect `bmp` from `mem_dc` BEFORE calling `GetDIBits` (Win32 GDI contract).
+        SelectObject(mem_dc, old);
         let lines = if blt_res.is_ok() {
             GetDIBits(
                 mem_dc,
@@ -135,7 +137,6 @@ fn win_capture_rect(
             0
         };
 
-        SelectObject(mem_dc, old);
         let _ = DeleteObject(bmp);
         let _ = DeleteDC(mem_dc);
         ReleaseDC(HWND::default(), screen_dc);
@@ -203,6 +204,18 @@ fn win_open_region_selector(
     }
 
     unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            wnd_proc_inner(hwnd, msg, wparam, lparam)
+        }))
+        .unwrap_or_else(|_| DefWindowProcW(hwnd, msg, wparam, lparam))
+    }
+
+    unsafe fn wnd_proc_inner(
         hwnd: HWND,
         msg: u32,
         wparam: WPARAM,
@@ -418,7 +431,11 @@ fn win_open_region_selector(
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 115, LWA_ALPHA);
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+        loop {
+            let ret = GetMessageW(&mut msg, HWND::default(), 0, 0);
+            if ret.0 <= 0 {
+                break;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

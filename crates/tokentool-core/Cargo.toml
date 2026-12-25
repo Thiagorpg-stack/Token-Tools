@@ -2,6 +2,9 @@
 name = "tokentool-core"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description.workspace = true
 
 [dependencies]
 image.workspace = true
@@ -9,16 +12,19 @@ psd.workspace = true
 serde.workspace = true
 toml.workspace = true
 thiserror.workspace = true
-directories.workspace = true
 regex.workspace = true
 md-5.workspace = true
 hex.workspace = true
 percent-encoding.workspace = true
 zip.workspace = true
-rayon.workspace = true
 ab_glyph.workspace = true
 gif.workspace = true
 image-webp.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+directories.workspace = true
+rayon.workspace = true
+tempfile.workspace = true
 
 [dev-dependencies]
 walkdir.workspace = true

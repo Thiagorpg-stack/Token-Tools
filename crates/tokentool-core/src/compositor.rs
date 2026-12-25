@@ -143,17 +143,32 @@ pub fn compose_token_with_masks(
         alpha_blend_over(&mut composite, &portrait_layer, 0, 0, 1.0);
         if let Some(ref ov_img) = scaled_overlay {
             if comp.overlay_tint.inner_shadow_opacity > 0.005 {
-                let mut inner_sh = build_alpha_shadow(
+                let inner_sh = build_alpha_shadow(
                     ov_img,
                     comp.overlay_tint.inner_shadow_blur,
                     comp.overlay_tint.inner_shadow_opacity * comp.overlay_opacity,
                 );
-                if comp.clip_portrait {
-                    if let Some(ref mask) = scaled_mask {
-                        inner_sh = clip_with_mask(&inner_sh, mask);
+                // Offset inner shadow (+2, +2) FIRST, then clip against the overlay mask so it
+                // never bleeds 2px outside the outer border silhouette (BUG-24).
+                let (sw, sh) = inner_sh.dimensions();
+                let mut shifted = RgbaImage::from_pixel(sw, sh, Rgba([0, 0, 0, 0]));
+                for y in 0..sh {
+                    if y + 2 >= sh {
+                        continue;
+                    }
+                    for x in 0..sw {
+                        if x + 2 >= sw {
+                            continue;
+                        }
+                        shifted.put_pixel(x + 2, y + 2, *inner_sh.get_pixel(x, y));
                     }
                 }
-                alpha_blend_over(&mut composite, &inner_sh, ov_offset.0 + 2, ov_offset.1 + 2, 1.0);
+                if comp.clip_portrait {
+                    if let Some(ref mask) = scaled_mask {
+                        shifted = clip_with_mask(&shifted, mask);
+                    }
+                }
+                alpha_blend_over(&mut composite, &shifted, ov_offset.0, ov_offset.1, 1.0);
             }
             alpha_blend_over(
                 &mut composite,
@@ -634,18 +649,27 @@ fn resize_gray(img: &GrayImage, w: u32, h: u32) -> GrayImage {
     if img.width() == w && img.height() == h {
         return img.clone();
     }
-    image::imageops::resize(img, w, h, FilterType::Nearest)
+    image::imageops::resize(img, w, h, FilterType::Triangle)
 }
 
-/// Clip `src` against `mask` directly (matching size): keeps pixel where `mask.alpha == 0`.
+/// Clip `src` against `mask` directly with smooth anti-aliased alpha preservation:
+/// `mask == 0` keeps 100% alpha, `mask == 255` cuts out completely, intermediate values blend smoothly.
 pub fn clip_with_mask(src: &RgbaImage, mask: &GrayImage) -> RgbaImage {
     let w = mask.width().min(src.width());
     let h = mask.height().min(src.height());
     let mut out = RgbaImage::from_pixel(w, h, Rgba([0, 0, 0, 0]));
     for y in 0..h {
         for x in 0..w {
-            if mask.get_pixel(x, y)[0] == 0 {
+            let m = mask.get_pixel(x, y)[0];
+            if m == 0 {
                 out.put_pixel(x, y, *src.get_pixel(x, y));
+            } else if m < 255 {
+                let mut px = *src.get_pixel(x, y);
+                let keep = (255 - m) as u32;
+                px[3] = ((px[3] as u32 * keep + 127) / 255) as u8;
+                if px[3] > 0 {
+                    out.put_pixel(x, y, px);
+                }
             }
         }
     }
@@ -666,8 +690,16 @@ fn clip_region_with_mask(src: &RgbaImage, mask: &GrayImage, ox: i32, oy: i32) ->
             if sx < 0 || sx >= sw as i32 {
                 continue;
             }
-            if mask.get_pixel(mx, my)[0] == 0 {
+            let m = mask.get_pixel(mx, my)[0];
+            if m == 0 {
                 out.put_pixel(sx as u32, sy as u32, *src.get_pixel(sx as u32, sy as u32));
+            } else if m < 255 {
+                let mut px = *src.get_pixel(sx as u32, sy as u32);
+                let keep = (255 - m) as u32;
+                px[3] = ((px[3] as u32 * keep + 127) / 255) as u8;
+                if px[3] > 0 {
+                    out.put_pixel(sx as u32, sy as u32, px);
+                }
             }
         }
     }
@@ -937,14 +969,16 @@ fn apply_glow_in_place(img: &mut RgbaImage, level: f32) {
                 continue;
             }
             let b = bloom.get_pixel(x, y).0;
+            // Weight blurred highlight RGB by its premultiplied alpha so glow decays smoothly without boxy halos!
+            let ba = b[3] as f32 / 255.0;
             let lift = 1.0 + level * 0.35;
-            let nr = (p[0] as f32 * lift + b[0] as f32 * level * 0.85)
+            let nr = (p[0] as f32 * lift + b[0] as f32 * ba * level * 0.85)
                 .round()
                 .clamp(0.0, 255.0) as u8;
-            let ng = (p[1] as f32 * lift + b[1] as f32 * level * 0.85)
+            let ng = (p[1] as f32 * lift + b[1] as f32 * ba * level * 0.85)
                 .round()
                 .clamp(0.0, 255.0) as u8;
-            let nb = (p[2] as f32 * lift + b[2] as f32 * level * 0.85)
+            let nb = (p[2] as f32 * lift + b[2] as f32 * ba * level * 0.85)
                 .round()
                 .clamp(0.0, 255.0) as u8;
             img.put_pixel(x, y, Rgba([nr, ng, nb, p[3]]));

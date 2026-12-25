@@ -115,6 +115,12 @@ pub struct PrintSheetItem {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub struct PrintSlotSpec {
+    pub copies: u32,
+    pub size_mm: Option<f32>,
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct PlacedPrintSlot {
     pub page_index: usize,
     pub item_index: usize,
@@ -124,6 +130,8 @@ pub struct PlacedPrintSlot {
     pub w_mm: f32,
     pub h_mm: f32,
     pub base_size_mm: f32,
+    /// Effective scaled base-tab height in mm for standees (matches scaled slot height).
+    pub standee_base_mm: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -134,9 +142,9 @@ pub struct PrintLayoutPlan {
     pub slots: Vec<PlacedPrintSlot>,
 }
 
-/// Compute multi-page shelf packing for all items and their requested copies.
-pub fn compute_print_layout(
-    items: &[PrintSheetItem],
+/// Compute multi-page shelf packing without cloning full-resolution images (used by live UI preview).
+pub fn compute_print_layout_specs(
+    specs: &[PrintSlotSpec],
     cfg: &PrintSheetConfig,
 ) -> PrintLayoutPlan {
     let (page_w, page_h) = cfg.paper.dimensions_mm(cfg.landscape);
@@ -151,24 +159,26 @@ pub fn compute_print_layout(
     let mut cursor_y = margin;
     let mut row_h = 0.0f32;
 
-    for (item_idx, item) in items.iter().enumerate() {
+    for (item_idx, item) in specs.iter().enumerate() {
         let copies = item.copies.clamp(1, 200);
         let size_mm = item
             .size_mm
             .unwrap_or(cfg.default_size_mm)
             .clamp(12.0, avail_w.min(avail_h));
 
-        let (slot_w, slot_h) = match cfg.mode {
+        let (slot_w, slot_h, eff_base_h) = match cfg.mode {
             PrintLayoutMode::FlatTokens => {
                 let b = cfg.bleed_mm.clamp(0.0, 4.0) * 2.0;
-                ((size_mm + b).min(avail_w), (size_mm + b).min(avail_h))
+                let s = (size_mm + b).min(avail_w).min(avail_h);
+                (s, s, 0.0)
             }
             PrintLayoutMode::PaperStandees => {
                 let art_h = size_mm * cfg.standee_height_ratio.clamp(0.9, 2.2);
                 let base_h = cfg.standee_base_mm.clamp(6.0, 24.0);
-                // Bottom base + Front art + Back art + Top base
-                let total_h = (art_h * 2.0 + base_h * 2.0).min(avail_h);
-                (size_mm.min(avail_w), total_h)
+                // Bottom base + Front art + Back art + Top base; scale uniformly if taller than page!
+                let raw_total_h = art_h * 2.0 + base_h * 2.0;
+                let fit_scale = (avail_w / size_mm).min(avail_h / raw_total_h).min(1.0);
+                (size_mm * fit_scale, raw_total_h * fit_scale, base_h * fit_scale)
             }
         };
 
@@ -192,6 +202,7 @@ pub fn compute_print_layout(
                 w_mm: slot_w,
                 h_mm: slot_h,
                 base_size_mm: size_mm,
+                standee_base_mm: eff_base_h,
             });
             cursor_x += slot_w + gap;
             row_h = row_h.max(slot_h);
@@ -207,13 +218,27 @@ pub fn compute_print_layout(
     }
 }
 
-/// Export a crisp 300 DPI multi-page PDF token sheet or folded paper standee sheet to `out_path`.
-/// Returns `(page_count, total_slots_rendered)`.
-pub fn export_printable_pdf(
+/// Compute multi-page shelf packing for all items and their requested copies.
+pub fn compute_print_layout(
     items: &[PrintSheetItem],
     cfg: &PrintSheetConfig,
-    out_path: &Path,
-) -> Result<(usize, usize), String> {
+) -> PrintLayoutPlan {
+    let specs: Vec<PrintSlotSpec> = items
+        .iter()
+        .map(|i| PrintSlotSpec {
+            copies: i.copies,
+            size_mm: i.size_mm,
+        })
+        .collect();
+    compute_print_layout_specs(&specs, cfg)
+}
+
+/// Render a crisp 300 DPI multi-page PDF token sheet or folded paper standee sheet directly into
+/// memory bytes (Desktop & WebAssembly). Returns `(page_count, total_slots_rendered, pdf_bytes)`.
+pub fn export_printable_pdf_bytes(
+    items: &[PrintSheetItem],
+    cfg: &PrintSheetConfig,
+) -> Result<(usize, usize, Vec<u8>), String> {
     if items.is_empty() {
         return Err("No tokens added to the printable sheet".to_string());
     }
@@ -296,19 +321,24 @@ pub fn export_printable_pdf(
                             ops.push_str(&pdf_corner_ticks(x_pt, y_pt, w_pt, h_pt, 2.5));
                         }
                         PrintLayoutMode::PaperStandees => {
-                            let base_pt = cfg.standee_base_mm.clamp(6.0, 24.0) * MM_TO_PT;
+                            let base_pt = slot.standee_base_mm.max(2.0) * MM_TO_PT;
                             let mid_y = y_pt + h_pt * 0.5;
                             // Outer solid cut box
                             ops.push_str(&format!(
                                 "q 0.55 w 0.35 0.35 0.35 RG {x_pt:.3} {y_pt:.3} {w_pt:.3} {h_pt:.3} re S Q\n"
                             ));
-                            // Dashed fold creases: bottom base fold, top center fold, top base fold
-                            for fold_y in [y_pt + base_pt, mid_y, y_pt + h_pt - base_pt] {
+                            // Dashed gray fold creases for bottom/top base tabs
+                            for fold_y in [y_pt + base_pt, y_pt + h_pt - base_pt] {
                                 ops.push_str(&format!(
-                                    "q 0.6 w [3 2] 0 d 0.55 0.55 0.55 RG {x_pt:.3} {fold_y:.3} m {:.3} {fold_y:.3} l S Q\n",
+                                    "q 0.6 w [3 2] 0 d 0.50 0.50 0.50 RG {x_pt:.3} {fold_y:.3} m {:.3} {fold_y:.3} l S Q\n",
                                     x_pt + w_pt
                                 ));
                             }
+                            // Dashed crimson-red center top fold crease (matches live preview & Assembly Notes!)
+                            ops.push_str(&format!(
+                                "q 0.7 w [3 2] 0 d 0.80 0.25 0.25 RG {x_pt:.3} {mid_y:.3} m {:.3} {mid_y:.3} l S Q\n",
+                                x_pt + w_pt
+                            ));
                         }
                     }
                 }
@@ -348,11 +378,27 @@ pub fn export_printable_pdf(
     doc.trailer.set("Root", catalog_id);
     doc.compress();
 
+    let mut buf = Vec::new();
+    doc.save_to(&mut buf)
+        .map_err(|e| format!("Failed encoding PDF: {e}"))?;
+    Ok((plan.page_count, plan.slots.len(), buf))
+}
+
+/// Export a crisp 300 DPI multi-page PDF token sheet or folded paper standee sheet to `out_path`.
+/// Returns `(page_count, total_slots_rendered)`.
+pub fn export_printable_pdf(
+    items: &[PrintSheetItem],
+    cfg: &PrintSheetConfig,
+    out_path: &Path,
+) -> Result<(usize, usize), String> {
+    let (pages, slots, bytes) = export_printable_pdf_bytes(items, cfg)?;
     if let Some(parent) = out_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
     }
-    doc.save(out_path).map_err(|e| format!("Failed saving PDF: {e}"))?;
-    Ok((plan.page_count, plan.slots.len()))
+    std::fs::write(out_path, bytes).map_err(|e| format!("Failed saving PDF: {e}"))?;
+    Ok((pages, slots))
 }
 
 fn mm_to_px_300(mm: f32) -> u32 {

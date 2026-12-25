@@ -1,11 +1,13 @@
 use image::{Rgba, RgbaImage};
 use std::io::Read;
+use std::net::{IpAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use thiserror::Error;
-use tokentool_core::search_url;
+use tokentool_core::{decode_rgba_from_bytes, is_unsafe_unc_path, search_url};
 
 const MAX_URL_IMAGE_BYTES: u64 = 25 * 1024 * 1024;
+const MAX_URL_REDIRECTS: usize = 3;
 
 #[derive(Debug, Error)]
 pub enum ClipboardError {
@@ -79,7 +81,8 @@ pub fn clipboard_paste() -> Result<ClipboardPayload, ClipboardError> {
             });
         }
         let as_path = PathBuf::from(trimmed.trim_matches('"'));
-        if as_path.is_file() {
+        // Block UNC/SMB network paths (`\\server\share`) to prevent outbound NTLM hash leaks on Windows.
+        if !is_unsafe_unc_path(&as_path) && as_path.is_file() {
             return Ok(ClipboardPayload::Files(vec![as_path]));
         }
     }
@@ -87,31 +90,158 @@ pub fn clipboard_paste() -> Result<ClipboardPayload, ClipboardError> {
     Ok(ClipboardPayload::Empty)
 }
 
+fn is_forbidden_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64) // CGNAT 100.64.0.0/10
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_forbidden_ip(IpAddr::V4(v4));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00 // unique local fc00::/7
+                || (seg0 & 0xffc0) == 0xfe80 // link-local fe80::/10
+        }
+    }
+}
+
+fn validate_public_http_url(url: &str) -> Result<(), ClipboardError> {
+    let (default_port, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (443u16, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (80u16, r)
+    } else {
+        return Err(ClipboardError::Network(
+            "Only http:// and https:// URLs are allowed".into(),
+        ));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if host_port.is_empty() {
+        return Err(ClipboardError::Network("Missing host in URL".into()));
+    }
+    let (host, port) = if host_port.starts_with('[') {
+        let end = host_port
+            .find(']')
+            .ok_or_else(|| ClipboardError::Network("Invalid IPv6 host".into()))?;
+        let h = &host_port[1..end];
+        let p = host_port[end + 1..]
+            .strip_prefix(':')
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(default_port);
+        (h, p)
+    } else if let Some((h, p_str)) = host_port.rsplit_once(':') {
+        let p = p_str
+            .parse::<u16>()
+            .map_err(|_| ClipboardError::Network("Invalid port in URL".into()))?;
+        (h, p)
+    } else {
+        (host_port, default_port)
+    };
+
+    let lower_host = host.to_ascii_lowercase();
+    if lower_host == "localhost"
+        || lower_host.ends_with(".localhost")
+        || lower_host.ends_with(".local")
+        || lower_host.ends_with(".internal")
+    {
+        return Err(ClipboardError::Network(
+            "Local/internal hosts are blocked for URL paste".into(),
+        ));
+    }
+
+    let addrs: Vec<_> = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| ClipboardError::Network(format!("DNS resolution failed: {e}")))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(ClipboardError::Network("Host resolved to no addresses".into()));
+    }
+    for addr in addrs {
+        if is_forbidden_ip(addr.ip()) {
+            return Err(ClipboardError::Network(
+                "Private, loopback, or link-local IP targets are blocked".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn fetch_image_from_url(url: &str) -> Result<RgbaImage, ClipboardError> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(6))
         .timeout_read(Duration::from_secs(12))
+        .timeout(Duration::from_secs(20))
+        .redirects(0)
         .build();
-    let resp = agent
-        .get(url)
-        .call()
-        .map_err(|e| ClipboardError::Network(e.to_string()))?;
+
+    let mut current_url = url.to_string();
+    let mut final_resp = None;
+    for _ in 0..=MAX_URL_REDIRECTS {
+        validate_public_http_url(&current_url)?;
+        let resp = agent
+            .get(&current_url)
+            .call()
+            .map_err(|e| ClipboardError::Network(e.to_string()))?;
+        let status = resp.status();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let loc = resp
+                .header("location")
+                .ok_or_else(|| ClipboardError::Network("Redirect missing Location header".into()))?;
+            if loc.starts_with("http://") || loc.starts_with("https://") {
+                current_url = loc.to_string();
+                continue;
+            }
+            return Err(ClipboardError::Network(
+                "Only absolute http(s) redirects are supported".into(),
+            ));
+        }
+        final_resp = Some(resp);
+        break;
+    }
+
+    let resp = final_resp.ok_or_else(|| ClipboardError::Network("Too many redirects".into()))?;
     let mut bytes = Vec::new();
     resp.into_reader()
-        .take(MAX_URL_IMAGE_BYTES)
+        .take(MAX_URL_IMAGE_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| ClipboardError::Network(e.to_string()))?;
-    let img = image::load_from_memory(&bytes)
-        .map_err(|e| ClipboardError::Image(e.to_string()))?
-        .to_rgba8();
-    Ok(img)
+    if bytes.len() as u64 > MAX_URL_IMAGE_BYTES {
+        return Err(ClipboardError::Network(format!(
+            "Remote image exceeds {} MB safety limit",
+            MAX_URL_IMAGE_BYTES / (1024 * 1024)
+        )));
+    }
+    decode_rgba_from_bytes(&bytes).map_err(ClipboardError::Image)
+}
+
+#[cfg(windows)]
+struct ClipboardGuard;
+
+#[cfg(windows)]
+impl Drop for ClipboardGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::System::DataExchange::CloseClipboard();
+        }
+    }
 }
 
 #[cfg(windows)]
 fn win_clipboard_get_files() -> Option<Vec<PathBuf>> {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::System::DataExchange::{
-        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+        GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     };
     use windows::Win32::System::Ole::CF_HDROP;
     use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
@@ -123,6 +253,7 @@ fn win_clipboard_get_files() -> Option<Vec<PathBuf>> {
         if OpenClipboard(HWND::default()).is_err() {
             return None;
         }
+        let _guard = ClipboardGuard;
         let mut out = Vec::new();
         if let Ok(handle) = GetClipboardData(CF_HDROP.0 as u32) {
             let hdrop = HDROP(handle.0 as *mut std::ffi::c_void);
@@ -137,7 +268,6 @@ fn win_clipboard_get_files() -> Option<Vec<PathBuf>> {
                 }
             }
         }
-        let _ = CloseClipboard();
         Some(out)
     }
 }
@@ -219,11 +349,13 @@ pub(crate) fn build_dib_bytes(img: &RgbaImage) -> Vec<u8> {
 
 #[cfg(windows)]
 pub(crate) unsafe fn alloc_hglobal(data: &[u8]) -> Result<windows::Win32::Foundation::HGLOBAL, ClipboardError> {
+    use windows::Win32::Foundation::GlobalFree;
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     let hglobal = GlobalAlloc(GMEM_MOVEABLE, data.len())
         .map_err(|e| ClipboardError::Access(e.to_string()))?;
     let ptr = GlobalLock(hglobal);
     if ptr.is_null() {
+        let _ = GlobalFree(hglobal);
         return Err(ClipboardError::Access("GlobalLock failed".into()));
     }
     std::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, data.len());
@@ -233,10 +365,8 @@ pub(crate) unsafe fn alloc_hglobal(data: &[u8]) -> Result<windows::Win32::Founda
 
 #[cfg(windows)]
 fn win_clipboard_set_image_and_files(img: &RgbaImage, files: &[PathBuf]) -> Result<(), ClipboardError> {
-    use windows::Win32::Foundation::{HANDLE, HWND};
-    use windows::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
-    };
+    use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND};
+    use windows::Win32::System::DataExchange::{EmptyClipboard, OpenClipboard, SetClipboardData};
     use windows::Win32::System::Ole::{CF_DIB, CF_HDROP};
 
     let hdrop_bytes = build_hdrop_bytes(files);
@@ -244,15 +374,20 @@ fn win_clipboard_set_image_and_files(img: &RgbaImage, files: &[PathBuf]) -> Resu
 
     unsafe {
         OpenClipboard(HWND::default()).map_err(|e| ClipboardError::Access(e.to_string()))?;
+        let _guard = ClipboardGuard;
         let _ = EmptyClipboard();
 
         let h_files = alloc_hglobal(&hdrop_bytes)?;
-        let _ = SetClipboardData(CF_HDROP.0 as u32, HANDLE(h_files.0));
+        if SetClipboardData(CF_HDROP.0 as u32, HANDLE(h_files.0)).is_err() {
+            let _ = GlobalFree(h_files);
+            return Err(ClipboardError::Access("SetClipboardData(CF_HDROP) failed".into()));
+        }
 
         let h_dib = alloc_hglobal(&dib_bytes)?;
-        let _ = SetClipboardData(CF_DIB.0 as u32, HANDLE(h_dib.0));
-
-        let _ = CloseClipboard();
+        if SetClipboardData(CF_DIB.0 as u32, HANDLE(h_dib.0)).is_err() {
+            let _ = GlobalFree(h_dib);
+            return Err(ClipboardError::Access("SetClipboardData(CF_DIB) failed".into()));
+        }
     }
     Ok(())
 }

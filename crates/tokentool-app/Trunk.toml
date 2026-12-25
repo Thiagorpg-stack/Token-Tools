@@ -1,0 +1,20 @@
+[build]
+target = "index.html"
+dist = "../../dist-web"
+public_url = "./"
+
+[watch]
+watch = [
+    "src",
+    "assets",
+    "index.html",
+    "../tokentool-core/src",
+    "../tokentool-pdf/src",
+    "../tokentool-platform/src",
+    "../tokentool-assets/src",
+]
+
+[serve]
+addresses = ["127.0.0.1"]
+port = 8080
+open = false

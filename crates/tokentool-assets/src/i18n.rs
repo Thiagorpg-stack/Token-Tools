@@ -3,11 +3,7 @@ use std::path::Path;
 
 pub const SUPPORTED_LOCALES: &[(&str, &str)] = &[
     ("en", "English"),
-    ("da", "Dansk"),
-    ("de", "Deutsch"),
-    ("fr", "Français"),
-    ("it", "Italiano"),
-    ("ja", "日本語"),
+    ("pt_BR", "Português (Brasil)"),
 ];
 
 #[derive(Clone, Debug)]
@@ -19,6 +15,14 @@ pub struct I18n {
 impl Default for I18n {
     fn default() -> Self {
         Self::new_english()
+    }
+}
+
+fn normalize_locale(locale: &str) -> String {
+    let lower = locale.trim().to_ascii_lowercase().replace('-', "_");
+    match lower.as_str() {
+        "pt" | "pt_br" => "pt_BR".to_string(),
+        _ => "en".to_string(),
     }
 }
 
@@ -35,13 +39,22 @@ impl I18n {
     }
 
     pub fn load_for_locale(locale: &str, jimage_path: Option<&Path>) -> Self {
+        let canonical = normalize_locale(locale);
         let mut i18n = Self::new_english();
-        i18n.locale = locale.to_string();
+        i18n.locale = canonical.clone();
+
+        if canonical == "pt_BR" {
+            for &(k, v) in DEFAULT_PT_BR_STRINGS {
+                i18n.strings.insert(k.to_string(), v.to_string());
+            }
+            return i18n;
+        }
+
         if let Some(jimg) = jimage_path {
-            let entry = if locale == "en" {
+            let entry = if canonical == "en" {
                 "net/rptools/tokentool/i18n/TokenTool.properties".to_string()
             } else {
-                format!("net/rptools/tokentool/i18n/TokenTool_{locale}.properties")
+                format!("net/rptools/tokentool/i18n/TokenTool_{canonical}.properties")
             };
             if let Ok(Some(bytes)) = crate::jimage::extract_jimage_entry(jimg, &entry) {
                 let text = String::from_utf8_lossy(&bytes);
@@ -69,11 +82,22 @@ impl I18n {
         &self.locale
     }
 
+    pub fn is_pt_br(&self) -> bool {
+        self.locale == "pt_BR"
+    }
+
     pub fn get<'a>(&'a self, key: &'a str) -> &'a str {
         self.strings
             .get(key)
             .map(String::as_str)
             .unwrap_or(key)
+    }
+
+    /// Look up a UI label or i18n key; returns the translated text when available,
+    /// falling back cleanly to the input English string.
+    #[inline]
+    pub fn t<'a>(&'a self, text_or_key: &'a str) -> &'a str {
+        self.get(text_or_key)
     }
 
     /// Strips JavaFX mnemonic underscores (`_File` -> `File`).
@@ -171,3 +195,545 @@ const DEFAULT_EN_STRINGS: &[(&str, &str)] = &[
     ("pdfviewer.button.save_all_from_pdf", "Save All"),
     ("RegionSelector.button.Capture", "Capture"),
 ];
+
+const DEFAULT_PT_BR_STRINGS: &[(&str, &str)] = &[
+    // Legacy property keys
+    ("TokenTool.stage.title", "TokenTool (Rust)"),
+    ("Credits.stage.title", "Sobre o TokenTool"),
+    ("Credits.label.Credits", "Créditos"),
+    ("Credits.label.Contributors", "Contribuidores"),
+    ("ManageOverlays.stage.title", "Gerenciar Molduras"),
+    ("ManageOverlays.label.Directory", "Diretório"),
+    ("ManageOverlays.label.Overlays", "Molduras"),
+    ("ManageOverlays.label.Details", "Detalhes"),
+    ("ManageOverlays.button.Restore_Default_Overlays", "Restaurar Molduras Padrão"),
+    ("menu.title.file", "Arquivo"),
+    ("menu.title.file.open.pdf", "Abrir PDF"),
+    ("menu.title.file.manage.overlays", "Gerenciar Molduras"),
+    ("menu.title.file.save.as", "Salvar como"),
+    ("menu.title.file.exit", "Sair"),
+    ("menu.title.edit", "Editar"),
+    ("menu.title.edit.capture.screen", "Capturar Tela"),
+    ("menu.title.edit.copy.image", "Copiar Imagem"),
+    ("menu.title.edit.paste.image", "Colar Imagem"),
+    ("menu.title.help", "Ajuda"),
+    ("menu.title.help.reset", "Redefinir Configurações"),
+    ("menu.title.help.about", "Sobre o TokenTool"),
+    ("options.pane.naming", "Opções de Salvamento"),
+    ("options.pane.background.title", "Opções de Fundo"),
+    ("options.pane.portrait.title", "Opções de Retrato"),
+    ("options.pane.overlay", "Opções de Moldura"),
+    ("options.pane.overlay.checkbox.use_as_base", "Enviar para Trás"),
+    ("options.pane.overlay.checkbox.clip_portrait", "Recortar Retrato"),
+    ("options.pane.overlay.slider.Opacity", "Opacidade"),
+    ("options.pane.portrait.label.Background_Color", "Cor de Fundo"),
+    ("options.pane.portrait.button.remove_Background_Color", "Remover Cor de Fundo"),
+    ("options.pane.portrait.button.add_Background_Image", "Trocar Imagem de Fundo"),
+    ("options.pane.portrait.button.remove_Background_Image", "Remover Imagem de Fundo"),
+    ("options.pane.portrait.button.add_Portrait_Image", "Trocar Imagem do Retrato"),
+    ("options.pane.portrait.button.remove_Portrait_Image", "Remover Imagem do Retrato"),
+    ("options.pane.portrait.label.effects", "Efeitos do Retrato"),
+    ("options.pane.portrait.label.Opacity", "Opacidade"),
+    ("options.pane.portrait.label.Gaussian_Blur", "Desfoque Gaussiano"),
+    ("options.pane.portrait.label.Glow", "Brilho / Aura"),
+    ("controls.token.filenameLabel.text", "Nome do Arquivo do Token"),
+    ("controls.useFileNumberingCheckbox.text", "Usar numeração de arquivo"),
+    ("controls.filenameSuffixLabel.text", "Sufixo numérico #"),
+    ("controls.tokenSaveFormat.text", "Formato"),
+    ("controls.portrait.filenameLabel.text", "Nome do Arquivo do Retrato"),
+    ("controls.useTokenNameCheckbox.text", "Usar nome do token +"),
+    ("controls.portraitNameSuffixLabel.text", "Sufixo do Retrato"),
+    ("controls.save_portrait.text", "Salvar retrato ao arrastar e soltar"),
+    ("controls.use_background.text", "Usar opções de fundo"),
+    ("controls.dragAsTokenCheckbox.text", "Exportar como token .rptok"),
+    ("controls.layers.menu.item.background", "Fundo"),
+    ("controls.layers.menu.item.portrait", "Retrato"),
+    ("controls.layers.menu.layer.text", " (Camada)"),
+    ("controls.pdfMinDimension.text", "Tamanho Mín."),
+    ("pdfviewer.button.save_all_from_page", "Salvar Página"),
+    ("pdfviewer.button.save_all_from_pdf", "Salvar Tudo"),
+    ("RegionSelector.button.Capture", "Capturar"),
+
+    // Row 1 Chrome Bar: Menus, Workspaces, Mode Switch
+    ("View", "Exibir"),
+    ("Language", "Idioma"),
+    ("Open Portrait Image...", "Abrir Imagem de Retrato..."),
+    ("Open Background Image...", "Abrir Imagem de Fundo..."),
+    ("Procedural Frame Studio  (Ctrl+Shift+F)", "Estúdio de Molduras  (Ctrl+Shift+F)"),
+    ("Batch Token Factory  (Ctrl+Shift+B)", "Fábrica em Lote  (Ctrl+Shift+B)"),
+    ("Print Sheet & Standees  (Ctrl+Shift+P)", "Folha de Impressão e Standees  (Ctrl+Shift+P)"),
+    ("Animated Token Studio  (Ctrl+Shift+A)", "Estúdio de Animação  (Ctrl+Shift+A)"),
+    ("Export & VTT Hub...  (Ctrl+E)", "Central de Exportação e VTT...  (Ctrl+E)"),
+    ("Export Foundry Dynamic Ring...", "Exportar Anel Dinâmico Foundry..."),
+    ("Undo  (Ctrl+Z)", "Desfazer  (Ctrl+Z)"),
+    ("Redo  (Ctrl+Y)", "Refazer  (Ctrl+Y)"),
+    ("Show Canvas Rulers", "Mostrar Réguas na Tela"),
+    ("Battle Map Scale Preview", "Prévia em Escala de Mapa"),
+    ("Show Simple Mode Notice Bar", "Mostrar Barra de Aviso do Modo Simples"),
+    ("Switch to Simple Mode", "Mudar para Modo Simples"),
+    ("Switch to Pro Mode", "Mudar para Modo Pro"),
+    ("Create", "Criar"),
+    ("Frames", "Molduras"),
+    ("Cutout & FX", "Recorte e FX"),
+    ("Batch & PDF", "Lote e PDF"),
+    ("Print Sheet", "Impressão"),
+    ("Animate", "Animar"),
+    ("Export...", "Exportar..."),
+    ("Open VTT Export Hub & Save Options (Ctrl+E)", "Abrir Central de Exportação VTT e Opções (Ctrl+E)"),
+    ("Simple", "Simples"),
+    ("Pro", "Pro"),
+    ("Simple Mode: Clean beginner workspace", "Modo Simples: área limpa com o essencial"),
+    ("Pro Mode: AI Cutout, 3D Pop-Out brushes, grading, badges & swarm", "Modo Pro: Recorte IA, pincéis 3D Pop-Out, ajustes de cor, insígnias e enxame"),
+
+    // Row 3 Simple Mode Notice Bar
+    ("Simple Mode", "Modo Simples"),
+    ("— showing essential framing & export tools. Need AI cutout, 3D pop-out, grading, badges, or swarm?", "— exibindo enquadramento e exportação essenciais. Precisa de recorte IA, 3D pop-out, cores, insígnias ou enxame?"),
+    ("Dismiss notice (re-enable anytime in View menu)", "Ocultar aviso (reative a qualquer momento no menu Exibir)"),
+
+    // Row 2 Context Toolbar
+    ("Open", "Abrir"),
+    ("Paste", "Colar"),
+    ("Snip", "Capturar"),
+    ("Load Portrait or Background image from disk", "Carregar imagem de Retrato ou Fundo"),
+    ("Paste image or image URL from clipboard (Ctrl+V)", "Colar imagem ou URL da área de transferência (Ctrl+V)"),
+    ("Capture screen region directly into canvas (Ctrl+R)", "Capturar região da tela direto para o canvas (Ctrl+R)"),
+    ("Undo (Ctrl+Z)", "Desfazer (Ctrl+Z)"),
+    ("Redo (Ctrl+Y)", "Refazer (Ctrl+Y)"),
+    ("Portrait", "Retrato"),
+    ("Background", "Fundo"),
+    ("Transform Portrait layer (Ctrl+P)", "Mover/transformar camada do Retrato (Ctrl+P)"),
+    ("Transform Background layer (Ctrl+B)", "Mover/transformar camada do Fundo (Ctrl+B)"),
+    ("Auto Head", "Auto Rosto"),
+    ("Smart-frame portrait head & shoulders inside the border", "Enquadrar rosto e ombros automaticamente dentro da moldura"),
+    ("Fill", "Preencher"),
+    ("Scale active layer to cover entire frame", "Preencher toda a moldura com a camada ativa"),
+    ("Fit", "Ajustar"),
+    ("Scale active layer to fit completely inside frame", "Ajustar a camada ativa inteira dentro da moldura"),
+    ("Rotate -90°", "Girar -90°"),
+    ("Rotate +90°", "Girar +90°"),
+    ("Flip Horizontally", "Espelhar Horizontalmente"),
+    ("Flip Vertically", "Espelhar Verticalmente"),
+    ("Reset active layer transform", "Redefinir transformação da camada ativa"),
+    ("Size", "Tamanho"),
+    ("Hard", "Dureza"),
+    ("Tol", "Tol."),
+    ("Contiguous", "Contíguo"),
+    ("Clear Pts", "Limpar Pts"),
+    ("Toggle Compare Original (unmasked portrait)", "Alternar Comparação com Original (retrato sem máscara)"),
+    ("Cancel", "Cancelar"),
+    ("Save Back to Batch", "Salvar de Volta no Lote"),
+    ("Browse Library", "Biblioteca"),
+    ("Procedural Studio", "Estúdio Procedural"),
+    ("Manage Folders", "Gerenciar Pastas"),
+    ("Back to Create", "Voltar para Criar"),
+    ("PDF Drawer", "Painel PDF"),
+    ("Toggle docked PDF Rulebook Extractor", "Mostrar/ocultar extrator de imagens de PDF"),
+    ("Open PDF...", "Abrir PDF..."),
+    ("Add Files...", "Adicionar Arquivos..."),
+    ("Add Folder...", "Adicionar Pasta..."),
+    ("Clear", "Limpar"),
+    ("Add Current Token", "Adicionar Token Atual"),
+    ("Add Images...", "Adicionar Imagens..."),
+    ("Export 300 DPI PDF...", "Exportar PDF 300 DPI..."),
+    ("Play", "Reproduzir"),
+    ("Pause", "Pausar"),
+    ("Load Animated GIF...", "Carregar GIF Animado..."),
+    ("Clear GIF", "Limpar GIF"),
+    ("Export WebP...", "Exportar WebP..."),
+    ("Export GIF...", "Exportar GIF..."),
+
+    // Modals (About & Reset)
+    ("Credits", "Créditos"),
+    ("Contributors", "Contribuidores"),
+    ("Close", "Fechar"),
+    ("Reset Settings?", "Redefinir Configurações?"),
+    ("This will reset all saved UI settings back to default. Continue?", "Isso redefinirá todas as configurações salvas da interface para o padrão. Continuar?"),
+    ("Reset Defaults", "Redefinir Padrões"),
+
+    // Frame Library Panel
+    ("FRAMES", "MOLDURAS"),
+    ("Open Procedural Frame Studio (Ctrl+Shift+F)", "Abrir Estúdio de Molduras Procedural (Ctrl+Shift+F)"),
+    ("Manage Overlay Folders (Ctrl+M)", "Gerenciar Pastas de Molduras (Ctrl+M)"),
+    ("Search frames...", "Buscar molduras..."),
+    ("Search all token frames by name or folder...", "Buscar todas as molduras por nome ou pasta..."),
+    ("Clear search", "Limpar busca"),
+    ("All", "Todas"),
+    ("Favs", "Favs"),
+    ("Favorites", "Favoritas"),
+    ("Recent", "Recentes"),
+    ("No frames match this filter.", "Nenhuma moldura corresponde a este filtro."),
+    ("Border Tint & Shadow", "Cor e Sombra da Borda"),
+    ("Custom Tint", "Cor Personalizada"),
+    ("Reset", "Redefinir"),
+    ("Inner Shadow", "Sombra Interna"),
+    ("Shadow Blur", "Desfoque da Sombra"),
+    ("New Procedural Frame", "Nova Moldura Procedural"),
+    ("None", "Nenhuma"),
+    ("Ally Blue", "Azul Aliado"),
+    ("Enemy Red", "Vermelho Inimigo"),
+    ("Boss Gold", "Ouro Chefe"),
+    ("Poison Green", "Verde Veneno"),
+    ("Arcane Purple", "Roxo Arcano"),
+    ("Frost Cyan", "Ciano Gélido"),
+    ("Shadow Slate", "Cinza Sombrio"),
+
+    // Canvas, Drop Zones, Tool Strip, Footer
+    ("ORIGINAL (RAW)", "ORIGINAL (BRUTO)"),
+    ("Drop Image or PDF here as PORTRAIT", "Solte Imagem ou PDF aqui como RETRATO"),
+    ("Or drop here to set BACKGROUND LAYER", "Ou solte aqui para definir a CAMADA DE FUNDO"),
+    ("Reset layer zoom to 100%", "Redefinir zoom da camada para 100%"),
+    ("Canvas", "Tela"),
+    ("Auto", "Auto"),
+    ("Zoom In Viewport (Ctrl++)", "Ampliar Visualização (Ctrl++)"),
+    ("Zoom Out Viewport (Ctrl+-)", "Reduzir Visualização (Ctrl+-)"),
+    ("Auto-fit frame comfortably to screen (Ctrl+0)", "Ajustar Moldura à Tela — Auto (Ctrl+0)"),
+    ("Actual output pixels 100% (Ctrl+1)", "Tamanho Real 1:1 — 100% (Ctrl+1)"),
+    ("Ctrl+Wheel view zoom  •  Wheel layer  •  Shift+Wheel rotate", "Ctrl+Roda: zoom da tela  •  Roda: retrato  •  Shift+Roda: girar"),
+    ("Move / Transform (1) — Drag to pan, Scroll to zoom, Shift+Scroll to rotate", "Mover / Transformar (1) — Arraste para mover, Roda p/ zoom, Shift+Roda p/ girar"),
+    ("3D Pop-Out Brush (2) — Paint portrait regions to break OVER the frame border", "Pincel 3D Pop-Out (2) — Pinte áreas do retrato para sobressair SOBRE a moldura"),
+    ("Clip Brush (3) — Push popped-out regions back behind the frame border", "Pincel de Recorte (3) — Devolve regiões sobressaindo para trás da moldura"),
+    ("Pop-Out Lasso (4) — Click polygon vertices around head/weapon; Right-Click or Enter to pop out", "Laço Pop-Out (4) — Clique nos vértices ao redor da cabeça/arma; Botão Direito ou Enter p/ aplicar"),
+    ("Magic Wand (5) — Click background color to erase (Shift+Click restores)", "Varinha Mágica (5) — Clique na cor de fundo para apagar (Shift+Clique restaura)"),
+    ("Eraser Brush (6) — Manually erase portrait background pixels", "Borracha (6) — Apaga manualmente o fundo do retrato"),
+    ("Restore Brush (7) — Restore erased portrait pixels", "Restaurar (7) — Restaura pixels apagados do retrato"),
+    ("Drag pan  •  Wheel zoom  •  Shift+Wheel rotate  •  Arrows nudge", "Arrastar: mover  •  Roda: zoom  •  Shift+Roda: girar  •  Setas: ajuste fino"),
+    ("Paint over border to 3D Pop-Out  •  Alt+Wheel brush size", "Pinte sobre a borda p/ efeito 3D Pop-Out  •  Alt+Roda: tamanho"),
+    ("Paint to push subject behind border  •  Alt+Wheel size", "Pinte para recuar atrás da borda  •  Alt+Roda: tamanho"),
+    ("Click polygon vertices  •  Right-Click or Enter to apply", "Clique nos vértices do polígono  •  Botão Direito ou Enter p/ aplicar"),
+    ("Click background color to erase  •  Shift+Click restores", "Clique na cor de fundo p/ apagar  •  Shift+Clique restaura"),
+    ("Paint to erase portrait background  •  Alt+Wheel size", "Pinte para apagar o fundo do retrato  •  Alt+Roda: tamanho"),
+    ("Paint to restore erased portrait  •  Alt+Wheel size", "Pinte para restaurar o retrato apagado  •  Alt+Roda: tamanho"),
+
+    // Right Inspector (Create & Cutout/FX)
+    ("INSPECTOR", "INSPETOR"),
+    ("SIMPLE", "SIMPLES"),
+    ("PRO", "PRO"),
+    ("CUTOUT & FX", "RECORTE E FX"),
+    ("Output Preview", "Prévia do Token"),
+    ("Battle Map", "Mapa"),
+    ("Dungeon", "Masmorra"),
+    ("Grass", "Grama"),
+    ("Parchment", "Pergaminho"),
+    ("Drag directly to Foundry, Roll20, MapTool, Discord, or Explorer.\nLeft-drag = Token • Right-drag = Portrait", "Arraste direto para Foundry, Roll20, MapTool, Discord ou Explorer.\nBotão Esq. = Token • Botão Dir. = Retrato"),
+    ("Download Token  (Ctrl+S)", "Baixar Token  (Ctrl+S)"),
+    ("Drag Token Out  (R-Click: Portrait)", "Arrastar Token  (Dir.: Retrato)"),
+    ("Download finished token image directly from your browser", "Baixar a imagem final do token direto pelo navegador"),
+    ("Drag onto your desktop, Discord, MapTool, or VTT browser window", "Arraste para a área de trabalho, Discord, MapTool ou janela do VTT"),
+    ("Copy", "Copiar"),
+    ("Copy token image to clipboard (Ctrl+C)", "Copiar imagem do token para a área de transferência (Ctrl+C)"),
+    ("Save As...", "Salvar como..."),
+    ("Save token to file (Ctrl+S)", "Salvar token em arquivo (Ctrl+S)"),
+    ("VTT Grid & Output Size", "Grade VTT e Tamanho"),
+    ("Grid px", "Grade px"),
+    ("1x1 Med", "1x1 Méd"),
+    ("2x2 Lrg", "2x2 Grd"),
+    ("3x3 Huge", "3x3 Enor"),
+    ("4x4 Garg", "4x4 Imen"),
+    ("6x6 Col", "6x6 Col"),
+    ("W", "L"),
+    ("H", "A"),
+    ("Aspect ratio locked (click to unlock)", "Proporção travada (clique para destravar)"),
+    ("Aspect ratio unlocked (click to lock)", "Proporção livre (clique para travar)"),
+    ("Frame Layer", "Camada da Moldura"),
+    ("Opacity", "Opacidade"),
+    ("Clip portrait inside frame", "Recortar retrato dentro da moldura"),
+    ("Send frame behind portrait (base)", "Enviar moldura para trás do retrato (base)"),
+    ("Style Presets (.ttstyle)", "Predefinições de Estilo (.ttstyle)"),
+    ("Campaign / faction name...", "Nome da campanha / facção..."),
+    ("Pin", "Fixar"),
+    ("Save .ttstyle", "Salvar .ttstyle"),
+    ("Load .ttstyle", "Carregar .ttstyle"),
+    ("Remove preset", "Remover predefinição"),
+    ("AI Cutout & 3D Pop-Out", "Recorte IA e Pop-Out 3D"),
+    ("Running Smart AI Cutout...", "Executando Recorte IA..."),
+    ("1-Click Smart AI Cutout", "Recorte IA em 1 Clique"),
+    ("Automatically segments character subject from background (uses local U2NetP ONNX when installed)", "Separa o personagem do fundo automaticamente (usa U2NetP ONNX local quando instalado)"),
+    ("Auto 3D Pop-Out", "Pop-Out 3D Auto"),
+    ("Break head/helmet/weapon over the top ring border with 3D contact shadow", "Destaca cabeça/elmo/arma sobre o topo da moldura com sombra 3D"),
+    ("Quick Corner BG", "Fundo (Cantos)"),
+    ("Flood-fill background removal starting from portrait corners", "Remove o fundo uniforme a partir dos cantos do retrato"),
+    ("Sensitivity", "Sensibilidade"),
+    ("Download U2NetP ONNX", "Baixar U2NetP ONNX"),
+    ("Download open-weight u2netp.onnx (~4.7 MB) for high-accuracy offline AI cutouts", "Baixa o modelo aberto u2netp.onnx (~4,7 MB) para recortes de IA offline de alta precisão"),
+    ("Focus:", "Foco:"),
+    ("Head", "Rosto"),
+    ("Bust", "Busto"),
+    ("Full", "Corpo"),
+    ("Clear Pop-Out", "Limpar Pop-Out"),
+    ("Clear Cutout", "Limpar Recorte"),
+    ("Mood Presets", "Predefinições de Clima"),
+    ("Original", "Original"),
+    ("Spectral", "Espectral"),
+    ("Petrified", "Petrificado"),
+    ("Crimson Rage", "Fúria Carmesim"),
+    ("Shadow Invert", "Inverter Sombras"),
+    ("Soft Dream", "Sonho Suave"),
+    ("Border HSL & Portrait Grading", "Cor da Borda e Ajustes do Retrato"),
+    ("BORDER COLOR (HSL)", "COR DA BORDA (HSL)"),
+    ("Border Hue", "Matiz da Borda"),
+    ("Border Sat", "Sat. da Borda"),
+    ("Border Light", "Luz da Borda"),
+    ("PORTRAIT GRADING & FX", "COR E EFEITOS DO RETRATO"),
+    ("Grayscale", "Preto e Branco"),
+    ("Invert", "Inverter"),
+    ("Tint", "Matiz"),
+    ("Brightness", "Brilho"),
+    ("Contrast", "Contraste"),
+    ("Saturation", "Saturação"),
+    ("Hue Shift", "Deslocar Matiz"),
+    ("Gaussian Blur", "Desfoque Gaussiano"),
+    ("Glow", "Brilho / Aura"),
+    ("Outer Shadow", "Sombra Externa"),
+    ("Background & Portrait Files", "Arquivos de Fundo e Retrato"),
+    ("BG Fill Color", "Cor de Fundo"),
+    ("Load BG...", "Carregar Fundo..."),
+    ("Remove BG", "Remover Fundo"),
+    ("Load Portrait...", "Carregar Retrato..."),
+    ("Remove Portrait", "Remover Retrato"),
+    ("Badges & Swarm Variants", "Insígnias e Enxame (Variações)"),
+    ("Show Number / Nameplate Badge", "Mostrar Insígnia de Número / Nome"),
+    ("Text", "Texto"),
+    ("Top Left", "Superior Esq."),
+    ("Top Right", "Superior Dir."),
+    ("Bottom Left", "Inferior Esq."),
+    ("Bottom Right", "Inferior Dir."),
+    ("Bottom Center", "Inferior Centro"),
+    ("Badge Size", "Tamanho da Insígnia"),
+    ("Rim", "Borda"),
+    ("SWARM GENERATOR (1..N)", "GERADOR DE ENXAME (1..N)"),
+    ("Variants", "Variações"),
+    ("A-Z Letters", "Letras A-Z"),
+    ("Cycle Faction Tints", "Alternar Cores"),
+
+    // Export Hub Drawer
+    ("EXPORT & VTT HUB", "CENTRAL DE EXPORTAÇÃO E VTT"),
+    ("Close Export Hub (Esc)", "Fechar Central de Exportação (Esc)"),
+    ("1-Click VTT Platform Presets", "Predefinições VTT em 1 Clique"),
+    ("Foundry VTT", "Foundry VTT"),
+    ("Roll20", "Roll20"),
+    ("Owlbear Rodeo", "Owlbear Rodeo"),
+    ("Foundry Ring", "Anel Foundry"),
+    ("MapTool .rptok", "MapTool .rptok"),
+    ("Discord Avatar", "Avatar Discord"),
+    ("280px WebP • 90% • Crisp HD", "280px WebP • 90% • HD Nítido"),
+    ("140px PNG • Lightweight", "140px PNG • Leve"),
+    ("256px WebP • Alpha", "256px WebP • Transparência"),
+    ("Subject PNG • Dynamic Ring", "Personagem PNG • Anel Dinâmico"),
+    ("256px PNG • Packed .rptok", "256px PNG • Pacote .rptok"),
+    ("512px PNG • High-Res", "512px PNG • Alta Res."),
+    ("Token Output Settings", "Configurações de Saída do Token"),
+    ("Format", "Formato"),
+    ("Quality", "Qualidade"),
+    ("Start Suffix:", "Sufixo Inicial:"),
+    ("Auto-crop transparent margins", "Recortar margens transparentes automaticamente"),
+    ("Uncheck for intentionally asymmetric frames", "Desmarque para molduras intencionalmente assimétricas"),
+    ("Export / drag as MapTool .rptok archive", "Exportar / arrastar como arquivo .rptok do MapTool"),
+    ("Packages token and portrait images inside a MapTool-compatible .rptok ZIP", "Empacota token e retrato dentro de um arquivo .rptok compatível com o MapTool"),
+    ("Save Token As...  (Ctrl+S)", "Salvar Token como...  (Ctrl+S)"),
+    ("Foundry Ring...", "Anel Foundry..."),
+    ("Export transparent subject centered for Foundry v12+ Dynamic Token Ring", "Exporta personagem transparente centralizado para o Dynamic Token Ring do Foundry v12+"),
+    ("Copy Clipboard", "Copiar"),
+    ("Portrait & Drag-Out Rules", "Regras de Retrato e Arrastar"),
+    ("Suffix:", "Sufixo:"),
+    ("Portrait Format:", "Formato do Retrato:"),
+
+    // Procedural Frame Studio
+    ("PRESETS", "MODELOS"),
+    ("With Active Portrait", "Com Retrato Ativo"),
+    ("Frame Only", "Apenas Moldura"),
+    ("LIVE COMPOSITE PREVIEW", "PRÉVIA COMPOSTA AO VIVO"),
+    ("LAYER 1 — FRAME OVERLAY", "CAMADA 1 — MOLDURA"),
+    ("LAYER 2 — PSD MASK", "CAMADA 2 — MÁSCARA PSD"),
+    ("Magenta exterior clips portraits\nautomatically in TokenTool & PSD.", "O exterior magenta recorta retratos\nautomaticamente no TokenTool e PSD."),
+    ("Frame Name", "Nome da Moldura"),
+    ("Save Custom .psd", "Salvar .psd"),
+    ("Write a 2-layer TokenTool PSD into your Custom overlays folder", "Salva um PSD de 2 camadas na sua biblioteca de molduras personalizadas"),
+    ("Apply to Canvas", "Aplicar ao Canvas"),
+    ("FRAME PARAMETERS", "PARÂMETROS DA MOLDURA"),
+    ("Geometry & Shape", "Geometria e Forma"),
+    ("Circle", "Círculo"),
+    ("Rounded Square", "Quadrado Arredondado"),
+    ("Hexagon", "Hexágono"),
+    ("Octagon", "Octógono"),
+    ("Diamond", "Losango"),
+    ("Heater Shield", "Escudo"),
+    ("Output Size", "Tamanho de Saída"),
+    ("Border Thickness", "Espessura da Borda"),
+    ("Corner Radius", "Raio dos Cantos"),
+    ("Material & Fill", "Material e Preenchimento"),
+    ("Solid", "Sólido"),
+    ("Linear Gradient", "Gradiente Linear"),
+    ("Radial Gradient", "Gradiente Radial"),
+    ("Metallic Bevel", "Chanfro Metálico"),
+    ("Neon Glow", "Brilho Neon"),
+    ("Primary", "Primária"),
+    ("Secondary", "Secundária"),
+    ("Gradient / Bevel Angle", "Ângulo do Gradiente / Chanfro"),
+    ("Strokes & Detailing", "Contornos e Detalhes"),
+    ("Outer Stroke", "Contorno Externo"),
+    ("Outer Color", "Cor Externa"),
+    ("Inner Stroke", "Contorno Interno"),
+    ("Inner Color", "Cor Interna"),
+    ("Decorative Double Ring", "Anel Duplo Decorativo"),
+    ("Baked Drop Shadow", "Sombra Projetada Embutida"),
+
+    // Manage Overlays
+    ("FOLDERS", "PASTAS"),
+    ("Delete selected folder", "Excluir pasta selecionada"),
+    ("Create new subfolder", "Criar nova subpasta"),
+    ("Restore Default Overlays", "Restaurar Molduras Padrão"),
+    ("Delete", "Excluir"),
+    ("Import Files...", "Importar Arquivos..."),
+    ("This folder has no overlays yet. Drag PNG/PSD files here or click Import Files.", "Esta pasta ainda não tem molduras. Arraste arquivos PNG/PSD aqui ou clique em Importar Arquivos."),
+    ("LAYER INSPECTOR", "INSPETOR DE CAMADAS"),
+    ("OVERLAY LAYER", "CAMADA DA MOLDURA"),
+    ("CLIPPING MASK LAYER", "CAMADA DA MÁSCARA DE RECORTE"),
+    ("Select an overlay to inspect its visible border layer and magenta clipping mask.", "Selecione uma moldura para inspecionar a camada visível e a máscara magenta de recorte."),
+    ("Create New Folder", "Criar Nova Pasta"),
+    ("Folder name:", "Nome da pasta:"),
+    ("Delete Overlays", "Excluir Molduras"),
+    ("Delete Folder", "Excluir Pasta"),
+    ("Restore", "Restaurar"),
+    ("Restore all default shipped overlays into the library?", "Restaurar todas as molduras padrão originais na biblioteca?"),
+    ("(open folder)", "(abrir pasta)"),
+
+    // Batch & PDF Workspace
+    ("PDF RULEBOOK EXTRACTOR", "EXTRATOR DE LIVROS PDF"),
+    ("Collapse PDF drawer", "Recolher painel de PDF"),
+    ("No PDF Rulebook Open", "Nenhum PDF Aberto"),
+    ("Open a bestiary, adventure, or character PDF to extract embedded artwork directly into the Batch queue.", "Abra um bestiário, aventura ou ficha em PDF para extrair imagens diretamente para a fila em lote."),
+    ("Open PDF File...", "Abrir Arquivo PDF..."),
+    ("Previous Page", "Página Anterior"),
+    ("Next Page", "Próxima Página"),
+    ("Min", "Mín."),
+    ("Send Page Art to Batch Queue ->", "Enviar Artes da Página p/ Lote ->"),
+    ("No embedded images matching Min px on this page.", "Nenhuma imagem embutida atende ao tamanho mínimo nesta página."),
+    ("+Batch", "+Lote"),
+    ("BG", "Fundo"),
+    ("Download Page ZIP", "Baixar Página (.zip)"),
+    ("Save Page", "Salvar Página"),
+    ("Export images on this page", "Exportar imagens desta página"),
+    ("Save All", "Salvar Tudo"),
+    ("Extract unique images from every page of this PDF", "Extrair imagens únicas de todas as páginas deste PDF"),
+    ("Exporting All PDF Images", "Exportando Todas as Imagens do PDF"),
+    ("LIVE BATCH CONTACT SHEET", "FOLHA DE CONTATO EM LOTE"),
+    ("Batch Queue is Empty", "Fila em Lote Vazia"),
+    ("Drag & drop portraits here, click Add Files / Add Folder above, or send images from the PDF Rulebook Drawer.", "Arraste e solte retratos aqui, clique em Adicionar Arquivos acima ou envie artes do Extrator de PDF."),
+    ("Smart Auto-Frame Head", "Auto-enquadrar Rosto"),
+    ("Fine-tune framing in Create canvas", "Ajustar enquadramento no canvas Criar"),
+    ("Remove from batch", "Remover do lote"),
+    ("SHARED STYLE & EXPORT", "ESTILO COMPARTILHADO E EXPORTAÇÃO"),
+    ("Live Shared Style", "Estilo Compartilhado ao Vivo"),
+    ("No Frame", "Sem Moldura"),
+    ("Apply Saved Style (.ttstyle)", "Aplicar Estilo Salvo (.ttstyle)"),
+    ("Choose saved style...", "Escolher estilo salvo..."),
+    ("Quick Faction Tint", "Cor Rápida de Facção"),
+    ("Batch Framing", "Enquadramento em Lote"),
+    ("Auto-Fill Frame (Crop)", "Preencher Moldura Auto (Recorte)"),
+    ("Smart Head-Frame All", "Auto-enquadrar Todos os Rostos"),
+    ("Batch Export", "Exportação em Lote"),
+    ("Download All as ZIP", "Baixar Tudo em ZIP"),
+    ("Export All to ZIP...", "Exportar Tudo para ZIP..."),
+    ("Export All to Folder...", "Exportar Tudo para Pasta..."),
+    ("Send All to Print Sheet", "Enviar Tudo p/ Impressão"),
+
+    // Print Sheet & Standees
+    ("PRINT SHEET & STANDEES (300 DPI)", "FOLHA DE IMPRESSÃO E STANDEES (300 DPI)"),
+    ("Layout & Paper", "Layout e Papel"),
+    ("Flat Tokens", "Tokens Planos"),
+    ("Folded Standees", "Standees Dobráveis"),
+    ("Paper", "Papel"),
+    ("A4 (210 × 297 mm)", "A4 (210 × 297 mm)"),
+    ("US Letter (8.5 × 11 in)", "Carta EUA (215,9 × 279,4 mm)"),
+    ("Landscape", "Paisagem"),
+    ("Default Physical Base Size", "Tamanho Físico Padrão da Base"),
+    ("1\" Medium (25.4mm)", "1\" Médio (25,4mm)"),
+    ("2\" Large (50.8mm)", "2\" Grande (50,8mm)"),
+    ("3\" Huge (76.2mm)", "3\" Enorme (76,2mm)"),
+    ("4\" Gargantuan (101.6mm)", "4\" Imenso (101,6mm)"),
+    ("Custom Base", "Base Personalizada"),
+    ("Cut / Fold Guides", "Guias de Corte / Dobra"),
+    ("Silhouette Back", "Verso em Silhueta"),
+    ("Print Bleed", "Sangria de Impressão"),
+    ("Click Add Current Token or Add Images above to populate your printable sheet.", "Clique em Adicionar Token Atual ou Adicionar Imagens acima para montar sua folha."),
+    ("Default", "Padrão"),
+    ("Remove token", "Remover token"),
+    ("Add Current", "Adicionar Atual"),
+    ("Open Last PDF", "Abrir Último PDF"),
+    ("Previous page", "Página anterior"),
+    ("Next page", "Próxima página"),
+    ("Assembly Notes: Print at 100% Actual Size (disable 'Fit to Page'). Use a 1-inch (25.4mm) circle punch or craft knife along the gray cut rings; glue onto washer or chipboard bases.", "Notas de Montagem: Imprima em 100% Tamanho Real (desative 'Ajustar à Página'). Use um furador circular de 25,4mm (1 pol.) ou estilete nas linhas cinzas; cole em arruelas ou bases de papelão."),
+    ("Assembly Notes: Print at 100% Actual Size on 200+ gsm cardstock. Cut outer borders, score & fold the red top crease in half, then fold the dark bottom tabs outward and tape or clip into a standee base.", "Notas de Montagem: Imprima em 100% Tamanho Real em papel 200g+. Recorte as bordas externas, vinque e dobre a linha vermelha ao meio, dobre as abas escuras inferiores para fora e prenda na base."),
+
+    // Animation Studio
+    ("ANIMATION STUDIO", "ESTÚDIO DE ANIMAÇÃO"),
+    ("Timeline", "Linha do Tempo"),
+    ("Procedural Loop Effects", "Efeitos Procedurais em Loop"),
+    ("Spin Border / Gear", "Girar Borda / Engrenagem"),
+    ("Pulsing Arcane Aura", "Aura Arcana Pulsante"),
+    ("Metallic Shimmer Sweep", "Brilho Metálico"),
+    ("Floating / Hover Idle", "Flutuação Suave"),
+    ("Rainbow / Hue Cycle Ring", "Anel Arco-Íris (Ciclo Matiz)"),
+    ("Playback & Tuning", "Reprodução e Ajustes"),
+    ("Frame Count", "Quadros"),
+    ("Frame Rate", "Taxa (FPS)"),
+    ("Intensity", "Intensidade"),
+    ("Reverse Direction", "Inverter Direção"),
+    ("Accent Color", "Cor de Destaque"),
+    ("Animated GIF Portrait", "Retrato em GIF Animado"),
+    ("Load GIF...", "Carregar GIF..."),
+    ("Use Static", "Usar Estático"),
+    ("Export Animated Token", "Exportar Token Animado"),
+    ("Export Animated WebP...", "Exportar WebP Animado..."),
+    ("Lossless RGBA looping WebP for Foundry VTT, Roll20 & Alchemy", "WebP RGBA sem perdas em loop para Foundry VTT, Roll20 e Alchemy"),
+    ("Export Animated GIF...", "Exportar GIF Animado..."),
+
+    // Common status messages
+    ("Language updated", "Idioma atualizado"),
+    ("Switched to Pro Mode", "Alterado para o Modo Pro"),
+    ("Undo", "Desfeito"),
+    ("Redo", "Refeito"),
+    ("Pinned frame to Favorites", "Moldura fixada nos Favoritos"),
+    ("Removed frame from Favorites", "Moldura removida dos Favoritos"),
+    ("Applied procedural frame to active canvas.", "Moldura procedural aplicada ao canvas."),
+    ("Copied token image to clipboard", "Imagem do token copiada para a área de transferência"),
+    ("No portrait image loaded", "Nenhuma imagem de retrato carregada"),
+    ("Smart-framed portrait head & shoulders (Ctrl+Z to undo)", "Rosto e ombros enquadrados automaticamente (Ctrl+Z p/ desfazer)"),
+    ("Browser uses built-in Pure-Rust Smart Cutout", "O navegador usa o Recorte Inteligente nativo em Rust"),
+    ("Capture tab, window, or screen directly into canvas (Ctrl+Shift+X)", "Capturar aba, janela ou tela direto no canvas (Ctrl+Shift+X)"),
+    ("Pro controls hidden (Cutout, Mood, Grading, Badges)", "Controles Pro ocultos (Recorte, Clima, Cor, Insígnias)"),
+    ("Enable Pro Mode", "Ativar Modo Pro"),
+    ("Lossless RGBA WebP (full alpha preserved)", "WebP RGBA sem perdas (transparência preservada)"),
+    ("Page Margin", "Margem da Página"),
+    ("Token Gap", "Espaço entre Tokens"),
+    ("PDF contains 0 pages.", "O PDF contém 0 páginas."),
+    ("Using imported GIF frame timings. Pick an effect or click Use Static for procedural tuning.", "Usando os tempos do GIF importado. Escolha um efeito ou clique em Usar Estático para ajustes procedurais."),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pt_br_locale_loads_without_jimage_and_translates_core_ui() {
+        for code in ["pt_BR", "pt-BR", "pt"] {
+            let i18n = I18n::load_for_locale(code, None);
+            assert_eq!(i18n.locale(), "pt_BR");
+            assert!(i18n.is_pt_br());
+            assert_eq!(i18n.menu("menu.title.file"), "Arquivo");
+            assert_eq!(i18n.t("Create"), "Criar");
+            assert_eq!(i18n.t("Frames"), "Molduras");
+            assert_eq!(i18n.t("Simple Mode"), "Modo Simples");
+            assert_eq!(i18n.t("Switch to Pro Mode"), "Mudar para Modo Pro");
+            assert_eq!(i18n.t("Download Token  (Ctrl+S)"), "Baixar Token  (Ctrl+S)");
+            assert_eq!(i18n.t("Unmapped Exact Literal"), "Unmapped Exact Literal");
+        }
+
+        let en = I18n::load_for_locale("en", None);
+        assert_eq!(en.locale(), "en");
+        assert!(!en.is_pt_br());
+        assert_eq!(en.menu("menu.title.file"), "File");
+        assert_eq!(en.t("Create"), "Create");
+        assert_eq!(en.t("Frames"), "Frames");
+    }
+}

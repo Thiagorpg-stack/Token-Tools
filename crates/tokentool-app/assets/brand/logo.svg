@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="TokenTool Logo">
+  <defs>
+    <linearGradient id="tt-ring" x1="20%" y1="10%" x2="85%" y2="90%">
+      <stop offset="0%" stop-color="#6B83A8"/>
+      <stop offset="32%" stop-color="#2D3B52"/>
+      <stop offset="68%" stop-color="#4A6288"/>
+      <stop offset="100%" stop-color="#1A2434"/>
+    </linearGradient>
+    <linearGradient id="tt-rim" x1="15%" y1="10%" x2="85%" y2="90%">
+      <stop offset="0%" stop-color="#B8D4FA"/>
+      <stop offset="45%" stop-color="#3574D4"/>
+      <stop offset="100%" stop-color="#1A2C4A"/>
+    </linearGradient>
+    <radialGradient id="tt-core" cx="45%" cy="38%" r="65%">
+      <stop offset="0%" stop-color="#1C3152"/>
+      <stop offset="65%" stop-color="#101A2C"/>
+      <stop offset="100%" stop-color="#090E18"/>
+    </radialGradient>
+    <linearGradient id="tt-center-face" x1="25%" y1="15%" x2="80%" y2="85%">
+      <stop offset="0%" stop-color="#5AC8FF"/>
+      <stop offset="55%" stop-color="#2F80ED"/>
+      <stop offset="100%" stop-color="#1E5BC4"/>
+    </linearGradient>
+    <radialGradient id="tt-glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#00A8FF" stop-opacity="0.38"/>
+      <stop offset="100%" stop-color="#00A8FF" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <!-- Outer metallic token ring -->
+  <circle cx="128" cy="128" r="116" fill="#0A0F18"/>
+  <circle cx="128" cy="128" r="113" fill="url(#tt-ring)" stroke="url(#tt-rim)" stroke-width="3"/>
+  <!-- Machined inner groove -->
+  <circle cx="128" cy="128" r="99" fill="none" stroke="#0C1320" stroke-width="2" stroke-opacity="0.65"/>
+  <!-- Deep obsidian inner well -->
+  <circle cx="128" cy="128" r="85" fill="url(#tt-core)" stroke="#5BB0FF" stroke-width="2.5" stroke-opacity="0.65"/>
+  <circle cx="128" cy="128" r="78" fill="url(#tt-glow)"/>
+  <!-- Cardinal compass studs -->
+  <polygon points="128,17 135,27 128,37 121,27" fill="#7CC8FF" stroke="#10203A" stroke-width="1.5"/>
+  <polygon points="128,219 135,229 128,239 121,229" fill="#3574D4" stroke="#10203A" stroke-width="1.5"/>
+  <polygon points="219,128 229,121 239,128 229,135" fill="#4E95EB" stroke="#10203A" stroke-width="1.5"/>
+  <polygon points="17,128 27,121 37,128 27,135" fill="#6BB6FF" stroke="#10203A" stroke-width="1.5"/>
+  <!-- Faceted D20 Icosahedron -->
+  <g stroke="#0A1830" stroke-width="1.6" stroke-linejoin="round">
+    <polygon points="128,58 128,90 67.4,93" fill="#7BD6FF"/>
+    <polygon points="128,58 188.6,93 128,90" fill="#4BB7FA"/>
+    <polygon points="188.6,93 188.6,163 160.9,147" fill="#1C4E9E"/>
+    <polygon points="188.6,163 128,198 160.9,147" fill="#12316B"/>
+    <polygon points="128,198 67.4,163 95.1,147" fill="#183F85"/>
+    <polygon points="67.4,163 67.4,93 95.1,147" fill="#2A6CD1"/>
+    <polygon points="128,90 95.1,147 67.4,93" fill="#3FA6F4"/>
+    <polygon points="128,90 188.6,93 160.9,147" fill="#276BD4"/>
+    <polygon points="95.1,147 160.9,147 128,198" fill="#1B4EA3"/>
+    <polygon points="128,90 160.9,147 95.1,147" fill="url(#tt-center-face)"/>
+  </g>
+  <!-- Specular ridge highlights -->
+  <polygon points="128,90 160.9,147 95.1,147" fill="none" stroke="#BCEBFF" stroke-width="2" stroke-opacity="0.82" stroke-linejoin="round"/>
+  <line x1="128" y1="58" x2="128" y2="90" stroke="#D2F2FF" stroke-width="2" stroke-opacity="0.75"/>
+</svg>

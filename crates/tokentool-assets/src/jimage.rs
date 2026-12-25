@@ -8,6 +8,8 @@ use tokentool_core::storage::is_newer_version;
 const JIMAGE_MAGIC: u32 = 0xCAFE_DADA;
 const COMPRESSED_MAGIC: u32 = 0xCAFE_FAFA;
 const OVERLAY_PREFIX: &str = "net/rptools/tokentool/overlays/";
+const MAX_JIMAGE_ENTRY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_DECOMPRESS_ROUNDS: usize = 8;
 
 #[derive(Debug, Error)]
 pub enum JImageError {
@@ -53,26 +55,41 @@ fn read_cstr(strings: &[u8], off: usize) -> String {
 }
 
 fn decompress_resource(raw: &[u8], strings: &[u8]) -> Result<Vec<u8>, JImageError> {
+    if raw.len() > MAX_JIMAGE_ENTRY_BYTES {
+        return Err(JImageError::InvalidFormat("entry exceeds size limit".into()));
+    }
     let mut cur = raw.to_vec();
+    let mut rounds = 0usize;
     while cur.len() >= 29 {
+        if rounds >= MAX_DECOMPRESS_ROUNDS {
+            return Err(JImageError::InvalidFormat("too many compression layers".into()));
+        }
+        rounds += 1;
         // JImage CompressedResourceHeader uses the same endianness as the JImage file header (LE on x86_64).
         let magic = read_u32_le(&cur, 0)?;
         if magic != COMPRESSED_MAGIC {
             break;
         }
-        let csize = read_u64_le(&cur, 4)? as usize;
-        let _usize = read_u64_le(&cur, 12)? as usize;
+        let csize = usize::try_from(read_u64_le(&cur, 4)?)
+            .map_err(|_| JImageError::InvalidFormat("compressed size overflow".into()))?;
+        let _usize = read_u64_le(&cur, 12)?;
         let name_off = read_u32_le(&cur, 20)? as usize;
         let _cfg_off = read_u32_le(&cur, 24)? as usize;
         let is_term = cur[28];
         let name = read_cstr(strings, name_off);
+        let payload_end = 29usize
+            .checked_add(csize)
+            .ok_or_else(|| JImageError::InvalidFormat("compressed payload offset overflow".into()))?;
         let payload = cur
-            .get(29..29 + csize)
+            .get(29..payload_end)
             .ok_or_else(|| JImageError::InvalidFormat("truncated compressed payload".into()))?;
         if name == "zip" {
-            let mut dec = ZlibDecoder::new(payload);
+            let mut dec = ZlibDecoder::new(payload).take((MAX_JIMAGE_ENTRY_BYTES as u64) + 1);
             let mut out = Vec::new();
             dec.read_to_end(&mut out)?;
+            if out.len() > MAX_JIMAGE_ENTRY_BYTES {
+                return Err(JImageError::InvalidFormat("decompressed entry exceeds size limit".into()));
+            }
             cur = out;
         } else {
             return Err(JImageError::InvalidFormat(format!(
@@ -103,10 +120,21 @@ fn parse_jimage(
     let loc_size = read_u32_le(data, 20)? as usize;
     let str_size = read_u32_le(data, 24)? as usize;
 
-    let offsets_base = 28 + tbl_len * 4;
-    let loc_base = offsets_base + tbl_len * 4;
-    let str_base = loc_base + loc_size;
-    let res_base = str_base + str_size;
+    let tbl_bytes = tbl_len
+        .checked_mul(4)
+        .ok_or_else(|| JImageError::InvalidFormat("table size overflow".into()))?;
+    let offsets_base = 28usize
+        .checked_add(tbl_bytes)
+        .ok_or_else(|| JImageError::InvalidFormat("header offset overflow".into()))?;
+    let loc_base = offsets_base
+        .checked_add(tbl_bytes)
+        .ok_or_else(|| JImageError::InvalidFormat("header offset overflow".into()))?;
+    let str_base = loc_base
+        .checked_add(loc_size)
+        .ok_or_else(|| JImageError::InvalidFormat("header offset overflow".into()))?;
+    let res_base = str_base
+        .checked_add(str_size)
+        .ok_or_else(|| JImageError::InvalidFormat("header offset overflow".into()))?;
     if res_base > data.len() {
         return Err(JImageError::InvalidFormat("header exceeds file length".into()));
     }
@@ -191,6 +219,65 @@ fn parse_jimage(
     Ok((str_base, str_size, res_base, entries))
 }
 
+fn extract_entry_bytes(
+    data: &[u8],
+    res_base: usize,
+    strings: &[u8],
+    e: &JImageEntry,
+) -> Result<Vec<u8>, JImageError> {
+    let start = res_base
+        .checked_add(e.offset)
+        .ok_or_else(|| JImageError::InvalidFormat("entry offset overflow".into()))?;
+    if e.compressed > 0 {
+        let end = start
+            .checked_add(e.compressed)
+            .ok_or_else(|| JImageError::InvalidFormat("entry size overflow".into()))?;
+        let raw = data
+            .get(start..end)
+            .ok_or_else(|| JImageError::InvalidFormat("entry out of bounds".into()))?;
+        decompress_resource(raw, strings)
+    } else {
+        if e.uncompressed > MAX_JIMAGE_ENTRY_BYTES {
+            return Err(JImageError::InvalidFormat("entry exceeds size limit".into()));
+        }
+        let end = start
+            .checked_add(e.uncompressed)
+            .ok_or_else(|| JImageError::InvalidFormat("entry size overflow".into()))?;
+        Ok(data
+            .get(start..end)
+            .ok_or_else(|| JImageError::InvalidFormat("entry out of bounds".into()))?
+            .to_vec())
+    }
+}
+
+/// Safely join a relative slash-separated JImage path inside `target_dir`, blocking `..`,
+/// backslashes, drive prefixes (`C:/...`), root prefixes, and empty/null segments (CRIT-SEC-02).
+fn safe_join_rel(target_dir: &Path, dest_rel: &str) -> Option<PathBuf> {
+    if dest_rel.is_empty() || dest_rel.contains('\\') || dest_rel.contains('\0') {
+        return None;
+    }
+    let mut out = target_dir.to_path_buf();
+    let mut count = 0usize;
+    for part in dest_rel.split('/') {
+        if part.is_empty() || part == "." || part == ".." || part.contains(':') {
+            return None;
+        }
+        let mut comps = Path::new(part).components();
+        match (comps.next(), comps.next()) {
+            (Some(std::path::Component::Normal(os)), None) => {
+                out.push(os);
+                count += 1;
+            }
+            _ => return None,
+        }
+    }
+    if count == 0 {
+        None
+    } else {
+        Some(out)
+    }
+}
+
 /// Extract a single file from the `net.rptools.tokentool` module inside a JDK JImage.
 pub fn extract_jimage_entry(
     jimage_path: &Path,
@@ -201,16 +288,7 @@ pub fn extract_jimage_entry(
     let strings = &data[str_base..str_base + str_size];
     for e in entries {
         if e.rel_path == rel_path && e.module == "net.rptools.tokentool" {
-            let bytes = if e.compressed > 0 {
-                let raw = data
-                    .get(res_base + e.offset..res_base + e.offset + e.compressed)
-                    .ok_or_else(|| JImageError::InvalidFormat("entry out of bounds".into()))?;
-                decompress_resource(raw, strings)?
-            } else {
-                data.get(res_base + e.offset..res_base + e.offset + e.uncompressed)
-                    .ok_or_else(|| JImageError::InvalidFormat("entry out of bounds".into()))?
-                    .to_vec()
-            };
+            let bytes = extract_entry_bytes(&data, res_base, strings, &e)?;
             return Ok(Some(bytes));
         }
     }
@@ -237,25 +315,27 @@ pub fn extract_overlays_from_jimage(
         let Some(slash) = sub.find('/') else {
             continue;
         };
-        let version_token = sub[1..slash].replace('_', ".");
+        // Guard against slash == 0 or non-ASCII leading byte (BUG-06)
+        let Some(ver_raw) = sub.strip_prefix('v').or_else(|| sub.strip_prefix('V')) else {
+            continue;
+        };
+        let Some((ver_part, dest_rel)) = ver_raw.split_once('/') else {
+            continue;
+        };
+        if slash == 0 || ver_part.is_empty() {
+            continue;
+        }
+        let version_token = ver_part.replace('_', ".");
         if !is_newer_version(&version_token, since_version) {
             continue;
         }
-        let dest_rel = &sub[slash + 1..];
-        let dest_path: PathBuf = dest_rel.split('/').fold(target_dir.to_path_buf(), |p, c| p.join(c));
+        let Some(dest_path) = safe_join_rel(target_dir, dest_rel) else {
+            continue;
+        };
         if let Some(parent) = dest_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let bytes = if e.compressed > 0 {
-            let raw = data
-                .get(res_base + e.offset..res_base + e.offset + e.compressed)
-                .ok_or_else(|| JImageError::InvalidFormat("entry out of bounds".into()))?;
-            decompress_resource(raw, strings)?
-        } else {
-            data.get(res_base + e.offset..res_base + e.offset + e.uncompressed)
-                .ok_or_else(|| JImageError::InvalidFormat("entry out of bounds".into()))?
-                .to_vec()
-        };
+        let bytes = extract_entry_bytes(&data, res_base, strings, &e)?;
         fs::write(&dest_path, bytes)?;
         installed += 1;
     }

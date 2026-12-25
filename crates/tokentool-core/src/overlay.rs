@@ -9,6 +9,20 @@ use thiserror::Error;
 pub const SUPPORTED_OVERLAY_EXTENSIONS: &[&str] = &["psd", "png", "webp", "gif", "jpg", "jpeg", "jfif", "bmp"];
 pub const SUPPORTED_RASTER_EXTENSIONS: &[&str] = &["png", "gif", "jpg", "jpeg", "jfif", "bmp", "webp", "tif", "tiff"];
 
+/// Hard safety caps preventing decompression/allocation OOM bombs on untrusted inputs.
+pub const MAX_IMAGE_DIM: u32 = 16_384;
+pub const MAX_IMAGE_PIXELS: u64 = 64_000_000;
+pub const MAX_DECODE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_PSD_LAYERS: usize = 512;
+
+fn safe_image_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+    limits
+}
+
 /// Fixed magenta tolerance in 0..=255 integer channel space (fixing Java v2.2.1's 0..1 float bug).
 pub const MAGENTA_COLOR_THRESHOLD: i16 = 2;
 
@@ -41,13 +55,51 @@ pub fn is_supported_overlay_path(path: &Path) -> bool {
 
 /// Open any raster image (including `.jfif` or misnamed files) using magic-byte format detection.
 pub fn open_rgba_image(path: &Path) -> Result<RgbaImage, String> {
-    let reader = image::ImageReader::open(path)
+    let mut reader = image::ImageReader::open(path)
         .map_err(|e| format!("Failed opening {}: {e}", path.display()))?
         .with_guessed_format()
         .map_err(|e| format!("Failed detecting image format for {}: {e}", path.display()))?;
+    reader.limits(safe_image_limits());
+    let (w, h) = reader
+        .into_dimensions()
+        .map_err(|e| format!("Failed reading image dimensions for {}: {e}", path.display()))?;
+    if w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM || (w as u64) * (h as u64) > MAX_IMAGE_PIXELS {
+        return Err(format!(
+            "Image dimensions {w}x{h} exceed safety limit ({MAX_IMAGE_DIM}px / {MAX_IMAGE_PIXELS} pixels)"
+        ));
+    }
+    let mut reader = image::ImageReader::open(path)
+        .map_err(|e| format!("Failed opening {}: {e}", path.display()))?
+        .with_guessed_format()
+        .map_err(|e| format!("Failed detecting image format for {}: {e}", path.display()))?;
+    reader.limits(safe_image_limits());
     let dyn_img = reader
         .decode()
         .map_err(|e| format!("Failed decoding {}: {e}", path.display()))?;
+    Ok(dyn_img.to_rgba8())
+}
+
+/// Decode any raster image from raw bytes using magic-byte format detection (WASM & desktop).
+pub fn decode_rgba_from_bytes(bytes: &[u8]) -> Result<RgbaImage, String> {
+    let mut dim_reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("Failed detecting image format: {e}"))?;
+    dim_reader.limits(safe_image_limits());
+    let (w, h) = dim_reader
+        .into_dimensions()
+        .map_err(|e| format!("Failed reading image dimensions: {e}"))?;
+    if w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM || (w as u64) * (h as u64) > MAX_IMAGE_PIXELS {
+        return Err(format!(
+            "Image dimensions {w}x{h} exceed safety limit ({MAX_IMAGE_DIM}px / {MAX_IMAGE_PIXELS} pixels)"
+        ));
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("Failed detecting image format: {e}"))?;
+    reader.limits(safe_image_limits());
+    let dyn_img = reader
+        .decode()
+        .map_err(|e| format!("Failed decoding image bytes: {e}"))?;
     Ok(dyn_img.to_rgba8())
 }
 
@@ -91,6 +143,23 @@ pub fn is_magenta_rgba(px: Rgba<u8>, threshold: i16) -> bool {
         return false;
     }
     r >= 255 - threshold && b >= 255 - threshold && g <= threshold
+}
+
+/// Load a PSD or raster overlay from raw in-memory bytes (for WebAssembly & memory catalogs).
+pub fn load_overlay_from_bytes(
+    name: &str,
+    ext: &str,
+    bytes: &[u8],
+) -> Result<LoadedOverlay, OverlayError> {
+    let clean_ext = ext.trim_start_matches('.').to_ascii_lowercase();
+    let fake_path = PathBuf::from(format!("{name}.{clean_ext}"));
+    let label = file_type_label(&fake_path);
+    let is_psd = clean_ext == "psd" || (bytes.len() >= 4 && &bytes[0..4] == b"8BPS");
+    if is_psd {
+        load_psd_overlay_bytes(bytes, &fake_path, name.to_string(), label)
+    } else {
+        load_raster_overlay_bytes(bytes, &fake_path, name.to_string(), label)
+    }
 }
 
 /// Load a PSD or raster overlay into its `(overlay_rgba, mask_alpha)` planes.
@@ -160,6 +229,27 @@ fn load_psd_overlay_fallback(
     name: String,
     file_type_label: String,
 ) -> Result<LoadedOverlay, OverlayError> {
+    // Pre-validate PSD header dimensions BEFORE delegating to `psd` crate to block OOM bombs.
+    if bytes.len() < 26 || &bytes[0..4] != b"8BPS" {
+        return Err(OverlayError::PsdDecode {
+            path: path.to_path_buf(),
+            message: "Invalid PSD signature".to_string(),
+        });
+    }
+    let hdr_h = read_u32_be(bytes, 14).unwrap_or(0);
+    let hdr_w = read_u32_be(bytes, 18).unwrap_or(0);
+    if hdr_w == 0
+        || hdr_h == 0
+        || hdr_w > MAX_IMAGE_DIM
+        || hdr_h > MAX_IMAGE_DIM
+        || (hdr_w as u64).saturating_mul(hdr_h as u64) > MAX_IMAGE_PIXELS
+    {
+        return Err(OverlayError::PsdDecode {
+            path: path.to_path_buf(),
+            message: format!("PSD dimensions {hdr_w}x{hdr_h} exceed safety limit"),
+        });
+    }
+
     let psd = Psd::from_bytes(bytes).map_err(|e| OverlayError::PsdDecode {
         path: path.to_path_buf(),
         message: format!("{e:?}"),
@@ -226,7 +316,14 @@ fn decode_psd_8bit_rgb_layers(bytes: &[u8]) -> Option<(u32, u32, Vec<RgbaImage>)
     let depth = read_u16_be(bytes, 22)?;
     let color_mode = read_u16_be(bytes, 24)?;
     // Handle 8-bit RGB PSDs directly; delegate exotic bit depths/modes to `psd` fallback.
-    if depth != 8 || color_mode != 3 || width == 0 || height == 0 {
+    if depth != 8
+        || color_mode != 3
+        || width == 0
+        || height == 0
+        || width > MAX_IMAGE_DIM
+        || height > MAX_IMAGE_DIM
+        || (width as u64).saturating_mul(height as u64) > MAX_IMAGE_PIXELS
+    {
         return None;
     }
 
@@ -248,7 +345,7 @@ fn decode_psd_8bit_rgb_layers(bytes: &[u8]) -> Option<(u32, u32, Vec<RgbaImage>)
     let raw_count = read_i16_be(bytes, off)?;
     off = off.checked_add(2)?;
     let layer_count = raw_count.unsigned_abs() as usize;
-    if layer_count == 0 {
+    if layer_count == 0 || layer_count > MAX_PSD_LAYERS {
         return None;
     }
 
@@ -268,6 +365,9 @@ fn decode_psd_8bit_rgb_layers(bytes: &[u8]) -> Option<(u32, u32, Vec<RgbaImage>)
         let bottom = read_i32_be(bytes, off + 8)?;
         let right = read_i32_be(bytes, off + 12)?;
         let nch = read_u16_be(bytes, off + 16)? as usize;
+        if nch > 64 {
+            return None;
+        }
         off = off.checked_add(18)?;
 
         let mut channels = Vec::with_capacity(nch);
@@ -279,7 +379,7 @@ fn decode_psd_8bit_rgb_layers(bytes: &[u8]) -> Option<(u32, u32, Vec<RgbaImage>)
         }
 
         // 4 blend sig + 4 blend key + 1 opacity + 1 clipping + 1 flags + 1 filler + 4 extra_len
-        if off + 16 > bytes.len() {
+        if off.checked_add(16)? > bytes.len() {
             return None;
         }
         let opacity = bytes[off + 8];
@@ -299,11 +399,21 @@ fn decode_psd_8bit_rgb_layers(bytes: &[u8]) -> Option<(u32, u32, Vec<RgbaImage>)
         });
     }
 
-    let mut images = Vec::with_capacity(layer_count);
-    for meta in metas {
-        let lw = (meta.right - meta.left).max(0) as usize;
-        let lh = (meta.bottom - meta.top).max(0) as usize;
+    // TokenTool only uses file layer[0] (Mask) and layer[1] (Overlay); never allocate unused layers!
+    let decode_limit = layer_count.min(2);
+    let mut images = Vec::with_capacity(decode_limit);
+    for meta in metas.into_iter().take(decode_limit) {
+        let lw_i64 = (meta.right as i64).saturating_sub(meta.left as i64);
+        let lh_i64 = (meta.bottom as i64).saturating_sub(meta.top as i64);
+        if lw_i64 > MAX_IMAGE_DIM as i64 || lh_i64 > MAX_IMAGE_DIM as i64 {
+            return None;
+        }
+        let lw = lw_i64.max(0) as usize;
+        let lh = lh_i64.max(0) as usize;
         let pixel_count = lw.checked_mul(lh)?;
+        if (pixel_count as u64) > MAX_IMAGE_PIXELS {
+            return None;
+        }
 
         let mut ch_r: Option<Vec<u8>> = None;
         let mut ch_g: Option<Vec<u8>> = None;
@@ -340,14 +450,20 @@ fn decode_psd_8bit_rgb_layers(bytes: &[u8]) -> Option<(u32, u32, Vec<RgbaImage>)
                     if table_end > cdata.len() {
                         return None;
                     }
+                    // Pre-verify row byte table fits inside `cdata` before allocating the full pixel buffer.
+                    let mut total_rle_bytes = table_end;
+                    for row in 0..lh {
+                        let rlen = read_u16_be(cdata, 2 + row * 2)? as usize;
+                        total_rle_bytes = total_rle_bytes.checked_add(rlen)?;
+                        if total_rle_bytes > cdata.len() {
+                            return None;
+                        }
+                    }
                     let mut out = Vec::with_capacity(pixel_count);
                     let mut roff = table_end;
                     for row in 0..lh {
                         let rlen = read_u16_be(cdata, 2 + row * 2)? as usize;
                         let rend = roff.checked_add(rlen)?;
-                        if rend > cdata.len() {
-                            return None;
-                        }
                         let row_start = out.len();
                         decode_packbits_row(&cdata[roff..rend], lw, &mut out);
                         if out.len() < row_start + lw {
@@ -375,13 +491,13 @@ fn decode_psd_8bit_rgb_layers(bytes: &[u8]) -> Option<(u32, u32, Vec<RgbaImage>)
         if pixel_count > 0 {
             let op_scale = meta.opacity as f32 / 255.0;
             for ly in 0..lh {
-                let cy = meta.top + ly as i32;
-                if cy < 0 || cy >= height as i32 {
+                let cy = (meta.top as i64) + (ly as i64);
+                if cy < 0 || cy >= height as i64 {
                     continue;
                 }
                 for lx in 0..lw {
-                    let cx = meta.left + lx as i32;
-                    if cx < 0 || cx >= width as i32 {
+                    let cx = (meta.left as i64) + (lx as i64);
+                    if cx < 0 || cx >= width as i64 {
                         continue;
                     }
                     let idx = ly * lw + lx;
@@ -457,12 +573,10 @@ pub fn load_raster_overlay_bytes(
     name: String,
     file_type_label: String,
 ) -> Result<LoadedOverlay, OverlayError> {
-    let img = image::load_from_memory(bytes)
-        .map_err(|source| OverlayError::ImageDecode {
-            path: path.to_path_buf(),
-            source,
-        })?
-        .to_rgba8();
+    let img = decode_rgba_from_bytes(bytes).map_err(|msg| OverlayError::PsdDecode {
+        path: path.to_path_buf(),
+        message: msg,
+    })?;
     let (w, h) = img.dimensions();
 
     let mut overlay_rgba = img.clone();

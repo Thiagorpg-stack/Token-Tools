@@ -243,12 +243,24 @@ fn shape_sdf(shape: FrameShape, px: f32, py: f32, radius: f32, corner_radius: f3
             let out_len = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
             out_len + qx.max(qy).min(0.0) - cr
         }
-        FrameShape::Hexagon => regular_polygon_sdf(px, py, radius * 0.96, 6, 0.0),
-        FrameShape::Octagon => regular_polygon_sdf(px, py, radius * 0.98, 8, std::f32::consts::FRAC_PI_8),
+        FrameShape::Hexagon => {
+            // Regular 6-gon inradius = circumradius * cos(pi/6) so all 6 tips stay cleanly inside `radius`.
+            regular_polygon_sdf(px, py, radius * std::f32::consts::FRAC_PI_6.cos(), 6, 0.0)
+        }
+        FrameShape::Octagon => {
+            // Regular 8-gon inradius = circumradius * cos(pi/8) so all 8 vertices stay cleanly inside `radius`.
+            regular_polygon_sdf(
+                px,
+                py,
+                radius * std::f32::consts::FRAC_PI_8.cos(),
+                8,
+                std::f32::consts::FRAC_PI_8,
+            )
+        }
         FrameShape::Diamond => {
-            // Exact L1 rotated square SDF
+            // Exact L1 rotated square SDF with vertices at (±radius, 0) and (0, ±radius).
             let d = (px.abs() + py.abs()) * std::f32::consts::FRAC_1_SQRT_2;
-            d - radius * std::f32::consts::FRAC_1_SQRT_2 * 1.38
+            d - radius * std::f32::consts::FRAC_1_SQRT_2
         }
         FrameShape::Shield => shield_sdf(px, py, radius),
     }
@@ -498,10 +510,10 @@ pub fn generate_procedural_overlay(spec: &ProceduralFrameSpec) -> LoadedOverlay 
     }
 }
 
-/// Writes a real 2-layer TokenTool-compatible 8-bit RGBA `.psd` file using PackBits RLE compression:
+/// Encodes a real 2-layer TokenTool-compatible 8-bit RGBA `.psd` buffer using PackBits RLE compression:
 /// - Layer 0 (`Mask`): opaque magenta outside frame, transparent inside interior (`mask_alpha`).
 /// - Layer 1 (`Overlay`): full RGBA border artwork.
-pub fn write_tokentool_psd(overlay: &LoadedOverlay, path: &Path) -> std::io::Result<()> {
+pub fn encode_tokentool_psd_bytes(overlay: &LoadedOverlay) -> Vec<u8> {
     let w = overlay.native_width;
     let h = overlay.native_height;
 
@@ -622,8 +634,16 @@ pub fn write_tokentool_psd(overlay: &LoadedOverlay, path: &Path) -> std::io::Res
         out.extend_from_slice(r);
     }
 
+    out
+}
+
+/// Writes a 2-layer TokenTool-compatible `.psd` file to `path`.
+pub fn write_tokentool_psd(overlay: &LoadedOverlay, path: &Path) -> std::io::Result<()> {
+    let out = encode_tokentool_psd_bytes(overlay);
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
     }
     let mut file = std::fs::File::create(path)?;
     file.write_all(&out)?;

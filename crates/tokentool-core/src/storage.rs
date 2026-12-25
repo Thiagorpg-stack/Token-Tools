@@ -1,4 +1,5 @@
 use crate::model::{AppConfig, StylePreset};
+#[cfg(not(target_arch = "wasm32"))]
 use directories::{BaseDirs, ProjectDirs};
 use std::cmp::Ordering;
 use std::fs;
@@ -18,19 +19,22 @@ pub struct AppPaths {
 }
 
 pub fn default_app_home() -> PathBuf {
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(base) = BaseDirs::new() {
-        base.home_dir().join(".tokentool-rptools")
-    } else {
-        PathBuf::from(".tokentool-rptools")
+        return base.home_dir().join(".tokentool-rptools");
     }
+    PathBuf::from(".tokentool-rptools")
 }
 
 impl AppPaths {
     pub fn discover(custom_overlay_dir: Option<&Path>) -> Self {
         let rptools_home = default_app_home();
+        #[cfg(not(target_arch = "wasm32"))]
         let config_dir = ProjectDirs::from("net", "rptools", "TokenTool-RS")
             .map(|p| p.config_dir().to_path_buf())
             .unwrap_or_else(|| rptools_home.clone());
+        #[cfg(target_arch = "wasm32")]
+        let config_dir = rptools_home.clone();
         let overlays_dir = custom_overlay_dir
             .map(Path::to_path_buf)
             .unwrap_or_else(|| rptools_home.join("overlays"));
@@ -80,9 +84,29 @@ impl AppPaths {
     }
 }
 
+pub fn config_to_toml_string(cfg: &AppConfig) -> Result<String, String> {
+    toml::to_string_pretty(cfg).map_err(|e| e.to_string())
+}
+
+pub fn config_from_toml_string(text: &str) -> AppConfig {
+    let mut cfg: AppConfig = toml::from_str(text).unwrap_or_default();
+    cfg.sanitize();
+    cfg
+}
+
+pub fn style_preset_to_toml_string(preset: &StylePreset) -> Result<String, String> {
+    toml::to_string_pretty(preset).map_err(|e| e.to_string())
+}
+
+pub fn style_preset_from_toml_string(text: &str) -> Result<StylePreset, String> {
+    let mut preset: StylePreset = toml::from_str(text).map_err(|e| e.to_string())?;
+    preset.sanitize();
+    Ok(preset)
+}
+
 pub fn load_config(paths: &AppPaths) -> AppConfig {
     match fs::read_to_string(&paths.config_file) {
-        Ok(text) => toml::from_str(&text).unwrap_or_default(),
+        Ok(text) => config_from_toml_string(&text),
         Err(_) => AppConfig::default(),
     }
 }
@@ -91,7 +115,7 @@ pub fn save_config(paths: &AppPaths, cfg: &AppConfig) -> std::io::Result<()> {
     if let Some(parent) = paths.config_file.parent() {
         fs::create_dir_all(parent)?;
     }
-    let toml_str = toml::to_string_pretty(cfg)
+    let toml_str = config_to_toml_string(cfg)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
     fs::write(&paths.config_file, toml_str)
 }
@@ -102,14 +126,15 @@ pub fn save_style_preset(path: &Path, preset: &StylePreset) -> std::io::Result<(
             fs::create_dir_all(parent)?;
         }
     }
-    let toml_str = toml::to_string_pretty(preset)
+    let toml_str = style_preset_to_toml_string(preset)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
     fs::write(path, toml_str)
 }
 
 pub fn load_style_preset(path: &Path) -> std::io::Result<StylePreset> {
     let text = fs::read_to_string(path)?;
-    toml::from_str(&text).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    style_preset_from_toml_string(&text)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 /// Compare dot-separated version strings (matching `AppSetup.isNewerVersion`).

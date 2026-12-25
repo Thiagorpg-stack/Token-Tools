@@ -1,6 +1,8 @@
 /target/
 /.tools/
 /e2e-output/
+/dist-web/
+/release/
 *.rptok
 *.log
 .DS_Store

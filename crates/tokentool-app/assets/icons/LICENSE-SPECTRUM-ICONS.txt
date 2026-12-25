@@ -1,0 +1,10 @@
+Adobe Spectrum CSS Workflow Icons
+Copyright 2020 Adobe. All rights reserved.
+
+Source package: @adobe/spectrum-css-workflow-icons (v1.2.1)
+License: Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
+
+The monochrome 36x36 PNG icon assets in this directory are pre-rasterized
+(pure-white alpha masks for dynamic UI tinting) directly from the official
+18px SVG workflow icons in @adobe/spectrum-css-workflow-icons, distributed
+under the Apache License, Version 2.0.

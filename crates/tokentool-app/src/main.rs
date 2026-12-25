@@ -1,35 +1,62 @@
+#![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
+
 mod anim_ui;
 mod batch_factory;
 mod canvas;
+mod export_hub;
+mod frame_panel;
 mod frame_studio_ui;
+mod icons;
 mod manage_overlays;
 mod pdf_viewer;
+mod platform_rt;
 mod print_sheet_ui;
+#[cfg(not(target_arch = "wasm32"))]
 mod region_selector;
 mod sidebar;
 mod state;
+mod theme;
+mod widgets;
 
-use egui::{Key, Modifiers, RichText, ViewportCommand};
+#[cfg(not(target_arch = "wasm32"))]
+use egui::ViewportCommand;
+use egui::{
+    Align, Align2, Color32, FontId, Key, Layout, Modifiers, Pos2, Rect, RichText, Sense, Stroke,
+    Vec2,
+};
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::Write;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 use tokentool_assets::i18n::SUPPORTED_LOCALES;
+#[cfg(not(target_arch = "wasm32"))]
 use tokentool_core::{
     auto_corner_remove_bg, compose_foundry_dynamic_subject, compose_token_for_export_with_masks,
     compute_auto_popout_mask, load_overlay, render_animation_frames, run_batch_export,
     smart_ai_remove_bg, smart_auto_frame, write_animated_token_file,
-    write_image_file_with_quality, write_rptok_file, ActiveLayer, AnimatedOutputFormat, AppPaths,
-    BatchInputItem, BatchOutputTarget, LayerTransform, OutputImageFormat, PortraitMasks,
-    SmartFrameFocus, TokenAnimationEffect, TokenAnimationSpec, TokenComposition, WindowGeometry,
-    RPTOOLS_URL,
+    write_image_file_with_quality, write_rptok_file, AnimatedOutputFormat, AppPaths,
+    BatchInputItem, BatchOutputTarget, OutputImageFormat, PortraitMasks, TokenAnimationEffect,
+    TokenAnimationSpec, TokenComposition,
 };
-use tokentool_pdf::{export_printable_pdf, PaperSize, PrintLayoutMode, PrintSheetConfig, PrintSheetItem};
+use tokentool_core::{
+    ActiveLayer, LayerTransform, SmartFrameFocus, UiExperienceMode, WindowGeometry, RPTOOLS_URL,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use tokentool_pdf::{
+    export_printable_pdf, PaperSize, PrintLayoutMode, PrintSheetConfig, PrintSheetItem,
+};
+#[cfg(not(target_arch = "wasm32"))]
 use walkdir::WalkDir;
 
+use crate::batch_factory::BatchFactoryAction;
 use crate::frame_studio_ui::FrameStudioAction;
-use crate::manage_overlays::ManageOverlaysState;
+use crate::icons::AppIcon;
 use crate::pdf_viewer::PdfViewerAction;
-use crate::state::TokenToolApp;
+use crate::platform_rt::Instant;
+use crate::state::{CanvasTool, FramesSubTab, TokenToolApp, WorkspaceMode};
+use crate::widgets::SimpleNoticeAction;
 
+#[cfg(not(target_arch = "wasm32"))]
 fn install_panic_log_hook(log_path: PathBuf) {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -48,7 +75,74 @@ fn install_panic_log_hook(log_path: PathBuf) {
     }));
 }
 
+#[cfg(all(windows, not(debug_assertions)))]
+fn attach_parent_console_for_cli() {
+    const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+    extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+    }
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn print_cli_help() {
+    println!(
+        "TokenTool {} (Rust)\n\
+         \n\
+         Usage:\n\
+           tokentool                                   Launch the native GUI studio\n\
+           tokentool render  --portrait <p> --out <o>  Render a single token headlessly\n\
+           tokentool batch   --input <dir> --out <o>   Batch-render tokens to folder or .zip\n\
+           tokentool print   --input <p> --out <pdf>   Export 300 DPI printable token/standee PDF\n\
+           tokentool animate --portrait <p> --out <o>  Export animated WebP/GIF token\n\
+           tokentool thumb   --in <ov> --out <png>     Render an overlay thumbnail (.psd/.webp/etc.)\n\
+           tokentool --version | --help                Show version or this help message\n\
+         \n\
+         Run `tokentool <subcommand> --help` for subcommand flags.",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().collect();
+    let cli_cmd = args.get(1).map(String::as_str);
+    let is_cli_invocation = matches!(
+        cli_cmd,
+        Some(
+            "render"
+                | "batch"
+                | "print"
+                | "animate"
+                | "thumb"
+                | "--help"
+                | "-h"
+                | "--version"
+                | "-V"
+        )
+    ) || cli_cmd.map(|s| s.starts_with('-')).unwrap_or(false);
+    if is_cli_invocation {
+        #[cfg(all(windows, not(debug_assertions)))]
+        attach_parent_console_for_cli();
+    }
+
+    match cli_cmd {
+        Some("--help" | "-h") => {
+            print_cli_help();
+            return Ok(());
+        }
+        Some("--version" | "-V") => {
+            println!("tokentool {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Some(flag) if flag.starts_with('-') => {
+            return Err(format!("Unknown option: {flag} (run `tokentool --help` for usage)").into());
+        }
+        _ => {}
+    }
+
     let paths = AppPaths::discover(None);
     let _ = paths.ensure_dirs();
     let log_file = paths.logs_dir.join("tokentool-rs.log");
@@ -66,23 +160,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     //   tokentool batch   --input <dir> --overlay <o> --out <dir|file.zip> [--size 256] [--format webp] [--tint r,g,b,a] [--smart-frame]
     //   tokentool print   --input <file|dir> --out <sheet.pdf> [--mode tokens|standees] [--paper a4|letter] [--size-mm 25.4] [--copies 1] [--silhouette-back]
     //   tokentool animate --portrait <p> --overlay <o> --effect spin|pulse|shimmer|float|hue [--frames 24] [--fps 16] [--size 256] --out <token.webp|token.gif>
-    let args: Vec<String> = std::env::args().collect();
-    match args.get(1).map(String::as_str) {
+    match cli_cmd {
         Some("render") => return run_cli_render(&args[2..]),
         Some("batch") => return run_cli_batch(&args[2..]),
         Some("print") => return run_cli_print(&args[2..]),
         Some("animate") => return run_cli_animate(&args[2..]),
+        Some("thumb") => return run_cli_thumb(&args[2..]),
         _ => {}
     }
 
     let cfg = tokentool_core::load_config(&paths);
     let win = cfg.window_main;
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("TokenTool")
+        .with_icon(std::sync::Arc::new(crate::icons::brand_viewport_icon()))
+        .with_inner_size([win.width.clamp(1040.0, 4096.0), win.height.clamp(660.0, 2160.0)])
+        .with_min_inner_size([920.0, 600.0]);
+    if win.x.is_finite() && win.y.is_finite() && win.x >= -100.0 && win.y >= -40.0 && win.x < 4000.0 && win.y < 2200.0 {
+        viewport = viewport.with_position([win.x, win.y]);
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("TokenTool (Rust)")
-            .with_inner_size([win.width.max(720.0), win.height.max(560.0)])
-            .with_min_inner_size([680.0, 520.0]),
+        viewport,
         ..Default::default()
     };
 
@@ -94,12 +194,62 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[cfg(target_arch = "wasm32")]
+fn main() {
+    use wasm_bindgen::JsCast;
+
+    console_error_panic_hook::set_once();
+
+    wasm_bindgen_futures::spawn_local(async {
+        let document = web_sys::window()
+            .expect("no browser window")
+            .document()
+            .expect("no DOM document");
+        let canvas = document
+            .get_element_by_id("tokentool_canvas")
+            .expect("missing #tokentool_canvas")
+            .dyn_into::<web_sys::HtmlCanvasElement>()
+            .expect("#tokentool_canvas is not a canvas");
+
+        let start_result = eframe::WebRunner::new()
+            .start(
+                canvas,
+                eframe::WebOptions::default(),
+                Box::new(|cc| Ok(Box::new(TokenToolApp::new(cc)))),
+            )
+            .await;
+
+        if let Some(loading) = document.get_element_by_id("loading_overlay") {
+            match start_result {
+                Ok(_) => {
+                    loading.remove();
+                }
+                Err(e) => {
+                    loading.set_text_content(None);
+                    if let Ok(p) = document.create_element("p") {
+                        let _ = p.set_attribute(
+                            "style",
+                            "color:#E05A5A;font-family:monospace;max-width:520px;text-align:center;padding:20px",
+                        );
+                        p.set_text_content(Some(&format!(
+                            "Failed to start TokenTool WebGL2: {e:?}"
+                        )));
+                        let _ = loading.append_child(&p);
+                    }
+                }
+            }
+        }
+    });
+}
+
 impl eframe::App for TokenToolApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_async_events(ctx);
         self.poll_thumbnail_loader(ctx);
         self.ensure_layer_textures(ctx);
         self.recompute_preview_if_dirty(ctx);
+        #[cfg(target_arch = "wasm32")]
+        self.persist_web_config_if_dirty();
 
         // Global keyboard shortcuts — extracted inside `input_mut` and dispatched OUTSIDE
         // so the egui Context write lock is never held while invoking app actions.
@@ -111,6 +261,7 @@ impl eframe::App for TokenToolApp {
             PrintSheet,
             AnimStudio,
             SaveAs,
+            ToggleExportHub,
             CaptureScreen,
             Copy,
             Paste,
@@ -118,7 +269,17 @@ impl eframe::App for TokenToolApp {
             Redo,
             LayerPortrait,
             LayerBackground,
+            ViewZoomIn,
+            ViewZoomOut,
+            ViewZoomAuto,
+            ViewZoomOneToOne,
+            CloseDrawer,
+            SelectTool(CanvasTool),
         }
+        let allow_tool_hotkeys = self.is_pro_tools_visible()
+            && matches!(self.workspace, WorkspaceMode::Create | WorkspaceMode::CutoutFx);
+        let export_open = self.show_export_hub;
+
         let shortcut = if !ctx.wants_keyboard_input() {
             ctx.input_mut(|i| {
                 if i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
@@ -141,7 +302,12 @@ impl eframe::App for TokenToolApp {
                     Some(ShortcutAction::ManageOverlays)
                 } else if i.consume_key(Modifiers::COMMAND, Key::S) {
                     Some(ShortcutAction::SaveAs)
-                } else if i.consume_key(Modifiers::COMMAND, Key::R) {
+                } else if i.consume_key(Modifiers::COMMAND, Key::E) {
+                    Some(ShortcutAction::ToggleExportHub)
+                } else if i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::X)
+                    || (!crate::platform_rt::is_web()
+                        && i.consume_key(Modifiers::COMMAND, Key::R))
+                {
                     Some(ShortcutAction::CaptureScreen)
                 } else if i.consume_key(Modifiers::COMMAND, Key::C) {
                     Some(ShortcutAction::Copy)
@@ -151,6 +317,32 @@ impl eframe::App for TokenToolApp {
                     Some(ShortcutAction::LayerPortrait)
                 } else if i.consume_key(Modifiers::COMMAND, Key::B) {
                     Some(ShortcutAction::LayerBackground)
+                } else if i.consume_key(Modifiers::COMMAND, Key::Plus)
+                    || i.consume_key(Modifiers::COMMAND, Key::Equals)
+                {
+                    Some(ShortcutAction::ViewZoomIn)
+                } else if i.consume_key(Modifiers::COMMAND, Key::Minus) {
+                    Some(ShortcutAction::ViewZoomOut)
+                } else if i.consume_key(Modifiers::COMMAND, Key::Num0) {
+                    Some(ShortcutAction::ViewZoomAuto)
+                } else if i.consume_key(Modifiers::COMMAND, Key::Num1) {
+                    Some(ShortcutAction::ViewZoomOneToOne)
+                } else if export_open && i.consume_key(Modifiers::NONE, Key::Escape) {
+                    Some(ShortcutAction::CloseDrawer)
+                } else if allow_tool_hotkeys && i.consume_key(Modifiers::NONE, Key::Num1) {
+                    Some(ShortcutAction::SelectTool(CanvasTool::Move))
+                } else if allow_tool_hotkeys && i.consume_key(Modifiers::NONE, Key::Num2) {
+                    Some(ShortcutAction::SelectTool(CanvasTool::PopOutBrush))
+                } else if allow_tool_hotkeys && i.consume_key(Modifiers::NONE, Key::Num3) {
+                    Some(ShortcutAction::SelectTool(CanvasTool::ClipBrush))
+                } else if allow_tool_hotkeys && i.consume_key(Modifiers::NONE, Key::Num4) {
+                    Some(ShortcutAction::SelectTool(CanvasTool::PopOutLasso))
+                } else if allow_tool_hotkeys && i.consume_key(Modifiers::NONE, Key::Num5) {
+                    Some(ShortcutAction::SelectTool(CanvasTool::MagicWand))
+                } else if allow_tool_hotkeys && i.consume_key(Modifiers::NONE, Key::Num6) {
+                    Some(ShortcutAction::SelectTool(CanvasTool::EraserBrush))
+                } else if allow_tool_hotkeys && i.consume_key(Modifiers::NONE, Key::Num7) {
+                    Some(ShortcutAction::SelectTool(CanvasTool::RestoreBrush))
                 } else {
                     None
                 }
@@ -161,17 +353,13 @@ impl eframe::App for TokenToolApp {
         if let Some(act) = shortcut {
             match act {
                 ShortcutAction::OpenPdf => self.open_pdf_dialog_async(ctx),
-                ShortcutAction::ManageOverlays => {
-                    self.manage_overlays = Some(ManageOverlaysState::new(
-                        self.paths.overlays_dir.clone(),
-                        self.paths.thumbs_cache_dir.clone(),
-                    ));
-                }
+                ShortcutAction::ManageOverlays => self.open_manage_overlays(),
                 ShortcutAction::BatchFactory => self.open_batch_factory(),
                 ShortcutAction::FrameStudio => self.open_frame_studio(),
                 ShortcutAction::PrintSheet => self.open_print_sheet(),
                 ShortcutAction::AnimStudio => self.open_anim_studio(),
                 ShortcutAction::SaveAs => self.save_token_dialog(ctx),
+                ShortcutAction::ToggleExportHub => self.show_export_hub = !self.show_export_hub,
                 ShortcutAction::CaptureScreen => self.start_screen_capture_async(ctx),
                 ShortcutAction::Copy => self.copy_token_to_clipboard(ctx),
                 ShortcutAction::Paste => self.paste_from_clipboard(ctx),
@@ -179,351 +367,933 @@ impl eframe::App for TokenToolApp {
                 ShortcutAction::Redo => self.redo(ctx),
                 ShortcutAction::LayerPortrait => self.active_layer = ActiveLayer::Portrait,
                 ShortcutAction::LayerBackground => self.active_layer = ActiveLayer::Background,
+                ShortcutAction::ViewZoomIn => self.step_view_zoom(1.25),
+                ShortcutAction::ViewZoomOut => self.step_view_zoom(1.0 / 1.25),
+                ShortcutAction::ViewZoomAuto => self.view_zoom_auto = true,
+                ShortcutAction::ViewZoomOneToOne => self.set_manual_view_zoom(1.0),
+                ShortcutAction::CloseDrawer => self.show_export_hub = false,
+                ShortcutAction::SelectTool(tool) => {
+                    self.active_tool = tool;
+                    if tool != CanvasTool::PopOutLasso {
+                        self.lasso_points.clear();
+                    }
+                }
             }
         }
 
-        // Top Menu Bar
-        egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
-            egui::menu::bar(ui, |ui| {
-                ui.menu_button(self.i18n.menu("menu.title.file"), |ui| {
-                    if ui
-                        .add_enabled(
-                            !self.dialog_in_flight,
-                            egui::Button::new(format!(
-                                "{}  (Ctrl+O)",
-                                self.i18n.menu("menu.title.file.open.pdf")
-                            )),
-                        )
-                        .clicked()
-                    {
-                        ui.close_menu();
-                        self.open_pdf_dialog_async(ctx);
-                    }
-                    if ui
-                        .button(format!(
-                            "{}  (Ctrl+M)",
-                            self.i18n.menu("menu.title.file.manage.overlays")
-                        ))
-                        .clicked()
-                    {
-                        ui.close_menu();
-                        self.manage_overlays = Some(ManageOverlaysState::new(
-                            self.paths.overlays_dir.clone(),
-                            self.paths.thumbs_cache_dir.clone(),
-                        ));
-                    }
-                    if ui.button("Batch Token Factory...  (Ctrl+Shift+B)").clicked() {
-                        ui.close_menu();
-                        self.open_batch_factory();
-                    }
-                    if ui.button("Procedural Frame Studio...  (Ctrl+Shift+F)").clicked() {
-                        ui.close_menu();
-                        self.open_frame_studio();
-                    }
-                    if ui.button("Print Token Sheet / Standees...  (Ctrl+Shift+P)").clicked() {
-                        ui.close_menu();
-                        self.open_print_sheet();
-                    }
-                    if ui.button("Animated Token Studio...  (Ctrl+Shift+A)").clicked() {
-                        ui.close_menu();
-                        self.open_anim_studio();
-                    }
-                    ui.separator();
-                    if ui
-                        .add_enabled(
-                            !self.dialog_in_flight,
-                            egui::Button::new(format!(
-                                "{}  (Ctrl+S)",
-                                self.i18n.menu("menu.title.file.save.as")
-                            )),
-                        )
-                        .clicked()
-                    {
-                        ui.close_menu();
-                        self.save_token_dialog(ctx);
-                    }
-                    if ui
-                        .add_enabled(
-                            !self.dialog_in_flight,
-                            egui::Button::new("Export Foundry Dynamic Ring..."),
-                        )
-                        .clicked()
-                    {
-                        ui.close_menu();
-                        self.open_foundry_ring_save_async(ctx);
-                    }
-                    ui.separator();
-                    if ui.button(self.i18n.menu("menu.title.file.exit")).clicked() {
-                        ui.close_menu();
-                        ctx.send_viewport_cmd(ViewportCommand::Close);
-                    }
-                });
+        // ROW 1: 30px Chrome Bar (Native Menus + Blender Workspace Tabs + Simple/Pro + Export)
+        egui::TopBottomPanel::top("chrome_bar")
+            .exact_height(30.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::BG_CHROME)
+                    .inner_margin(egui::Margin::symmetric(8, 0)),
+            )
+            .show(ctx, |ui| {
+                egui::menu::bar(ui, |ui| {
+                    ui.set_min_height(30.0);
+                    ui.spacing_mut().item_spacing.x = 4.0;
 
-                ui.menu_button(self.i18n.menu("menu.title.edit"), |ui| {
-                    if ui
-                        .add_enabled(self.can_undo(), egui::Button::new("Undo  (Ctrl+Z)"))
+                    // Brand emblem button on far left of Chrome Bar (click opens About)
+                    let (brand_rect, brand_resp) =
+                        ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::click());
+                    if brand_resp.hovered() {
+                        ui.painter().rect_filled(
+                            brand_rect,
+                            theme::RADIUS,
+                            theme::BG_CONTROL_HOVER,
+                        );
+                    }
+                    let brand_img = self.icons.brand_image(ctx, 18.0);
+                    brand_img.paint_at(ui, Rect::from_center_size(brand_rect.center(), Vec2::splat(18.0)));
+                    if brand_resp
+                        .on_hover_text(format!("TokenTool v{}", env!("CARGO_PKG_VERSION")))
                         .clicked()
                     {
-                        ui.close_menu();
-                        self.undo(ctx);
+                        self.show_credits = true;
                     }
-                    if ui
-                        .add_enabled(self.can_redo(), egui::Button::new("Redo  (Ctrl+Y)"))
-                        .clicked()
-                    {
-                        ui.close_menu();
-                        self.redo(ctx);
-                    }
-                    ui.separator();
-                    if ui
-                        .add_enabled(
-                            !self.capture_in_flight,
-                            egui::Button::new(format!(
-                                "{}  (Ctrl+R)",
-                                self.i18n.menu("menu.title.edit.capture.screen")
-                            )),
-                        )
-                        .clicked()
-                    {
-                        ui.close_menu();
-                        self.start_screen_capture_async(ctx);
-                    }
-                    ui.separator();
-                    if ui
-                        .button(format!(
-                            "{}  (Ctrl+C)",
-                            self.i18n.menu("menu.title.edit.copy.image")
-                        ))
-                        .clicked()
-                    {
-                        ui.close_menu();
-                        self.copy_token_to_clipboard(ctx);
-                    }
-                    if ui
-                        .button(format!(
-                            "{}  (Ctrl+V)",
-                            self.i18n.menu("menu.title.edit.paste.image")
-                        ))
-                        .clicked()
-                    {
-                        ui.close_menu();
-                        self.paste_from_clipboard(ctx);
-                    }
-                });
+                    ui.add_space(2.0);
 
-                ui.menu_button(self.i18n.menu("menu.title.help"), |ui| {
-                    ui.menu_button("Language", |ui| {
-                        for &(code, label) in SUPPORTED_LOCALES {
-                            let selected = self.config.locale == code;
-                            if ui.selectable_label(selected, label).clicked() {
+                    ui.menu_button(
+                        RichText::new(self.i18n.menu("menu.title.file"))
+                            .size(11.5)
+                            .color(theme::TEXT),
+                        |ui| {
+                            if ui
+                                .add_enabled(
+                                    !self.dialog_in_flight,
+                                    egui::Button::new(self.i18n.t("Open Portrait Image...")),
+                                )
+                                .clicked()
+                            {
                                 ui.close_menu();
-                                self.switch_locale_async(ctx, code);
+                                self.open_portrait_dialog_async(ctx);
+                            }
+                            if ui
+                                .add_enabled(
+                                    !self.dialog_in_flight,
+                                    egui::Button::new(self.i18n.t("Open Background Image...")),
+                                )
+                                .clicked()
+                            {
+                                ui.close_menu();
+                                self.open_background_dialog_async(ctx);
+                            }
+                            if ui
+                                .add_enabled(
+                                    !self.dialog_in_flight,
+                                    egui::Button::new(format!(
+                                        "{}  (Ctrl+O)",
+                                        self.i18n.menu("menu.title.file.open.pdf")
+                                    )),
+                                )
+                                .clicked()
+                            {
+                                ui.close_menu();
+                                self.open_pdf_dialog_async(ctx);
+                            }
+                            ui.separator();
+                            if ui
+                                .button(format!(
+                                    "{}  (Ctrl+M)",
+                                    self.i18n.menu("menu.title.file.manage.overlays")
+                                ))
+                                .clicked()
+                            {
+                                ui.close_menu();
+                                self.open_manage_overlays();
+                            }
+                            if ui
+                                .button(self.i18n.t("Procedural Frame Studio  (Ctrl+Shift+F)"))
+                                .clicked()
+                            {
+                                ui.close_menu();
+                                self.open_frame_studio();
+                            }
+                            if ui
+                                .button(self.i18n.t("Batch Token Factory  (Ctrl+Shift+B)"))
+                                .clicked()
+                            {
+                                ui.close_menu();
+                                self.open_batch_factory();
+                            }
+                            if ui
+                                .button(self.i18n.t("Print Sheet & Standees  (Ctrl+Shift+P)"))
+                                .clicked()
+                            {
+                                ui.close_menu();
+                                self.open_print_sheet();
+                            }
+                            if ui
+                                .button(self.i18n.t("Animated Token Studio  (Ctrl+Shift+A)"))
+                                .clicked()
+                            {
+                                ui.close_menu();
+                                self.open_anim_studio();
+                            }
+                            ui.separator();
+                            if ui
+                                .add_enabled(
+                                    !self.dialog_in_flight,
+                                    egui::Button::new(format!(
+                                        "{}  (Ctrl+S)",
+                                        self.i18n.menu("menu.title.file.save.as")
+                                    )),
+                                )
+                                .clicked()
+                            {
+                                ui.close_menu();
+                                self.save_token_dialog(ctx);
+                            }
+                            if ui.button(self.i18n.t("Export & VTT Hub...  (Ctrl+E)")).clicked() {
+                                ui.close_menu();
+                                self.show_export_hub = true;
+                            }
+                            if ui
+                                .add_enabled(
+                                    !self.dialog_in_flight,
+                                    egui::Button::new(
+                                        self.i18n.t("Export Foundry Dynamic Ring..."),
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                ui.close_menu();
+                                self.open_foundry_ring_save_async(ctx);
+                            }
+                            #[cfg(not(target_arch = "wasm32"))]
+                            {
+                                ui.separator();
+                                if ui.button(self.i18n.menu("menu.title.file.exit")).clicked() {
+                                    ui.close_menu();
+                                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                                }
+                            }
+                        },
+                    );
+
+                    ui.menu_button(
+                        RichText::new(self.i18n.menu("menu.title.edit"))
+                            .size(11.5)
+                            .color(theme::TEXT),
+                        |ui| {
+                            if ui
+                                .add_enabled(
+                                    self.can_undo(),
+                                    egui::Button::new(self.i18n.t("Undo  (Ctrl+Z)")),
+                                )
+                                .clicked()
+                            {
+                                ui.close_menu();
+                                self.undo(ctx);
+                            }
+                            if ui
+                                .add_enabled(
+                                    self.can_redo(),
+                                    egui::Button::new(self.i18n.t("Redo  (Ctrl+Y)")),
+                                )
+                                .clicked()
+                            {
+                                ui.close_menu();
+                                self.redo(ctx);
+                            }
+                            ui.separator();
+                            if ui
+                                .add_enabled(
+                                    !self.capture_in_flight,
+                                    egui::Button::new(format!(
+                                        "{}  ({})",
+                                        self.i18n.menu("menu.title.edit.capture.screen"),
+                                        if crate::platform_rt::is_web() {
+                                            "Ctrl+Shift+X"
+                                        } else {
+                                            "Ctrl+R"
+                                        }
+                                    )),
+                                )
+                                .clicked()
+                            {
+                                ui.close_menu();
+                                self.start_screen_capture_async(ctx);
+                            }
+                            ui.separator();
+                            if ui
+                                .button(format!(
+                                    "{}  (Ctrl+C)",
+                                    self.i18n.menu("menu.title.edit.copy.image")
+                                ))
+                                .clicked()
+                            {
+                                ui.close_menu();
+                                self.copy_token_to_clipboard(ctx);
+                            }
+                            if ui
+                                .button(format!(
+                                    "{}  (Ctrl+V)",
+                                    self.i18n.menu("menu.title.edit.paste.image")
+                                ))
+                                .clicked()
+                            {
+                                ui.close_menu();
+                                self.paste_from_clipboard(ctx);
+                            }
+                        },
+                    );
+
+                    ui.menu_button(
+                        RichText::new(self.i18n.t("View")).size(11.5).color(theme::TEXT),
+                        |ui| {
+                            if ui.button(self.i18n.t("Zoom In Viewport (Ctrl++)")).clicked() {
+                                self.step_view_zoom(1.25);
+                                ui.close_menu();
+                            }
+                            if ui.button(self.i18n.t("Zoom Out Viewport (Ctrl+-)")).clicked() {
+                                self.step_view_zoom(1.0 / 1.25);
+                                ui.close_menu();
+                            }
+                            if ui
+                                .button(self.i18n.t("Auto-fit frame comfortably to screen (Ctrl+0)"))
+                                .clicked()
+                            {
+                                self.view_zoom_auto = true;
+                                ui.close_menu();
+                            }
+                            if ui
+                                .button(self.i18n.t("Actual output pixels 100% (Ctrl+1)"))
+                                .clicked()
+                            {
+                                self.set_manual_view_zoom(1.0);
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            ui.checkbox(
+                                &mut self.config.show_rulers,
+                                self.i18n.t("Show Canvas Rulers"),
+                            );
+                            ui.checkbox(
+                                &mut self.config.show_map_preview,
+                                self.i18n.t("Battle Map Scale Preview"),
+                            );
+                            ui.checkbox(
+                                &mut self.config.show_simple_notice,
+                                self.i18n.t("Show Simple Mode Notice Bar"),
+                            );
+                            ui.separator();
+                            if ui.button(self.i18n.t("Switch to Simple Mode")).clicked() {
+                                self.config.ui_mode = UiExperienceMode::Simple;
+                                self.active_tool = CanvasTool::Move;
+                                ui.close_menu();
+                            }
+                            if ui.button(self.i18n.t("Switch to Pro Mode")).clicked() {
+                                self.config.ui_mode = UiExperienceMode::Pro;
+                                ui.close_menu();
+                            }
+                        },
+                    );
+
+                    ui.menu_button(
+                        RichText::new(self.i18n.menu("menu.title.help"))
+                            .size(11.5)
+                            .color(theme::TEXT),
+                        |ui| {
+                            let lang_label = self.i18n.t("Language").to_string();
+                            ui.menu_button(lang_label, |ui| {
+                                for &(code, label) in SUPPORTED_LOCALES {
+                                    let selected = self.i18n.locale() == code;
+                                    if ui.selectable_label(selected, label).clicked() {
+                                        ui.close_menu();
+                                        self.switch_locale_async(ctx, code);
+                                    }
+                                }
+                            });
+                            if ui.button(self.i18n.menu("menu.title.help.reset")).clicked() {
+                                ui.close_menu();
+                                self.show_reset_confirm = true;
+                            }
+                            ui.separator();
+                            if ui.button(self.i18n.menu("menu.title.help.about")).clicked() {
+                                ui.close_menu();
+                                self.show_credits = true;
+                            }
+                        },
+                    );
+
+                    widgets::toolbar_separator(ui);
+
+                    // Blender-style top workspace tabs
+                    for &mode in WorkspaceMode::ALL {
+                        let active = self.workspace == mode;
+                        let font = FontId::proportional(11.5);
+                        let label = self.i18n.t(mode.label());
+                        let galley = ui
+                            .painter()
+                            .layout_no_wrap(label.to_string(), font.clone(), theme::TEXT);
+                        let (rect, resp) = ui.allocate_exact_size(
+                            Vec2::new(galley.size().x + 18.0, 30.0),
+                            Sense::click(),
+                        );
+                        let fill = if active {
+                            theme::BG_TOOLBAR
+                        } else if resp.hovered() {
+                            Color32::from_rgb(0x16, 0x16, 0x16)
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        ui.painter().rect_filled(rect, 0.0, fill);
+                        if active {
+                            ui.painter().rect_filled(
+                                Rect::from_min_max(
+                                    rect.left_top(),
+                                    Pos2::new(rect.right(), rect.top() + 2.0),
+                                ),
+                                0.0,
+                                theme::ACCENT,
+                            );
+                        }
+                        let fg = if active {
+                            theme::ICON_ACTIVE
+                        } else if resp.hovered() {
+                            theme::TEXT_STRONG
+                        } else {
+                            theme::TEXT_DIM
+                        };
+                        ui.painter()
+                            .text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
+                        if resp.clicked() {
+                            self.open_workspace(mode);
+                        }
+                    }
+
+                    // Right cluster: Export... | Simple/Pro switch | transient status toast
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+
+                        if widgets::icon_text_button(
+                            ui,
+                            &mut self.icons,
+                            AppIcon::Save,
+                            self.i18n.t("Export..."),
+                            self.show_export_hub,
+                            true,
+                            true,
+                        )
+                        .on_hover_text(self.i18n.t("Open VTT Export Hub & Save Options (Ctrl+E)"))
+                        .clicked()
+                        {
+                            self.show_export_hub = !self.show_export_hub;
+                        }
+
+                        // Simple | Pro segmented mode toggle
+                        egui::Frame::NONE
+                            .fill(theme::BG_INPUT)
+                            .stroke(Stroke::new(1.0_f32, theme::DIVIDER))
+                            .corner_radius(theme::RADIUS)
+                            .inner_margin(egui::Margin::same(1))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 1.0;
+                                    let is_pro = self.config.ui_mode == UiExperienceMode::Pro;
+                                    if widgets::segmented_item(
+                                        ui,
+                                        self.i18n.t("Pro"),
+                                        is_pro,
+                                        36.0,
+                                    )
+                                    .on_hover_text(self.i18n.t(
+                                        "Pro Mode: AI Cutout, 3D Pop-Out brushes, grading, badges & swarm",
+                                    ))
+                                    .clicked()
+                                    {
+                                        self.config.ui_mode = UiExperienceMode::Pro;
+                                    }
+                                    if widgets::segmented_item(
+                                        ui,
+                                        self.i18n.t("Simple"),
+                                        !is_pro,
+                                        54.0,
+                                    )
+                                    .on_hover_text(
+                                        self.i18n.t("Simple Mode: Clean beginner workspace"),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.config.ui_mode = UiExperienceMode::Simple;
+                                        if self.workspace == WorkspaceMode::Create {
+                                            self.active_tool = CanvasTool::Move;
+                                        }
+                                    }
+                                });
+                            });
+
+                        if let Some((ref msg, until)) = self.status_msg {
+                            if Instant::now() < until {
+                                ui.label(
+                                    RichText::new(msg)
+                                        .size(10.5)
+                                        .color(theme::status_color(msg)),
+                                );
+                            } else {
+                                self.status_msg = None;
                             }
                         }
                     });
-                    if ui.button(self.i18n.menu("menu.title.help.reset")).clicked() {
-                        ui.close_menu();
-                        self.show_reset_confirm = true;
-                    }
-                    ui.separator();
-                    if ui.button(self.i18n.menu("menu.title.help.about")).clicked() {
-                        ui.close_menu();
-                        self.show_credits = true;
-                    }
                 });
-
-                // Subtle right-aligned status toast
-                if let Some((ref msg, until)) = self.status_msg {
-                    if std::time::Instant::now() < until {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(RichText::new(msg).small().color(egui::Color32::LIGHT_GREEN));
-                        });
-                    } else {
-                        self.status_msg = None;
-                    }
-                }
             });
-        });
 
-        // Right Studio Sidebar
-        egui::SidePanel::right("studio_sidebar")
-            .default_width(255.0)
-            .min_width(230.0)
-            .max_width(350.0)
-            .resizable(true)
+        // ROW 2: 32px Context Bar (dynamic per active workspace)
+        egui::TopBottomPanel::top("context_toolbar")
+            .exact_height(32.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::BG_TOOLBAR)
+                    .stroke(Stroke::new(1.0_f32, theme::DIVIDER))
+                    .inner_margin(egui::Margin::symmetric(8, 3)),
+            )
             .show(ctx, |ui| {
-                sidebar::draw_right_sidebar(self, ui);
+                draw_context_toolbar(self, ctx, ui);
             });
 
-        // Left / Center Composite Token Canvas
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.inner_margin(4.0))
-            .show(ctx, |ui| {
-                canvas::draw_composite_canvas(self, ui);
-            });
-
-        // Single-context in-app windows: Manage Overlays, PDF Viewer, Batch Token Factory
-        if let Some(mut mgr) = self.manage_overlays.take() {
-            let closed = mgr.show(ctx, &self.overlay_thumbs);
-            if closed {
-                if mgr.modified {
-                    self.refresh_overlay_tree(ctx);
-                }
-            } else {
-                self.manage_overlays = Some(mgr);
-            }
-        }
-
-        if let Some(mut pdf) = self.pdf_viewer.take() {
-            let (closed, actions) = pdf.show(ctx);
-            for act in actions {
-                match act {
-                    PdfViewerAction::SetPortrait(img, name) => {
-                        self.active_layer = ActiveLayer::Portrait;
-                        self.set_portrait(ctx, img, Some(&name));
-                    }
-                    PdfViewerAction::SetBackground(img) => {
-                        self.active_layer = ActiveLayer::Background;
-                        self.set_background(ctx, img);
-                    }
-                    PdfViewerAction::SendToBatch(items) => {
-                        let fw = self.config.composition.overlay_width;
-                        let fh = self.config.composition.overlay_height;
-                        self.open_batch_factory();
-                        if let Some(ref mut bf) = self.batch_factory {
-                            bf.push_images(items, fw, fh);
+        // CONDITIONAL ROW 3: 25px Flush Simple Mode Notice Strip
+        if self.workspace == WorkspaceMode::Create
+            && self.config.ui_mode == UiExperienceMode::Simple
+            && self.config.show_simple_notice
+        {
+            egui::TopBottomPanel::top("simple_mode_notice")
+                .exact_height(25.0)
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    if let Some(act) =
+                        widgets::simple_mode_notice_bar(ui, &mut self.icons, &self.i18n)
+                    {
+                        match act {
+                            SimpleNoticeAction::SwitchToPro => {
+                                self.config.ui_mode = UiExperienceMode::Pro;
+                                let msg = self.i18n.t("Switched to Pro Mode").to_string();
+                                self.set_status(ctx, msg);
+                            }
+                            SimpleNoticeAction::Dismiss => {
+                                self.config.show_simple_notice = false;
+                            }
                         }
                     }
+                });
+        }
+
+        // MAIN WORKSPACE BODY (Zero overlapping floating studio windows!)
+        match self.workspace {
+            WorkspaceMode::Create => {
+                egui::SidePanel::left("frame_library_panel")
+                    .default_width(254.0)
+                    .min_width(220.0)
+                    .max_width(340.0)
+                    .resizable(true)
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(theme::BG_PANEL)
+                            .stroke(Stroke::new(1.0_f32, theme::DIVIDER)),
+                    )
+                    .show(ctx, |ui| {
+                        frame_panel::draw_frame_library_panel(self, ui);
+                    });
+
+                egui::SidePanel::right("create_inspector_panel")
+                    .default_width(298.0)
+                    .min_width(268.0)
+                    .max_width(370.0)
+                    .resizable(true)
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(theme::BG_PANEL)
+                            .stroke(Stroke::new(1.0_f32, theme::DIVIDER)),
+                    )
+                    .show(ctx, |ui| {
+                        sidebar::draw_create_inspector(self, ui);
+                    });
+
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.fill(theme::BG_VIEWPORT))
+                    .show(ctx, |ui| {
+                        canvas::draw_composite_canvas(self, ui);
+                    });
+            }
+            WorkspaceMode::CutoutFx => {
+                egui::SidePanel::right("cutout_fx_inspector")
+                    .default_width(310.0)
+                    .min_width(276.0)
+                    .max_width(380.0)
+                    .resizable(true)
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(theme::BG_PANEL)
+                            .stroke(Stroke::new(1.0_f32, theme::DIVIDER)),
+                    )
+                    .show(ctx, |ui| {
+                        sidebar::draw_cutout_fx_inspector(self, ui);
+                    });
+
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.fill(theme::BG_VIEWPORT))
+                    .show(ctx, |ui| {
+                        canvas::draw_composite_canvas(self, ui);
+                    });
+            }
+            WorkspaceMode::Frames => {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.fill(theme::BG_VIEWPORT))
+                    .show(ctx, |ui| match self.frames_subtab {
+                        FramesSubTab::Browse => {
+                            frame_panel::draw_full_frame_gallery(self, ui);
+                        }
+                        FramesSubTab::Studio => {
+                            let chk = self.ensure_checker_texture(ctx);
+                            let custom_dir = self.paths.custom_overlays_dir();
+                            if let Some(mut fs) = self.frame_studio.take() {
+                                let act = fs.show_embedded(
+                                    ui,
+                                    &mut self.icons,
+                                    &self.i18n,
+                                    &custom_dir,
+                                    Some(&chk),
+                                    &self.config.composition,
+                                    self.portrait_image.as_ref(),
+                                    self.background_image.as_ref(),
+                                    Some(&self.portrait_masks),
+                                );
+                                self.frame_studio = Some(fs);
+                                if let Some(act) = act {
+                                    match act {
+                                        FrameStudioAction::ApplyOverlay(ov) => {
+                                            self.apply_procedural_overlay(ctx, ov, None);
+                                        }
+                                        FrameStudioAction::SavedOverlay { path, overlay } => {
+                                            self.apply_procedural_overlay(ctx, overlay, Some(path));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        FramesSubTab::Manage => {
+                            if let Some(mut mgr) = self.manage_overlays.take() {
+                                let res = mgr.show_embedded(
+                                    ui,
+                                    &mut self.icons,
+                                    &self.i18n,
+                                    &self.overlay_thumbs,
+                                    &self.overlay_tree,
+                                    &self.in_memory_overlays,
+                                );
+                                let modified = mgr.modified;
+                                mgr.modified = false;
+                                self.manage_overlays = Some(mgr);
+                                for (name, ov) in res.web_imported {
+                                    let p = self.register_in_memory_overlay(ctx, "Custom", &name, ov);
+                                    self.select_overlay_path(ctx, &p);
+                                }
+                                #[cfg(target_arch = "wasm32")]
+                                {
+                                    if !res.web_deleted.is_empty() {
+                                        self.remove_web_overlays(&res.web_deleted);
+                                    }
+                                    if res.web_restore_defaults {
+                                        self.init_web_overlays(ctx);
+                                    }
+                                }
+                                if modified {
+                                    self.refresh_overlay_tree(ctx);
+                                }
+                            }
+                        }
+                    });
+            }
+            WorkspaceMode::BatchPdf => {
+                // Optional Left Collapsible PDF Rulebook Drawer
+                if self.config.batch_pdf_drawer_open {
+                    egui::SidePanel::left("pdf_extractor_drawer")
+                        .default_width(296.0)
+                        .min_width(250.0)
+                        .max_width(420.0)
+                        .resizable(true)
+                        .frame(
+                            egui::Frame::NONE
+                                .fill(theme::BG_PANEL)
+                                .stroke(Stroke::new(1.0_f32, theme::DIVIDER)),
+                        )
+                        .show(ctx, |ui| {
+                            if let Some(mut pdf) = self.pdf_viewer.take() {
+                                let actions = pdf.show_embedded(ui, &mut self.icons, &self.i18n);
+                                self.config.pdf.save_format = pdf.save_format;
+                                self.config.pdf.min_export_dimension = pdf.min_dimension;
+                                self.config.pdf.last_export_dir = pdf.last_export_dir.clone();
+                                self.pdf_viewer = Some(pdf);
+                                for act in actions {
+                                    match act {
+                                        PdfViewerAction::SetPortrait(img, name) => {
+                                            self.active_layer = ActiveLayer::Portrait;
+                                            self.set_portrait(ctx, img, Some(&name));
+                                            self.workspace = WorkspaceMode::Create;
+                                        }
+                                        PdfViewerAction::SetBackground(img) => {
+                                            self.active_layer = ActiveLayer::Background;
+                                            self.set_background(ctx, img);
+                                            self.workspace = WorkspaceMode::Create;
+                                        }
+                                        PdfViewerAction::SendToBatch(items) => {
+                                            let fw = self.config.composition.overlay_width;
+                                            let fh = self.config.composition.overlay_height;
+                                            if let Some(ref mut bf) = self.batch_factory {
+                                                bf.push_images(items, fw, fh);
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                draw_empty_pdf_drawer(self, ctx, ui);
+                            }
+                        });
+                }
+
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.fill(theme::BG_VIEWPORT))
+                    .show(ctx, |ui| {
+                        if let Some(mut bf) = self.batch_factory.take() {
+                            let actions = bf.show_embedded(
+                                ui,
+                                &mut self.icons,
+                                &self.i18n,
+                                &self.config.composition,
+                                self.current_overlay.as_ref(),
+                                self.background_image.as_ref(),
+                                &self.config.style_presets,
+                            );
+                            self.batch_factory = Some(bf);
+                            for act in actions {
+                                match act {
+                                    BatchFactoryAction::EditInCreate {
+                                        id,
+                                        name,
+                                        portrait,
+                                        transform,
+                                        masks,
+                                    } => {
+                                        self.start_editing_batch_item(
+                                            ctx, id, name, portrait, transform, masks,
+                                        );
+                                    }
+                                    BatchFactoryAction::ApplyStylePreset(preset) => {
+                                        self.apply_style_preset(ctx, &preset);
+                                    }
+                                    BatchFactoryAction::SetOverlayTint(rgba) => {
+                                        self.push_undo_snapshot();
+                                        self.config.composition.overlay_tint.tint_color = rgba;
+                                        self.overlay_tint_dirty = true;
+                                        self.preview_dirty = true;
+                                    }
+                                    BatchFactoryAction::SendToPrint(items) => {
+                                        self.send_batch_to_print(ctx, items);
+                                    }
+                                    BatchFactoryAction::OpenPdfPath(path) => {
+                                        self.open_pdf_file(ctx, &path);
+                                    }
+                                    BatchFactoryAction::OpenPdfBytes(name, bytes) => {
+                                        self.open_pdf_bytes(ctx, &name, &bytes);
+                                    }
+                                }
+                            }
+                        }
+                    });
+            }
+            WorkspaceMode::Print => {
+                let mut add_current = false;
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.fill(theme::BG_VIEWPORT))
+                    .show(ctx, |ui| {
+                        if let Some(mut ps) = self.print_sheet.take() {
+                            let has_tok = self.portrait_image.is_some() || self.current_overlay.is_some();
+                            add_current = ps.show_embedded(
+                                ui,
+                                &mut self.icons,
+                                &self.i18n,
+                                has_tok,
+                            );
+                            self.print_sheet = Some(ps);
+                        }
+                    });
+                if add_current {
+                    let full_res = self.render_export_token();
+                    let name = self.config.save_options.token_name.clone();
+                    if let Some(ref mut ps) = self.print_sheet {
+                        ps.add_token(name, full_res, 1);
+                    }
                 }
             }
-            if closed {
-                self.config.pdf.save_format = pdf.save_format;
-                self.config.pdf.min_export_dimension = pdf.min_dimension;
-                self.config.pdf.last_export_dir = pdf.last_export_dir;
-            } else {
-                self.pdf_viewer = Some(pdf);
+            WorkspaceMode::Animate => {
+                let chk = self.ensure_checker_texture(ctx);
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.fill(theme::BG_VIEWPORT))
+                    .show(ctx, |ui| {
+                        if let Some(mut anim) = self.anim_studio.take() {
+                            anim.show_embedded(
+                                ui,
+                                &mut self.icons,
+                                &self.i18n,
+                                &self.config.composition,
+                                self.current_overlay.as_ref(),
+                                self.background_image.as_ref(),
+                                self.portrait_image.as_ref(),
+                                Some(&self.portrait_masks),
+                                &self.config.save_options.token_name,
+                                Some(&chk),
+                            );
+                            self.anim_studio = Some(anim);
+                        }
+                    });
             }
         }
 
-        if let Some(mut bf) = self.batch_factory.take() {
-            let closed = bf.show(
-                ctx,
-                &self.config.composition,
-                self.current_overlay.as_ref(),
-                self.background_image.as_ref(),
-            );
-            if !closed {
-                self.batch_factory = Some(bf);
-            }
-        }
+        // Slide-Over Export Hub Drawer overlaid cleanly on the right without crushing the canvas!
+        if self.show_export_hub {
+            let screen = ctx.screen_rect();
+            let top_y = 64.0
+                + if self.workspace == WorkspaceMode::Create
+                    && self.config.ui_mode == UiExperienceMode::Simple
+                    && self.config.show_simple_notice
+                {
+                    25.0
+                } else {
+                    0.0
+                };
+            let drawer_w = 356.0_f32.min((screen.width() - 24.0).max(260.0));
+            let drawer_h = (screen.height() - top_y).max(200.0);
+            let scrim_w = (screen.width() - drawer_w).max(0.0);
 
-        if let Some(mut fs) = self.frame_studio.take() {
-            let chk = self.ensure_checker_texture(ctx);
-            let custom_dir = self.paths.custom_overlays_dir();
-            let act = fs.show(ctx, &custom_dir, Some(&chk));
-            if let Some(act) = act {
-                match act {
-                    FrameStudioAction::ApplyOverlay(ov) => {
-                        self.apply_procedural_overlay(ctx, ov, None);
-                    }
-                    FrameStudioAction::SavedOverlay { path, overlay } => {
-                        self.apply_procedural_overlay(ctx, overlay, Some(path));
-                    }
-                }
+            // Clickable subtle scrim on the left side closes the drawer cleanly
+            if scrim_w > 0.0 {
+                egui::Area::new(egui::Id::new("export_hub_scrim"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(Pos2::new(screen.left(), top_y))
+                    .show(ctx, |ui| {
+                        let (scrim_rect, scrim_resp) =
+                            ui.allocate_exact_size(Vec2::new(scrim_w, drawer_h), Sense::click());
+                        ui.painter()
+                            .rect_filled(scrim_rect, 0.0, Color32::from_black_alpha(90));
+                        if scrim_resp.clicked() {
+                            self.show_export_hub = false;
+                        }
+                    });
             }
-            if fs.open {
-                self.frame_studio = Some(fs);
-            }
-        }
 
-        if let Some(mut ps) = self.print_sheet.take() {
-            let cur_img = self.preview_image.as_ref();
-            let still_open = ps.show(ctx, &self.config.save_options.token_name, cur_img);
-            if still_open {
-                self.print_sheet = Some(ps);
-            }
-        }
-
-        if let Some(mut anim) = self.anim_studio.take() {
-            let chk = self.ensure_checker_texture(ctx);
-            let still_open = anim.show(
-                ctx,
-                &self.config.composition,
-                self.current_overlay.as_ref(),
-                self.background_image.as_ref(),
-                self.portrait_image.as_ref(),
-                Some(&self.portrait_masks),
-                &self.config.save_options.token_name,
-                Some(&chk),
-            );
-            if still_open {
-                self.anim_studio = Some(anim);
-            }
+            egui::Area::new(egui::Id::new("export_hub_overlay"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(Pos2::new(screen.right() - drawer_w, top_y))
+                .show(ctx, |ui| {
+                    egui::Frame::NONE
+                        .fill(theme::BG_PANEL)
+                        .stroke(Stroke::new(1.0_f32, theme::STROKE))
+                        .shadow(egui::Shadow {
+                            offset: [-6, 0],
+                            blur: 18,
+                            spread: 0,
+                            color: Color32::from_black_alpha(140),
+                        })
+                        .show(ui, |ui| {
+                            ui.set_min_size(Vec2::new(drawer_w, drawer_h));
+                            ui.set_max_size(Vec2::new(drawer_w, drawer_h));
+                            export_hub::draw_export_hub(self, ctx, ui);
+                        });
+                });
         }
 
         // Modals: Credits & Reset Confirmation
         if self.show_credits {
-            egui::Window::new(self.i18n.get("Credits.stage.title"))
+            let i18n = self.i18n.clone();
+            egui::Window::new(i18n.get("Credits.stage.title"))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.label(RichText::new("Credits").strong().size(18.0));
+                    ui.horizontal(|ui| {
+                        let logo = self.icons.brand_image(ctx, 56.0);
+                        ui.add(logo);
+                        ui.add_space(8.0);
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new("TokenTool")
+                                    .strong()
+                                    .size(18.0)
+                                    .color(theme::TEXT_STRONG),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} {} — {}",
+                                    if i18n.is_pt_br() { "Versão" } else { "Version" },
+                                    env!("CARGO_PKG_VERSION"),
+                                    if crate::platform_rt::is_web() {
+                                        "WebAssembly Edition"
+                                    } else {
+                                        "Desktop Rust Edition"
+                                    }
+                                ))
+                                .size(11.5)
+                                .color(theme::ACCENT_HOVER),
+                            );
+                            ui.label(
+                                RichText::new(if i18n.is_pt_br() {
+                                    "Estúdio VTT nativo + navegador (100% local)"
+                                } else {
+                                    "Fast native + browser VTT Token Studio (100% local)"
+                                })
+                                .size(11.0)
+                                .color(theme::TEXT_DIM),
+                            );
+                        });
+                    });
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(i18n.t("Credits"))
+                            .strong()
+                            .size(13.5)
+                            .color(theme::TEXT_STRONG),
+                    );
                     ui.label("Trevor Croft - Original Design");
                     ui.label("Lee Foster aka JamzTheMan - JavaFX Design & Code");
-                    ui.label("Rust Reconstruction - Native egui + Pure-Rust Core");
+                    ui.label("TokenTool-RS Contributors - Rust Reconstruction & WebAssembly Studio");
                     ui.add_space(6.0);
-                    ui.label(RichText::new("Contributors").strong().size(18.0));
+                    ui.label(
+                        RichText::new(i18n.t("Contributors"))
+                            .strong()
+                            .size(13.5)
+                            .color(theme::TEXT_STRONG),
+                    );
                     ui.label("Bill Hart aka Dorpond - QA & Overlay Art");
                     ui.label("Erin McClellan - Overlay Art");
                     ui.label("Adrian Walton - Overlay Art");
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(format!("Version {} (Rust)", env!("CARGO_PKG_VERSION")))
-                            .strong(),
-                    );
-                    if ui.link("www.rptools.net").clicked() {
-                        tokentool_platform::open_url(RPTOOLS_URL);
-                    }
                     ui.add_space(6.0);
-                    if ui.button("Close").clicked() {
-                        self.show_credits = false;
-                    }
+                    ui.label(
+                        RichText::new(
+                            "License: MIT · UI Icons: Adobe Spectrum Workflow Icons (Apache 2.0)",
+                        )
+                        .small()
+                        .color(theme::TEXT_DIM),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.link("www.rptools.net").clicked() {
+                            tokentool_platform::open_url(RPTOOLS_URL);
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if widgets::desktop_button(ui, i18n.t("Close"), false).clicked() {
+                                self.show_credits = false;
+                            }
+                        });
+                    });
                 });
         }
 
         if self.show_reset_confirm {
-            egui::Window::new("Reset Settings?")
+            let i18n = self.i18n.clone();
+            egui::Window::new(i18n.t("Reset Settings?"))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.label(
-                        "This will reset all saved UI settings back to default, are you sure?",
-                    );
+                    ui.label(i18n.t(
+                        "This will reset all saved UI settings back to default. Continue?",
+                    ));
+                    ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.button("OK").clicked() {
+                        if widgets::primary_button(ui, i18n.t("Reset Defaults")).clicked() {
                             self.reset_all_settings(ctx);
                             self.show_reset_confirm = false;
                         }
-                        if ui.button("Cancel").clicked() {
+                        if widgets::desktop_button(ui, i18n.t("Cancel"), false).clicked() {
                             self.show_reset_confirm = false;
                         }
                     });
                 });
         }
 
-        // Track window geometry for persistence
-        if let Some(rect) = ctx.input(|i| i.viewport().outer_rect) {
-            if rect.width() > 100.0 && rect.height() > 100.0 {
+        // Track window inner size + outer position for accurate persistence (prevents +16x39px growth!).
+        let (inner_opt, outer_opt) = ctx.input(|i| (i.viewport().inner_rect, i.viewport().outer_rect));
+        if let Some(inner) = inner_opt {
+            if inner.width() > 100.0 && inner.height() > 100.0 {
+                let pos = outer_opt.map(|r| r.min).unwrap_or(inner.min);
                 self.config.window_main = WindowGeometry {
-                    x: rect.min.x,
-                    y: rect.min.y,
-                    width: rect.width(),
-                    height: rect.height(),
+                    x: pos.x,
+                    y: pos.y,
+                    width: inner.width(),
+                    height: inner.height(),
                 };
             }
         }
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        #[cfg(target_arch = "wasm32")]
+        self.save_web_storage(storage);
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = storage;
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -531,18 +1301,711 @@ impl eframe::App for TokenToolApp {
     }
 }
 
+fn draw_empty_pdf_drawer(app: &mut TokenToolApp, ctx: &egui::Context, ui: &mut egui::Ui) {
+    let i18n = app.i18n.clone();
+    widgets::panel_header(ui, i18n.t("PDF RULEBOOK EXTRACTOR"), |ui| {
+        if widgets::icon_button(
+            ui,
+            &mut app.icons,
+            AppIcon::Close,
+            20.0,
+            12.0,
+            false,
+            true,
+            i18n.t("Collapse PDF drawer"),
+        )
+        .clicked()
+        {
+            app.config.batch_pdf_drawer_open = false;
+        }
+    });
+    egui::Frame::NONE
+        .inner_margin(egui::Margin::same(16))
+        .show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(40.0);
+                let img = app.icons.image(ctx, AppIcon::Doc, 32.0, theme::TEXT_MUTED);
+                ui.add(img);
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new(i18n.t("No PDF Rulebook Open"))
+                        .size(12.5)
+                        .strong()
+                        .color(theme::TEXT_STRONG),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(i18n.t(
+                        "Open a bestiary, adventure, or character PDF to extract embedded artwork directly into the Batch queue.",
+                    ))
+                    .size(11.0)
+                    .color(theme::TEXT_DIM),
+                );
+                ui.add_space(12.0);
+                if widgets::icon_text_button(
+                    ui,
+                    &mut app.icons,
+                    AppIcon::Open,
+                    i18n.t("Open PDF File..."),
+                    false,
+                    true,
+                    !app.dialog_in_flight,
+                )
+                .clicked()
+                {
+                    app.open_pdf_dialog_async(ctx);
+                }
+            });
+        });
+}
+
+fn draw_context_toolbar(app: &mut TokenToolApp, ctx: &egui::Context, ui: &mut egui::Ui) {
+    let i18n = app.i18n.clone();
+    ui.horizontal_centered(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+
+        match app.workspace {
+            WorkspaceMode::Create | WorkspaceMode::CutoutFx => {
+                // Input group: Open, Paste, Snip
+                if widgets::icon_text_button(
+                    ui,
+                    &mut app.icons,
+                    AppIcon::Open,
+                    i18n.t("Open"),
+                    false,
+                    false,
+                    !app.dialog_in_flight,
+                )
+                .on_hover_text(i18n.t("Load Portrait or Background image from disk"))
+                .clicked()
+                {
+                    match app.active_layer {
+                        ActiveLayer::Portrait => app.open_portrait_dialog_async(ctx),
+                        ActiveLayer::Background => app.open_background_dialog_async(ctx),
+                    }
+                }
+                if widgets::icon_text_button(
+                    ui,
+                    &mut app.icons,
+                    AppIcon::Paste,
+                    i18n.t("Paste"),
+                    false,
+                    false,
+                    true,
+                )
+                .on_hover_text(i18n.t("Paste image or image URL from clipboard (Ctrl+V)"))
+                .clicked()
+                {
+                    app.paste_from_clipboard(ctx);
+                }
+                if widgets::icon_text_button(
+                    ui,
+                    &mut app.icons,
+                    AppIcon::Snip,
+                    i18n.t("Snip"),
+                    app.capture_in_flight,
+                    false,
+                    !app.capture_in_flight,
+                )
+                .on_hover_text(i18n.t(if crate::platform_rt::is_web() {
+                    "Capture tab, window, or screen directly into canvas (Ctrl+Shift+X)"
+                } else {
+                    "Capture screen region directly into canvas (Ctrl+R)"
+                }))
+                .clicked()
+                {
+                    app.start_screen_capture_async(ctx);
+                }
+
+                widgets::toolbar_separator(ui);
+
+                // Undo / Redo
+                let can_undo = app.can_undo();
+                let can_redo = app.can_redo();
+                if widgets::icon_button(
+                    ui,
+                    &mut app.icons,
+                    AppIcon::Undo,
+                    24.0,
+                    14.0,
+                    false,
+                    can_undo,
+                    i18n.t("Undo (Ctrl+Z)"),
+                )
+                .clicked()
+                {
+                    app.undo(ctx);
+                }
+                if widgets::icon_button(
+                    ui,
+                    &mut app.icons,
+                    AppIcon::Redo,
+                    24.0,
+                    14.0,
+                    false,
+                    can_redo,
+                    i18n.t("Redo (Ctrl+Y)"),
+                )
+                .clicked()
+                {
+                    app.redo(ctx);
+                }
+
+                widgets::toolbar_separator(ui);
+
+                // Active Layer selector
+                egui::Frame::NONE
+                    .fill(theme::BG_INPUT)
+                    .stroke(Stroke::new(1.0_f32, theme::DIVIDER))
+                    .corner_radius(theme::RADIUS)
+                    .inner_margin(egui::Margin::same(1))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 1.0;
+                            if widgets::segmented_item(
+                                ui,
+                                i18n.t("Portrait"),
+                                app.active_layer == ActiveLayer::Portrait,
+                                56.0,
+                            )
+                            .on_hover_text(i18n.t("Transform Portrait layer (Ctrl+P)"))
+                            .clicked()
+                            {
+                                app.active_layer = ActiveLayer::Portrait;
+                            }
+                            if widgets::segmented_item(
+                                ui,
+                                i18n.t("Background"),
+                                app.active_layer == ActiveLayer::Background,
+                                68.0,
+                            )
+                            .on_hover_text(i18n.t("Transform Background layer (Ctrl+B)"))
+                            .clicked()
+                            {
+                                app.active_layer = ActiveLayer::Background;
+                            }
+                        });
+                    });
+
+                widgets::toolbar_separator(ui);
+
+                // Framing & Transform actions
+                if widgets::icon_text_button(
+                    ui,
+                    &mut app.icons,
+                    AppIcon::Head,
+                    i18n.t("Auto Head"),
+                    false,
+                    false,
+                    app.portrait_image.is_some(),
+                )
+                .on_hover_text(i18n.t("Smart-frame portrait head & shoulders inside the border"))
+                .clicked()
+                {
+                    app.run_smart_auto_frame(ctx, SmartFrameFocus::PortraitHead);
+                }
+                if widgets::desktop_button(ui, i18n.t("Fill"), false)
+                    .on_hover_text(i18n.t("Scale active layer to cover entire frame"))
+                    .clicked()
+                {
+                    app.fit_active_layer(true);
+                }
+                if widgets::desktop_button(ui, i18n.t("Fit"), false)
+                    .on_hover_text(i18n.t("Scale active layer to fit completely inside frame"))
+                    .clicked()
+                {
+                    app.fit_active_layer(false);
+                }
+
+                widgets::toolbar_separator(ui);
+
+                if widgets::icon_button(
+                    ui,
+                    &mut app.icons,
+                    AppIcon::RotL,
+                    24.0,
+                    14.0,
+                    false,
+                    true,
+                    i18n.t("Rotate -90°"),
+                )
+                .clicked()
+                {
+                    app.push_undo_snapshot();
+                    app.active_transform_mut().rotate_step(-90.0);
+                    app.preview_dirty = true;
+                }
+                if widgets::icon_button(
+                    ui,
+                    &mut app.icons,
+                    AppIcon::RotR,
+                    24.0,
+                    14.0,
+                    false,
+                    true,
+                    i18n.t("Rotate +90°"),
+                )
+                .clicked()
+                {
+                    app.push_undo_snapshot();
+                    app.active_transform_mut().rotate_step(90.0);
+                    app.preview_dirty = true;
+                }
+                if widgets::icon_button(
+                    ui,
+                    &mut app.icons,
+                    AppIcon::FlipH,
+                    24.0,
+                    14.0,
+                    false,
+                    true,
+                    i18n.t("Flip Horizontally"),
+                )
+                .clicked()
+                {
+                    app.push_undo_snapshot();
+                    let tf = app.active_transform_mut();
+                    tf.flip_x = !tf.flip_x;
+                    app.preview_dirty = true;
+                }
+                if widgets::icon_button(
+                    ui,
+                    &mut app.icons,
+                    AppIcon::FlipV,
+                    24.0,
+                    14.0,
+                    false,
+                    true,
+                    i18n.t("Flip Vertically"),
+                )
+                .clicked()
+                {
+                    app.push_undo_snapshot();
+                    let tf = app.active_transform_mut();
+                    tf.flip_y = !tf.flip_y;
+                    app.preview_dirty = true;
+                }
+                if widgets::icon_button(
+                    ui,
+                    &mut app.icons,
+                    AppIcon::Refresh,
+                    24.0,
+                    14.0,
+                    false,
+                    true,
+                    i18n.t("Reset active layer transform"),
+                )
+                .clicked()
+                {
+                    app.push_undo_snapshot();
+                    *app.active_transform_mut() = LayerTransform::default();
+                    app.preview_dirty = true;
+                }
+
+                // Inline tool options when a Brush / Wand / Lasso tool is active
+                if app.is_pro_tools_visible() && app.active_tool != CanvasTool::Move {
+                    widgets::toolbar_separator(ui);
+                    if app.active_tool.is_brush() {
+                        ui.allocate_ui(Vec2::new(112.0, 22.0), |ui| {
+                            widgets::scrub_bar_f32(
+                                ui,
+                                "tb_brush_rad",
+                                i18n.t("Size"),
+                                &mut app.brush_radius,
+                                4.0..=140.0,
+                                "px",
+                                0,
+                            );
+                        });
+                        ui.allocate_ui(Vec2::new(108.0, 22.0), |ui| {
+                            let mut pct = app.brush_hardness * 100.0;
+                            if widgets::scrub_bar_f32(
+                                ui,
+                                "tb_brush_hard",
+                                i18n.t("Hard"),
+                                &mut pct,
+                                0.0..=100.0,
+                                "%",
+                                0,
+                            ) {
+                                app.brush_hardness = (pct / 100.0).clamp(0.0, 1.0);
+                            }
+                        });
+                    } else if app.active_tool == CanvasTool::MagicWand {
+                        ui.allocate_ui(Vec2::new(112.0, 22.0), |ui| {
+                            widgets::scrub_bar_f32(
+                                ui,
+                                "tb_wand_tol",
+                                i18n.t("Tol"),
+                                &mut app.wand_tolerance,
+                                2.0..=90.0,
+                                "",
+                                0,
+                            );
+                        });
+                        ui.checkbox(&mut app.wand_contiguous, i18n.t("Contiguous"));
+                    } else if app.active_tool == CanvasTool::PopOutLasso {
+                        ui.label(
+                            RichText::new(format!(
+                                "{}: {} pts",
+                                if i18n.is_pt_br() { "Laço" } else { "Lasso" },
+                                app.lasso_points.len()
+                            ))
+                            .size(11.0)
+                            .color(theme::TEXT_DIM),
+                        );
+                        if !app.lasso_points.is_empty()
+                            && widgets::desktop_button(ui, i18n.t("Clear Pts"), false).clicked()
+                        {
+                            app.lasso_points.clear();
+                        }
+                    }
+                }
+
+                // Right-aligned Compare toggle + optional Batch Edit return button
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let cmp_resp = widgets::icon_button(
+                        ui,
+                        &mut app.icons,
+                        AppIcon::Eye,
+                        24.0,
+                        14.0,
+                        app.compare_original,
+                        app.portrait_image.is_some(),
+                        i18n.t("Toggle Compare Original (unmasked portrait)"),
+                    );
+                    if cmp_resp.clicked() {
+                        app.compare_original = !app.compare_original;
+                    }
+
+                    if app.editing_batch_id.is_some() {
+                        if widgets::desktop_button(ui, i18n.t("Cancel"), false).clicked() {
+                            app.editing_batch_id = None;
+                            app.workspace = WorkspaceMode::BatchPdf;
+                        }
+                        if widgets::icon_text_button(
+                            ui,
+                            &mut app.icons,
+                            AppIcon::Check,
+                            i18n.t("Save Back to Batch"),
+                            false,
+                            true,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            app.commit_batch_edit_back(ctx);
+                        }
+                    }
+                });
+            }
+            WorkspaceMode::Frames => {
+                egui::Frame::NONE
+                    .fill(theme::BG_INPUT)
+                    .stroke(Stroke::new(1.0_f32, theme::DIVIDER))
+                    .corner_radius(theme::RADIUS)
+                    .inner_margin(egui::Margin::same(1))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 1.0;
+                            for &sub in FramesSubTab::ALL {
+                                if widgets::segmented_item(
+                                    ui,
+                                    i18n.t(sub.label()),
+                                    app.frames_subtab == sub,
+                                    112.0,
+                                )
+                                .clicked()
+                                {
+                                    app.frames_subtab = sub;
+                                }
+                            }
+                        });
+                    });
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::desktop_button(ui, i18n.t("Back to Create"), false).clicked() {
+                        app.workspace = WorkspaceMode::Create;
+                    }
+                });
+            }
+            WorkspaceMode::BatchPdf => {
+                if widgets::icon_text_button(
+                    ui,
+                    &mut app.icons,
+                    AppIcon::Doc,
+                    i18n.t("PDF Drawer"),
+                    app.config.batch_pdf_drawer_open,
+                    false,
+                    true,
+                )
+                .on_hover_text(i18n.t("Toggle docked PDF Rulebook Extractor"))
+                .clicked()
+                {
+                    app.config.batch_pdf_drawer_open = !app.config.batch_pdf_drawer_open;
+                }
+                if widgets::icon_text_button(
+                    ui,
+                    &mut app.icons,
+                    AppIcon::Open,
+                    i18n.t("Open PDF..."),
+                    false,
+                    false,
+                    !app.dialog_in_flight,
+                )
+                .clicked()
+                {
+                    app.open_pdf_dialog_async(ctx);
+                }
+
+                widgets::toolbar_separator(ui);
+
+                if let Some(ref mut bf) = app.batch_factory {
+                    let count = bf.entry_count();
+                    let busy = bf.is_busy();
+                    if widgets::icon_text_button(
+                        ui,
+                        &mut app.icons,
+                        AppIcon::Image,
+                        i18n.t("Add Files..."),
+                        false,
+                        false,
+                        !busy,
+                    )
+                    .clicked()
+                    {
+                        bf.pick_files_async(ctx);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if widgets::icon_text_button(
+                        ui,
+                        &mut app.icons,
+                        AppIcon::FolderAdd,
+                        i18n.t("Add Folder..."),
+                        false,
+                        false,
+                        !busy,
+                    )
+                    .clicked()
+                    {
+                        bf.pick_folder_async(ctx);
+                    }
+                    if count > 0
+                        && widgets::icon_text_button(
+                            ui,
+                            &mut app.icons,
+                            AppIcon::Delete,
+                            i18n.t("Clear"),
+                            false,
+                            false,
+                            !busy,
+                        )
+                        .clicked()
+                    {
+                        bf.clear_entries();
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(if i18n.is_pt_br() {
+                                format!("{count} token(s) na fila")
+                            } else {
+                                format!("{count} token(s) queued")
+                            })
+                            .size(11.0)
+                            .monospace()
+                            .color(theme::TEXT_DIM),
+                        );
+                    });
+                }
+            }
+            WorkspaceMode::Print => {
+                let cur_name = app.config.save_options.token_name.clone();
+                let has_tok = app.portrait_image.is_some() || app.current_overlay.is_some();
+                let mut add_current = false;
+                if let Some(ref mut ps) = app.print_sheet {
+                    if widgets::icon_text_button(
+                        ui,
+                        &mut app.icons,
+                        AppIcon::Add,
+                        i18n.t("Add Current Token"),
+                        false,
+                        false,
+                        has_tok && !ps.is_busy(),
+                    )
+                    .clicked()
+                    {
+                        add_current = true;
+                    }
+                    if widgets::icon_text_button(
+                        ui,
+                        &mut app.icons,
+                        AppIcon::Open,
+                        i18n.t("Add Images..."),
+                        false,
+                        false,
+                        !ps.is_busy(),
+                    )
+                    .clicked()
+                    {
+                        ps.pick_files_async(ctx);
+                    }
+                    if ps.entry_count() > 0
+                        && widgets::icon_text_button(
+                            ui,
+                            &mut app.icons,
+                            AppIcon::Delete,
+                            i18n.t("Clear"),
+                            false,
+                            false,
+                            !ps.is_busy(),
+                        )
+                        .clicked()
+                    {
+                        ps.clear_entries();
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if widgets::icon_text_button(
+                            ui,
+                            &mut app.icons,
+                            AppIcon::Print,
+                            i18n.t("Export 300 DPI PDF..."),
+                            false,
+                            true,
+                            ps.entry_count() > 0 && !ps.is_busy(),
+                        )
+                        .clicked()
+                        {
+                            ps.pick_save_pdf_async(ctx);
+                        }
+                    });
+                }
+                if add_current {
+                    let full_res = app.render_export_token();
+                    if let Some(ref mut ps) = app.print_sheet {
+                        ps.add_token(cur_name, full_res, 1);
+                    }
+                }
+            }
+            WorkspaceMode::Animate => {
+                let stem = app.config.save_options.token_name.clone();
+                if let Some(ref mut anim) = app.anim_studio {
+                    let play_icon = if anim.playing {
+                        AppIcon::Pause
+                    } else {
+                        AppIcon::Play
+                    };
+                    let play_label = if anim.playing {
+                        i18n.t("Pause")
+                    } else {
+                        i18n.t("Play")
+                    };
+                    if widgets::icon_text_button(
+                        ui,
+                        &mut app.icons,
+                        play_icon,
+                        play_label,
+                        anim.playing,
+                        false,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        anim.playing = !anim.playing;
+                    }
+                    widgets::toolbar_separator(ui);
+                    if widgets::icon_text_button(
+                        ui,
+                        &mut app.icons,
+                        AppIcon::Film,
+                        i18n.t("Load Animated GIF..."),
+                        false,
+                        false,
+                        !anim.is_busy(),
+                    )
+                    .clicked()
+                    {
+                        anim.pick_gif_async(ctx);
+                    }
+                    if anim.gif_frames.is_some()
+                        && widgets::desktop_button(ui, i18n.t("Clear GIF"), false).clicked()
+                    {
+                        anim.clear_gif();
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if widgets::icon_text_button(
+                            ui,
+                            &mut app.icons,
+                            AppIcon::Save,
+                            i18n.t("Export WebP..."),
+                            false,
+                            true,
+                            !anim.is_busy(),
+                        )
+                        .clicked()
+                        {
+                            anim.pick_save_async(ctx, &stem, false);
+                        }
+                        if widgets::icon_text_button(
+                            ui,
+                            &mut app.icons,
+                            AppIcon::Film,
+                            i18n.t("Export GIF..."),
+                            false,
+                            false,
+                            !anim.is_busy(),
+                        )
+                        .clicked()
+                        {
+                            anim.pick_save_async(ctx, &stem, true);
+                        }
+                    });
+                }
+            }
+        }
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn parse_rgba_csv(s: &str) -> Option<[u8; 4]> {
-    let parts: Vec<u8> = s
-        .split(',')
-        .filter_map(|p| p.trim().parse::<u8>().ok())
-        .collect();
-    match parts.as_slice() {
+    let raw: Vec<&str> = s.split(',').collect();
+    if raw.len() != 3 && raw.len() != 4 {
+        return None;
+    }
+    let parts: Option<Vec<u8>> = raw.into_iter().map(|p| p.trim().parse::<u8>().ok()).collect();
+    match parts?.as_slice() {
         [r, g, b] => Some([*r, *g, *b, 180]),
         [r, g, b, a] => Some([*r, *g, *b, *a]),
         _ => None,
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn next_cli_value<'a>(
+    args: &'a [String],
+    i: &mut usize,
+    flag: &str,
+) -> Result<&'a str, Box<dyn std::error::Error>> {
+    *i += 1;
+    args.get(*i)
+        .map(String::as_str)
+        .ok_or_else(|| format!("Missing value for {flag}").into())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_cli_size(val: &str, flag: &str) -> Result<u32, Box<dyn std::error::Error>> {
+    let s: u32 = val
+        .parse()
+        .map_err(|_| format!("Invalid integer for {flag}: '{val}'"))?;
+    if !(50..=4096).contains(&s) {
+        return Err(format!("{flag} must be between 50 and 4096 (got {s})").into());
+    }
+    Ok(s)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn run_cli_render(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut portrait_path: Option<PathBuf> = None;
     let mut background_path: Option<PathBuf> = None;
@@ -559,53 +2022,78 @@ fn run_cli_render(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--help" | "-h" => {
+                println!(
+                    "Usage: tokentool render --out <file> [options]\n\
+                     \n\
+                     Options:\n\
+                       --portrait <file>      Portrait image file\n\
+                       --background <file>    Background image file\n\
+                       --overlay <file>       Overlay frame (.png/.psd/.webp)\n\
+                       --out <file>           Output file (.webp/.png/.jpg/.rptok)\n\
+                       --size <px>            Output width & height in px (50..=4096)\n\
+                       --scale <f64>          Portrait scale factor (> 0.0)\n\
+                       --tint <r,g,b[,a]>     Border tint color\n\
+                       --inner-shadow <0..1>  Border inner shadow opacity\n\
+                       --badge <text>         Enable corner badge with text\n\
+                       --grayscale            Convert portrait to grayscale\n\
+                       --flip-x               Flip portrait horizontally\n\
+                       --auto-bg              Quick corner flood-fill background removal\n\
+                       --smart-bg             AI/grabcut smart background removal\n\
+                       --smart-frame          Auto-frame portrait head & shoulders\n\
+                       --auto-popout          Generate 3D head pop-out over border\n\
+                       --foundry-ring         Export Foundry v12+ Dynamic Ring subject\n\
+                       --base                 Render overlay behind portrait\n\
+                       --unclipped            Do not clip portrait to overlay mask"
+                );
+                return Ok(());
+            }
             "--portrait" => {
-                i += 1;
-                portrait_path = args.get(i).map(PathBuf::from);
+                portrait_path = Some(PathBuf::from(next_cli_value(args, &mut i, "--portrait")?));
             }
             "--background" => {
-                i += 1;
-                background_path = args.get(i).map(PathBuf::from);
+                background_path = Some(PathBuf::from(next_cli_value(args, &mut i, "--background")?));
             }
             "--overlay" => {
-                i += 1;
-                overlay_path = args.get(i).map(PathBuf::from);
+                overlay_path = Some(PathBuf::from(next_cli_value(args, &mut i, "--overlay")?));
             }
             "--out" => {
-                i += 1;
-                out_path = args.get(i).map(PathBuf::from);
+                out_path = Some(PathBuf::from(next_cli_value(args, &mut i, "--out")?));
             }
             "--size" => {
-                i += 1;
-                if let Some(s) = args.get(i).and_then(|s| s.parse::<u32>().ok()) {
-                    comp.overlay_width = s;
-                    comp.overlay_height = s;
-                }
+                let s = parse_cli_size(next_cli_value(args, &mut i, "--size")?, "--size")?;
+                comp.overlay_width = s;
+                comp.overlay_height = s;
             }
             "--scale" => {
-                i += 1;
-                if let Some(s) = args.get(i).and_then(|s| s.parse::<f64>().ok()) {
-                    comp.portrait_transform.scale = s;
+                let v = next_cli_value(args, &mut i, "--scale")?;
+                let s: f64 = v
+                    .parse()
+                    .map_err(|_| format!("Invalid number for --scale: '{v}'"))?;
+                if !s.is_finite() || s <= 0.0 || s > 100.0 {
+                    return Err(format!("--scale must be finite and in (0, 100] (got {s})").into());
                 }
+                comp.portrait_transform.scale = s;
             }
             "--tint" => {
-                i += 1;
-                if let Some(rgba) = args.get(i).and_then(|s| parse_rgba_csv(s)) {
-                    comp.overlay_tint.tint_color = rgba;
-                }
+                let v = next_cli_value(args, &mut i, "--tint")?;
+                comp.overlay_tint.tint_color = parse_rgba_csv(v)
+                    .ok_or_else(|| format!("Invalid RGBA for --tint (expected r,g,b[,a]): '{v}'"))?;
             }
             "--inner-shadow" => {
-                i += 1;
-                if let Some(op) = args.get(i).and_then(|s| s.parse::<f32>().ok()) {
-                    comp.overlay_tint.inner_shadow_opacity = op.clamp(0.0, 1.0);
+                let v = next_cli_value(args, &mut i, "--inner-shadow")?;
+                let op: f32 = v
+                    .parse()
+                    .map_err(|_| format!("Invalid number for --inner-shadow: '{v}'"))?;
+                if !op.is_finite() || !(0.0..=1.0).contains(&op) {
+                    return Err(format!("--inner-shadow must be in 0.0..=1.0 (got {op})").into());
                 }
+                comp.overlay_tint.inner_shadow_opacity = op;
             }
             "--badge" => {
-                i += 1;
-                if let Some(txt) = args.get(i) {
-                    comp.badge.enabled = true;
-                    comp.badge.text = txt.clone();
-                }
+                let txt = next_cli_value(args, &mut i, "--badge")?;
+                comp.badge.enabled = true;
+                comp.badge.text = txt.to_string();
             }
             "--grayscale" => comp.portrait_effects.grayscale = true,
             "--flip-x" => comp.portrait_transform.flip_x = true,
@@ -616,7 +2104,12 @@ fn run_cli_render(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--foundry-ring" => foundry_ring = true,
             "--base" => comp.overlay_use_as_base = true,
             "--unclipped" => comp.clip_portrait = false,
-            _ => {}
+            other => {
+                return Err(format!(
+                    "Unknown argument for `render`: {other} (run `tokentool render --help`)"
+                )
+                .into());
+            }
         }
         i += 1;
     }
@@ -703,6 +2196,7 @@ fn run_cli_render(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn run_cli_batch(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut input_dir: Option<PathBuf> = None;
     let mut overlay_path: Option<PathBuf> = None;
@@ -715,45 +2209,62 @@ fn run_cli_batch(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--help" | "-h" => {
+                println!(
+                    "Usage: tokentool batch --input <dir> --out <dir|file.zip> [options]\n\
+                     \n\
+                     Options:\n\
+                       --input <dir>          Directory containing portrait images\n\
+                       --overlay <file>       Overlay frame (.png/.psd/.webp)\n\
+                       --out <dir|file.zip>   Output directory or .zip archive\n\
+                       --size <px>            Output width & height in px (50..=4096)\n\
+                       --format <fmt>         Output format: webp, png, jpg, bmp, gif\n\
+                       --tint <r,g,b[,a]>     Border tint color\n\
+                       --fit                  Fit whole portrait instead of fill-crop\n\
+                       --smart-frame          Auto-frame head & shoulders per portrait"
+                );
+                return Ok(());
+            }
             "--input" => {
-                i += 1;
-                input_dir = args.get(i).map(PathBuf::from);
+                input_dir = Some(PathBuf::from(next_cli_value(args, &mut i, "--input")?));
             }
             "--overlay" => {
-                i += 1;
-                overlay_path = args.get(i).map(PathBuf::from);
+                overlay_path = Some(PathBuf::from(next_cli_value(args, &mut i, "--overlay")?));
             }
             "--out" => {
-                i += 1;
-                out_path = args.get(i).map(PathBuf::from);
+                out_path = Some(PathBuf::from(next_cli_value(args, &mut i, "--out")?));
             }
             "--size" => {
-                i += 1;
-                if let Some(s) = args.get(i).and_then(|s| s.parse::<u32>().ok()) {
-                    comp.overlay_width = s;
-                    comp.overlay_height = s;
-                }
+                let s = parse_cli_size(next_cli_value(args, &mut i, "--size")?, "--size")?;
+                comp.overlay_width = s;
+                comp.overlay_height = s;
             }
             "--format" => {
-                i += 1;
-                if let Some(f) = args.get(i).and_then(|s| OutputImageFormat::from_extension(s)) {
-                    format = f;
-                }
+                let v = next_cli_value(args, &mut i, "--format")?;
+                format = OutputImageFormat::from_extension(v)
+                    .ok_or_else(|| format!("Unsupported --format '{v}' (expected webp, png, jpg, bmp, gif)"))?;
             }
             "--tint" => {
-                i += 1;
-                if let Some(rgba) = args.get(i).and_then(|s| parse_rgba_csv(s)) {
-                    comp.overlay_tint.tint_color = rgba;
-                }
+                let v = next_cli_value(args, &mut i, "--tint")?;
+                comp.overlay_tint.tint_color = parse_rgba_csv(v)
+                    .ok_or_else(|| format!("Invalid RGBA for --tint (expected r,g,b[,a]): '{v}'"))?;
             }
             "--fit" => fill = false,
             "--smart-frame" => smart_frame = true,
-            _ => {}
+            other => {
+                return Err(format!(
+                    "Unknown argument for `batch`: {other} (run `tokentool batch --help`)"
+                )
+                .into());
+            }
         }
         i += 1;
     }
 
     let in_dir = input_dir.ok_or("Missing required --input <dir> argument")?;
+    if !in_dir.is_dir() {
+        return Err(format!("--input directory does not exist: {}", in_dir.display()).into());
+    }
     let out = out_path.ok_or("Missing required --out <dir|file.zip> argument")?;
     let overlay = match overlay_path {
         Some(p) => Some(load_overlay(&p)?),
@@ -794,8 +2305,13 @@ fn run_cli_batch(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 name,
                 portrait: rgba,
                 transform: tf,
+                masks: None,
             });
         }
+    }
+
+    if items.is_empty() {
+        return Err(format!("No supported images found in {}", in_dir.display()).into());
     }
 
     let target = if out
@@ -814,6 +2330,7 @@ fn run_cli_batch(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn run_cli_print(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut input_path: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
@@ -823,56 +2340,88 @@ fn run_cli_print(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--help" | "-h" => {
+                println!(
+                    "Usage: tokentool print --input <file|dir> --out <sheet.pdf> [options]\n\
+                     \n\
+                     Options:\n\
+                       --input <file|dir>     Token image or directory of tokens\n\
+                       --out <sheet.pdf>      Output 300 DPI printable PDF path\n\
+                       --mode <mode>          tokens (default) | standees\n\
+                       --paper <paper>        a4 (default) | letter\n\
+                       --landscape            Use landscape paper orientation\n\
+                       --size-mm <mm>         Physical token diameter/width in mm (10..=300)\n\
+                       --copies <n>           Copies per token (1..=500)\n\
+                       --silhouette-back      Dark silhouette back on paper standees\n\
+                       --color-back           Full-color mirrored back on paper standees\n\
+                       --no-guides            Omit cut/fold lines"
+                );
+                return Ok(());
+            }
             "--input" => {
-                i += 1;
-                input_path = args.get(i).map(PathBuf::from);
+                input_path = Some(PathBuf::from(next_cli_value(args, &mut i, "--input")?));
             }
             "--out" => {
-                i += 1;
-                out_path = args.get(i).map(PathBuf::from);
+                out_path = Some(PathBuf::from(next_cli_value(args, &mut i, "--out")?));
             }
             "--mode" => {
-                i += 1;
-                if let Some(m) = args.get(i) {
-                    cfg.mode = if m.eq_ignore_ascii_case("standees") || m.eq_ignore_ascii_case("standee") {
-                        PrintLayoutMode::PaperStandees
-                    } else {
-                        PrintLayoutMode::FlatTokens
-                    };
-                }
+                let m = next_cli_value(args, &mut i, "--mode")?;
+                cfg.mode = if m.eq_ignore_ascii_case("standees") || m.eq_ignore_ascii_case("standee") {
+                    PrintLayoutMode::PaperStandees
+                } else if m.eq_ignore_ascii_case("tokens") || m.eq_ignore_ascii_case("token") {
+                    PrintLayoutMode::FlatTokens
+                } else {
+                    return Err(format!("Invalid --mode '{m}' (expected tokens or standees)").into());
+                };
             }
             "--paper" => {
-                i += 1;
-                if let Some(p) = args.get(i) {
-                    cfg.paper = if p.eq_ignore_ascii_case("letter") {
-                        PaperSize::UsLetter
-                    } else {
-                        PaperSize::A4
-                    };
-                }
+                let p = next_cli_value(args, &mut i, "--paper")?;
+                cfg.paper = if p.eq_ignore_ascii_case("letter") || p.eq_ignore_ascii_case("us-letter") {
+                    PaperSize::UsLetter
+                } else if p.eq_ignore_ascii_case("a4") {
+                    PaperSize::A4
+                } else {
+                    return Err(format!("Invalid --paper '{p}' (expected a4 or letter)").into());
+                };
             }
             "--landscape" => cfg.landscape = true,
             "--size-mm" => {
-                i += 1;
-                if let Some(mm) = args.get(i).and_then(|s| s.parse::<f32>().ok()) {
-                    cfg.default_size_mm = mm;
+                let v = next_cli_value(args, &mut i, "--size-mm")?;
+                let mm: f32 = v
+                    .parse()
+                    .map_err(|_| format!("Invalid number for --size-mm: '{v}'"))?;
+                if !mm.is_finite() || !(10.0..=300.0).contains(&mm) {
+                    return Err(format!("--size-mm must be in 10.0..=300.0 (got {mm})").into());
                 }
+                cfg.default_size_mm = mm;
             }
             "--copies" => {
-                i += 1;
-                if let Some(c) = args.get(i).and_then(|s| s.parse::<u32>().ok()) {
-                    copies = c.max(1);
+                let v = next_cli_value(args, &mut i, "--copies")?;
+                let c: u32 = v
+                    .parse()
+                    .map_err(|_| format!("Invalid integer for --copies: '{v}'"))?;
+                if !(1..=500).contains(&c) {
+                    return Err(format!("--copies must be in 1..=500 (got {c})").into());
                 }
+                copies = c;
             }
             "--silhouette-back" => cfg.silhouette_back = true,
             "--color-back" => cfg.silhouette_back = false,
             "--no-guides" => cfg.draw_cut_guides = false,
-            _ => {}
+            other => {
+                return Err(format!(
+                    "Unknown argument for `print`: {other} (run `tokentool print --help`)"
+                )
+                .into());
+            }
         }
         i += 1;
     }
 
     let inp = input_path.ok_or("Missing required --input <file|dir> argument")?;
+    if !inp.exists() {
+        return Err(format!("--input path does not exist: {}", inp.display()).into());
+    }
     let out = out_path.ok_or("Missing required --out <sheet.pdf> argument")?;
 
     let mut items = Vec::new();
@@ -910,6 +2459,10 @@ fn run_cli_print(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    if items.is_empty() {
+        return Err(format!("No supported images found in {}", inp.display()).into());
+    }
+
     let (pages, slots) = export_printable_pdf(&items, &cfg, &out)?;
     println!(
         "Exported printable PDF ({slots} item(s), {pages} page(s)) -> {}",
@@ -918,6 +2471,7 @@ fn run_cli_print(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn run_cli_animate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut portrait_path: Option<PathBuf> = None;
     let mut overlay_path: Option<PathBuf> = None;
@@ -929,51 +2483,74 @@ fn run_cli_animate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--help" | "-h" => {
+                println!(
+                    "Usage: tokentool animate --out <token.webp|token.gif> [options]\n\
+                     \n\
+                     Options:\n\
+                       --portrait <file>      Portrait image file\n\
+                       --overlay <file>       Overlay frame (.png/.psd/.webp)\n\
+                       --out <file>           Output .webp or .gif file\n\
+                       --effect <name>        spin | pulse | shimmer | float | hue\n\
+                       --frames <n>           Frame count (2..=120)\n\
+                       --fps <n>              Frames per second (1..=60)\n\
+                       --size <px>            Output width & height in px (50..=4096)\n\
+                       --color <r,g,b[,a]>    Accent aura/shimmer color\n\
+                       --smart-frame          Auto-frame portrait head & shoulders"
+                );
+                return Ok(());
+            }
             "--portrait" => {
-                i += 1;
-                portrait_path = args.get(i).map(PathBuf::from);
+                portrait_path = Some(PathBuf::from(next_cli_value(args, &mut i, "--portrait")?));
             }
             "--overlay" => {
-                i += 1;
-                overlay_path = args.get(i).map(PathBuf::from);
+                overlay_path = Some(PathBuf::from(next_cli_value(args, &mut i, "--overlay")?));
             }
             "--out" => {
-                i += 1;
-                out_path = args.get(i).map(PathBuf::from);
+                out_path = Some(PathBuf::from(next_cli_value(args, &mut i, "--out")?));
             }
             "--effect" => {
-                i += 1;
-                if let Some(e) = args.get(i).and_then(|s| TokenAnimationEffect::from_cli_str(s)) {
-                    spec.effect = e;
-                }
+                let v = next_cli_value(args, &mut i, "--effect")?;
+                spec.effect = TokenAnimationEffect::from_cli_str(v)
+                    .ok_or_else(|| format!("Invalid --effect '{v}' (expected spin, pulse, shimmer, float, hue)"))?;
             }
             "--frames" => {
-                i += 1;
-                if let Some(n) = args.get(i).and_then(|s| s.parse::<u32>().ok()) {
-                    spec.frame_count = n.clamp(2, 120);
+                let v = next_cli_value(args, &mut i, "--frames")?;
+                let n: u32 = v
+                    .parse()
+                    .map_err(|_| format!("Invalid integer for --frames: '{v}'"))?;
+                if !(2..=120).contains(&n) {
+                    return Err(format!("--frames must be in 2..=120 (got {n})").into());
                 }
+                spec.frame_count = n;
             }
             "--fps" => {
-                i += 1;
-                if let Some(f) = args.get(i).and_then(|s| s.parse::<u32>().ok()) {
-                    spec.fps = f.clamp(1, 60);
+                let v = next_cli_value(args, &mut i, "--fps")?;
+                let f: u32 = v
+                    .parse()
+                    .map_err(|_| format!("Invalid integer for --fps: '{v}'"))?;
+                if !(1..=60).contains(&f) {
+                    return Err(format!("--fps must be in 1..=60 (got {f})").into());
                 }
+                spec.fps = f;
             }
             "--size" => {
-                i += 1;
-                if let Some(s) = args.get(i).and_then(|s| s.parse::<u32>().ok()) {
-                    comp.overlay_width = s;
-                    comp.overlay_height = s;
-                }
+                let s = parse_cli_size(next_cli_value(args, &mut i, "--size")?, "--size")?;
+                comp.overlay_width = s;
+                comp.overlay_height = s;
             }
             "--color" => {
-                i += 1;
-                if let Some(rgba) = args.get(i).and_then(|s| parse_rgba_csv(s)) {
-                    spec.accent_color = rgba;
-                }
+                let v = next_cli_value(args, &mut i, "--color")?;
+                spec.accent_color = parse_rgba_csv(v)
+                    .ok_or_else(|| format!("Invalid RGBA for --color (expected r,g,b[,a]): '{v}'"))?;
             }
             "--smart-frame" => smart_frame = true,
-            _ => {}
+            other => {
+                return Err(format!(
+                    "Unknown argument for `animate`: {other} (run `tokentool animate --help`)"
+                )
+                .into());
+            }
         }
         i += 1;
     }
@@ -1026,5 +2603,72 @@ fn run_cli_animate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         frames.len(),
         out.display()
     );
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_cli_thumb(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut in_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut max_dim: u32 = 100;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" => {
+                println!(
+                    "Usage: tokentool thumb --in <overlay> --out <thumb.png> [--size 100]\n\
+                     \n\
+                     Renders an aspect-preserving PNG thumbnail for any supported overlay (.psd, .webp, .png, etc.)."
+                );
+                return Ok(());
+            }
+            "--in" => {
+                in_path = Some(PathBuf::from(next_cli_value(args, &mut i, "--in")?));
+            }
+            "--out" => {
+                out_path = Some(PathBuf::from(next_cli_value(args, &mut i, "--out")?));
+            }
+            "--size" => {
+                let v = next_cli_value(args, &mut i, "--size")?;
+                let s: u32 = v
+                    .parse()
+                    .map_err(|_| format!("Invalid integer for --size: '{v}'"))?;
+                if !(16..=1024).contains(&s) {
+                    return Err(format!("--size for thumb must be in 16..=1024 (got {s})").into());
+                }
+                max_dim = s;
+            }
+            other => {
+                return Err(format!(
+                    "Unknown argument for `thumb`: {other} (run `tokentool thumb --help`)"
+                )
+                .into());
+            }
+        }
+        i += 1;
+    }
+
+    let src = in_path.ok_or("Missing required --in <overlay> argument")?;
+    let dst = out_path.ok_or("Missing required --out <thumb.png> argument")?;
+    let ov = load_overlay(&src)?;
+    let (w, h) = ov.overlay_rgba.dimensions();
+    let scale = (max_dim as f64 / w.max(1) as f64)
+        .min(max_dim as f64 / h.max(1) as f64)
+        .min(1.0);
+    let tw = ((w as f64 * scale).round() as u32).max(1);
+    let th = ((h as f64 * scale).round() as u32).max(1);
+    let thumb = image::imageops::resize(
+        &ov.overlay_rgba,
+        tw,
+        th,
+        image::imageops::FilterType::Lanczos3,
+    );
+    if let Some(parent) = dst.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    thumb.save(&dst)?;
     Ok(())
 }

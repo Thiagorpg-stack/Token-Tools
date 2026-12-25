@@ -1,10 +1,21 @@
+use crate::icons::{AppIcon, IconAtlas};
 use crate::state::rgba_to_texture;
-use egui::{Color32, Pos2, Rect, RichText, Stroke, StrokeKind, TextureHandle, Vec2};
+use crate::theme;
+use crate::widgets;
+use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, Ui, Vec2};
+use image::{Rgba, RgbaImage};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use tokentool_core::{
-    clean_file_name, generate_procedural_overlay, write_tokentool_psd, FrameFillStyle, FrameShape,
-    LoadedOverlay, ProceduralFrameSpec,
+    clean_file_name, compose_token_with_masks, generate_procedural_overlay,
+    strip_invalid_filename_chars, FrameFillStyle, FrameShape, LoadedOverlay, PortraitMasks,
+    ProceduralFrameSpec, TokenComposition,
 };
+#[cfg(target_arch = "wasm32")]
+use tokentool_core::encode_tokentool_psd_bytes;
+#[cfg(not(target_arch = "wasm32"))]
+use tokentool_core::write_tokentool_psd;
 
 pub enum FrameStudioAction {
     ApplyOverlay(LoadedOverlay),
@@ -16,9 +27,12 @@ pub enum FrameStudioAction {
 
 pub struct FrameStudioState {
     pub spec: ProceduralFrameSpec,
-    pub open: bool,
+    pub preview_with_portrait: bool,
     cached_overlay: Option<LoadedOverlay>,
     preview_tex: Option<TextureHandle>,
+    composite_tex: Option<TextureHandle>,
+    mask_tex: Option<TextureHandle>,
+    last_input_hash: u64,
     dirty: bool,
     status: Option<String>,
 }
@@ -27,57 +41,274 @@ impl FrameStudioState {
     pub fn new() -> Self {
         Self {
             spec: ProceduralFrameSpec::default(),
-            open: true,
+            preview_with_portrait: true,
             cached_overlay: None,
             preview_tex: None,
+            composite_tex: None,
+            mask_tex: None,
+            last_input_hash: 0,
             dirty: true,
             status: None,
         }
     }
 
-    pub fn show(
+    fn compute_input_hash(
+        comp: &TokenComposition,
+        portrait: Option<&RgbaImage>,
+        background: Option<&RgbaImage>,
+        masks: Option<&PortraitMasks>,
+    ) -> u64 {
+        let mut h = DefaultHasher::new();
+        if let Some(p) = portrait {
+            (p.as_raw().as_ptr() as usize).hash(&mut h);
+            p.dimensions().hash(&mut h);
+        }
+        if let Some(b) = background {
+            (b.as_raw().as_ptr() as usize).hash(&mut h);
+            b.dimensions().hash(&mut h);
+        }
+        if let Some(m) = masks {
+            if let Some(ref em) = m.erase_mask {
+                (em.as_raw().as_ptr() as usize).hash(&mut h);
+                em.dimensions().hash(&mut h);
+                for &b in em.as_raw().iter().step_by(257) {
+                    b.hash(&mut h);
+                }
+            }
+            if let Some(ref pm) = m.popout_mask {
+                (pm.as_raw().as_ptr() as usize).hash(&mut h);
+                pm.dimensions().hash(&mut h);
+                for &b in pm.as_raw().iter().step_by(257) {
+                    b.hash(&mut h);
+                }
+            }
+        }
+        comp.overlay_width.hash(&mut h);
+        comp.overlay_height.hash(&mut h);
+        comp.clip_portrait.hash(&mut h);
+        comp.overlay_use_as_base.hash(&mut h);
+        comp.background_color.hash(&mut h);
+        for tf in [&comp.portrait_transform, &comp.background_transform] {
+            tf.scale.to_bits().hash(&mut h);
+            tf.translate_x.to_bits().hash(&mut h);
+            tf.translate_y.to_bits().hash(&mut h);
+            tf.rotation_deg.to_bits().hash(&mut h);
+            tf.flip_x.hash(&mut h);
+            tf.flip_y.hash(&mut h);
+        }
+        let fx = &comp.portrait_effects;
+        fx.grayscale.hash(&mut h);
+        fx.invert.hash(&mut h);
+        fx.brightness.to_bits().hash(&mut h);
+        fx.contrast.to_bits().hash(&mut h);
+        fx.saturation.to_bits().hash(&mut h);
+        fx.hue_shift_deg.to_bits().hash(&mut h);
+        fx.opacity.to_bits().hash(&mut h);
+        fx.blur_radius.to_bits().hash(&mut h);
+        fx.glow_level.to_bits().hash(&mut h);
+        fx.tint_color.hash(&mut h);
+        fx.outer_shadow_opacity.to_bits().hash(&mut h);
+        fx.outer_shadow_blur.to_bits().hash(&mut h);
+        comp.badge.enabled.hash(&mut h);
+        comp.badge.text.hash(&mut h);
+        (comp.badge.corner as u8).hash(&mut h);
+        comp.badge.size_ratio.to_bits().hash(&mut h);
+        comp.badge.bg_color.hash(&mut h);
+        comp.badge.text_color.hash(&mut h);
+        comp.badge.outline_color.hash(&mut h);
+        h.finish()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_embedded(
         &mut self,
-        ctx: &egui::Context,
+        ui: &mut Ui,
+        icons: &mut IconAtlas,
+        i18n: &tokentool_assets::I18n,
         custom_overlays_dir: &Path,
         checker_tex: Option<&TextureHandle>,
+        comp: &TokenComposition,
+        portrait: Option<&RgbaImage>,
+        background: Option<&RgbaImage>,
+        masks: Option<&PortraitMasks>,
     ) -> Option<FrameStudioAction> {
+        let ctx = ui.ctx().clone();
         let mut action = None;
 
-        if self.dirty {
+        let input_hash = Self::compute_input_hash(comp, portrait, background, masks);
+        if input_hash != self.last_input_hash {
+            self.last_input_hash = input_hash;
+            self.dirty = true;
+        }
+
+        if self.dirty || self.preview_tex.is_none() {
             let mut preview_spec = self.spec.clone();
-            preview_spec.size = preview_spec.size.min(256);
+            let preview_sz = self.spec.size.min(256);
+            let stroke_scale = preview_sz as f32 / self.spec.size.max(1) as f32;
+            preview_spec.size = preview_sz;
+            preview_spec.outer_stroke_px *= stroke_scale;
+            preview_spec.inner_stroke_px *= stroke_scale;
             let ov = generate_procedural_overlay(&preview_spec);
-            self.preview_tex = Some(rgba_to_texture(ctx, "frame_studio_preview", &ov.overlay_rgba));
+            self.preview_tex = Some(rgba_to_texture(&ctx, "frame_studio_preview", &ov.overlay_rgba));
+
+            // Magenta Layer 2 PSD mask preview
+            let (mw, mh) = ov.mask_alpha.dimensions();
+            let mut mask_rgba = RgbaImage::from_pixel(mw, mh, Rgba([0, 0, 0, 0]));
+            for y in 0..mh {
+                for x in 0..mw {
+                    let a = ov.mask_alpha.get_pixel(x, y)[0];
+                    if a > 0 {
+                        mask_rgba.put_pixel(x, y, Rgba([235, 45, 220, a]));
+                    }
+                }
+            }
+            self.mask_tex = Some(rgba_to_texture(&ctx, "frame_studio_mask", &mask_rgba));
+
+            // Portrait-aware composite preview using the user's active portrait
+            // Reset overlay tint & opacity so the procedural frame's true colors are previewed.
+            let mut pcomp = comp.clone();
+            pcomp.overlay_tint = tokentool_core::OverlayTint::default();
+            pcomp.overlay_opacity = 1.0;
+            let scale = 256.0 / comp.overlay_width.max(comp.overlay_height).max(1) as f64;
+            pcomp.overlay_width = 256;
+            pcomp.overlay_height = 256;
+            pcomp.portrait_transform.scale *= scale;
+            pcomp.portrait_transform.translate_x *= scale;
+            pcomp.portrait_transform.translate_y *= scale;
+            pcomp.background_transform.scale *= scale;
+            pcomp.background_transform.translate_x *= scale;
+            pcomp.background_transform.translate_y *= scale;
+            let comp_img = compose_token_with_masks(
+                &pcomp,
+                Some(&ov),
+                background,
+                portrait,
+                masks,
+                (256, 256),
+            );
+            self.composite_tex = Some(rgba_to_texture(&ctx, "frame_studio_composite", &comp_img));
+
             self.cached_overlay = Some(ov);
             self.dirty = false;
         }
 
-        let mut open = self.open;
-        egui::Window::new("Procedural Vector Frame Studio")
-            .id(egui::Id::new("frame_studio_window"))
-            .open(&mut open)
-            .default_size(Vec2::new(640.0, 470.0))
-            .min_size(Vec2::new(540.0, 400.0))
-            .resizable(true)
-            .collapsible(true)
-            .show(ctx, |ui| {
-                // Top Preset Bar
+        let total_rect = ui.available_rect_before_wrap();
+        let right_w = 332.0_f32.min(total_rect.width() * 0.40);
+        let left_w = (total_rect.width() - right_w).max(320.0);
+
+        let left_rect = Rect::from_min_size(total_rect.min, Vec2::new(left_w, total_rect.height()));
+        let right_rect = Rect::from_min_size(
+            Pos2::new(left_rect.right(), total_rect.top()),
+            Vec2::new(right_w, total_rect.height()),
+        );
+
+        // Divider hairline
+        ui.painter().rect_filled(right_rect, 0.0, theme::BG_PANEL);
+        ui.painter().line_segment(
+            [right_rect.left_top(), right_rect.left_bottom()],
+            Stroke::new(1.0_f32, theme::DIVIDER),
+        );
+
+        // LEFT / CENTER: Presets strip + Portrait-Aware Live Stage + Layer 2 PSD Mask Card
+        let mut left_ui = ui.new_child(egui::UiBuilder::new().max_rect(left_rect));
+        egui::Frame::NONE
+            .fill(theme::BG_PANEL)
+            .stroke(Stroke::new(1.0_f32, theme::DIVIDER))
+            .inner_margin(egui::Margin::symmetric(12, 6))
+            .show(&mut left_ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Presets:").strong());
+                    ui.label(
+                        RichText::new(i18n.t("PRESETS"))
+                            .size(10.0)
+                            .strong()
+                            .color(theme::TEXT_MUTED),
+                    );
+                    ui.spacing_mut().item_spacing.x = 4.0;
                     for (label, preset) in ProceduralFrameSpec::all_presets() {
-                        if ui.small_button(label).clicked() {
+                        if widgets::desktop_button(ui, label, self.spec.name == preset.name)
+                            .clicked()
+                        {
                             self.spec = preset;
                             self.dirty = true;
                         }
                     }
                 });
-                ui.separator();
+            });
 
-                ui.columns(2, |cols| {
-                    // Left column: live checkerboard preview + action buttons
-                    cols[0].vertical_centered(|ui| {
-                        let side = 240.0f32;
-                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), egui::Sense::hover());
+        egui::ScrollArea::vertical()
+            .id_salt("frame_studio_stage_scroll")
+            .auto_shrink([false, false])
+            .show(&mut left_ui, |ui| {
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin::same(18))
+                    .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    egui::Frame::NONE
+                        .fill(theme::BG_INPUT)
+                        .stroke(Stroke::new(1.0_f32, theme::DIVIDER))
+                        .corner_radius(theme::RADIUS)
+                        .inner_margin(egui::Margin::same(1))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 1.0;
+                                if widgets::segmented_item(
+                                    ui,
+                                    i18n.t("With Active Portrait"),
+                                    self.preview_with_portrait,
+                                    122.0,
+                                )
+                                .clicked()
+                                {
+                                    self.preview_with_portrait = true;
+                                }
+                                if widgets::segmented_item(
+                                    ui,
+                                    i18n.t("Frame Only"),
+                                    !self.preview_with_portrait,
+                                    96.0,
+                                )
+                                .clicked()
+                                {
+                                    self.preview_with_portrait = false;
+                                }
+                            });
+                        });
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("{}x{} px  •  2-Layer PSD", self.spec.size, self.spec.size))
+                                .size(10.5)
+                                .monospace()
+                                .color(theme::TEXT_DIM),
+                        );
+                    });
+                });
+
+                ui.add_space(16.0);
+
+                // Side-by-side Live Composite Preview + Layer 2 Mask Preview
+                ui.horizontal_top(|ui| {
+                    let avail = ui.available_width();
+                    let main_side = (avail * 0.56).clamp(210.0, 320.0);
+                    let mask_side = (avail * 0.34).clamp(140.0, 210.0);
+
+                    ui.add_space(((avail - main_side - mask_side - 24.0) * 0.5).max(0.0));
+
+                    // Main live frame/portrait card
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(if self.preview_with_portrait {
+                                i18n.t("LIVE COMPOSITE PREVIEW")
+                            } else {
+                                i18n.t("LAYER 1 — FRAME OVERLAY")
+                            })
+                            .size(10.0)
+                            .strong()
+                            .color(theme::TEXT_DIM),
+                        );
+                        ui.add_space(4.0);
+                        let (rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(main_side), Sense::hover());
                         let painter = ui.painter_at(rect);
                         if let Some(chk) = checker_tex {
                             let uv = Rect::from_min_max(
@@ -86,230 +317,402 @@ impl FrameStudioState {
                             );
                             painter.image(chk.id(), rect, uv, Color32::WHITE);
                         } else {
-                            painter.rect_filled(rect, 4.0, Color32::from_gray(42));
+                            painter.rect_filled(rect, theme::RADIUS, theme::BG_CONTROL);
                         }
-                        if let Some(ref tex) = self.preview_tex {
+                        let tex_opt = if self.preview_with_portrait && portrait.is_some() {
+                            self.composite_tex.as_ref()
+                        } else {
+                            self.preview_tex.as_ref()
+                        };
+                        if let Some(tex) = tex_opt {
                             painter.image(
                                 tex.id(),
-                                rect,
+                                rect.shrink(10.0),
                                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                                 Color32::WHITE,
                             );
                         }
                         painter.rect_stroke(
                             rect,
-                            4.0,
-                            Stroke::new(1.0_f32, Color32::from_gray(110)),
+                            theme::RADIUS,
+                            Stroke::new(1.0_f32, theme::STROKE),
                             StrokeKind::Inside,
                         );
+                    });
 
-                        ui.add_space(8.0);
+                    ui.add_space(20.0);
+
+                    // Layer 2 Magenta Mask Preview card
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(i18n.t("LAYER 2 — PSD MASK"))
+                                .size(10.0)
+                                .strong()
+                                .color(theme::TEXT_DIM),
+                        );
+                        ui.add_space(4.0);
+                        let (rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(mask_side), Sense::hover());
+                        let painter = ui.painter_at(rect);
+                        painter.rect_filled(rect, theme::RADIUS, theme::BG_INPUT);
+                        if let Some(ref tex) = self.mask_tex {
+                            painter.image(
+                                tex.id(),
+                                rect.shrink(8.0),
+                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                        }
+                        painter.rect_stroke(
+                            rect,
+                            theme::RADIUS,
+                            Stroke::new(1.0_f32, theme::DIVIDER),
+                            StrokeKind::Inside,
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(i18n.t(
+                                "Magenta exterior clips portraits\nautomatically in TokenTool & PSD.",
+                            ))
+                            .size(10.0)
+                            .color(theme::TEXT_MUTED),
+                        );
+                    });
+                });
+
+                ui.add_space(20.0);
+
+                // Name + Apply / Save bar
+                egui::Frame::NONE
+                    .fill(theme::BG_PANEL)
+                    .stroke(Stroke::new(1.0_f32, theme::DIVIDER))
+                    .corner_radius(theme::RADIUS)
+                    .inner_margin(egui::Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label("Name:");
+                            ui.label(
+                                RichText::new(i18n.t("Frame Name"))
+                                    .size(11.0)
+                                    .color(theme::TEXT_DIM),
+                            );
                             if ui
                                 .add(
                                     egui::TextEdit::singleline(&mut self.spec.name)
-                                        .desired_width(160.0),
+                                        .desired_width(190.0),
                                 )
                                 .changed()
                             {
-                                self.spec.name = clean_file_name(&self.spec.name);
+                                self.spec.name = strip_invalid_filename_chars(&self.spec.name);
                             }
-                        });
-                        ui.add_space(6.0);
-
-                        ui.horizontal(|ui| {
-                            if ui
-                                .button(RichText::new("Apply to Canvas").strong())
-                                .on_hover_text("Use this generated frame right now on the active token")
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if widgets::icon_text_button(
+                                    ui,
+                                    icons,
+                                    AppIcon::Disk,
+                                    i18n.t("Save Custom .psd"),
+                                    false,
+                                    true,
+                                    true,
+                                )
+                                .on_hover_text(i18n.t(
+                                    "Write a 2-layer TokenTool PSD into your Custom overlays folder",
+                                ))
                                 .clicked()
-                            {
-                                let full_ov = generate_procedural_overlay(&self.spec);
-                                action = Some(FrameStudioAction::ApplyOverlay(full_ov));
-                                self.status = Some("Applied procedural frame to active canvas.".to_string());
-                            }
-                            if ui
-                                .button("Save to Overlays (.psd)")
-                                .on_hover_text("Write a TokenTool-compatible 2-layer .psd into Custom overlays")
-                                .clicked()
-                            {
-                                let full_ov = generate_procedural_overlay(&self.spec);
-                                let stem = if self.spec.name.trim().is_empty() {
-                                    "Custom_Frame".to_string()
-                                } else {
-                                    clean_file_name(&self.spec.name)
-                                };
-                                let path = custom_overlays_dir.join(format!("{stem}.psd"));
-                                match write_tokentool_psd(&full_ov, &path) {
-                                    Ok(()) => {
+                                {
+                                    let full_ov = generate_procedural_overlay(&self.spec);
+                                    let stem = if self.spec.name.trim().is_empty() {
+                                        "Custom_Frame".to_string()
+                                    } else {
+                                        clean_file_name(&self.spec.name)
+                                    };
+                                    let path = custom_overlays_dir.join(format!("{stem}.psd"));
+                                    #[cfg(target_arch = "wasm32")]
+                                    {
+                                        let psd_bytes = encode_tokentool_psd_bytes(&full_ov);
+                                        let fname = format!("{stem}.psd");
+                                        let _ = tokentool_platform::download_bytes(
+                                            &fname,
+                                            "application/octet-stream",
+                                            &psd_bytes,
+                                        );
                                         self.status = Some(format!(
-                                            "Saved 2-layer PSD: Custom/{stem}.psd"
+                                            "Added '{stem}' to Custom library & downloaded {fname}"
                                         ));
                                         action = Some(FrameStudioAction::SavedOverlay {
                                             path,
                                             overlay: full_ov,
                                         });
                                     }
-                                    Err(e) => {
-                                        self.status = Some(format!("Save failed: {e}"));
+                                    #[cfg(not(target_arch = "wasm32"))]
+                                    match write_tokentool_psd(&full_ov, &path) {
+                                        Ok(()) => {
+                                            self.status = Some(format!(
+                                                "Saved 2-layer PSD: Custom/{stem}.psd"
+                                            ));
+                                            action = Some(FrameStudioAction::SavedOverlay {
+                                                path,
+                                                overlay: full_ov,
+                                            });
+                                        }
+                                        Err(e) => {
+                                            self.status = Some(format!("Save failed: {e}"));
+                                        }
                                     }
                                 }
-                            }
+
+                                if widgets::icon_text_button(
+                                    ui,
+                                    icons,
+                                    AppIcon::Check,
+                                    i18n.t("Apply to Canvas"),
+                                    false,
+                                    false,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    let full_ov = generate_procedural_overlay(&self.spec);
+                                    action = Some(FrameStudioAction::ApplyOverlay(full_ov));
+                                    self.status = Some(
+                                        i18n.t("Applied procedural frame to active canvas.")
+                                            .to_string(),
+                                    );
+                                }
+                            });
                         });
 
                         if let Some(ref msg) = self.status {
                             ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(msg)
-                                    .small()
-                                    .color(Color32::from_rgb(130, 220, 155)),
-                            );
+                            ui.label(RichText::new(msg).size(10.5).color(theme::status_color(msg)));
                         }
                     });
-
-                    // Right column: parametric controls
-                    egui::ScrollArea::vertical()
-                        .id_salt("frame_studio_controls")
-                        .show(&mut cols[1], |ui| {
-                            let mut changed = false;
-
-                            ui.horizontal(|ui| {
-                                ui.label("Shape:");
-                                egui::ComboBox::from_id_salt("frame_shape_cb")
-                                    .selected_text(self.spec.shape.label())
-                                    .show_ui(ui, |ui| {
-                                        for s in FrameShape::ALL {
-                                            if ui
-                                                .selectable_value(&mut self.spec.shape, s, s.label())
-                                                .changed()
-                                            {
-                                                changed = true;
-                                            }
-                                        }
-                                    });
-                            });
-
-                            ui.horizontal(|ui| {
-                                ui.label("Style:");
-                                egui::ComboBox::from_id_salt("frame_style_cb")
-                                    .selected_text(self.spec.fill_style.label())
-                                    .show_ui(ui, |ui| {
-                                        for st in FrameFillStyle::ALL {
-                                            if ui
-                                                .selectable_value(
-                                                    &mut self.spec.fill_style,
-                                                    st,
-                                                    st.label(),
-                                                )
-                                                .changed()
-                                            {
-                                                changed = true;
-                                            }
-                                        }
-                                    });
-                            });
-
-                            ui.horizontal(|ui| {
-                                ui.label("Output px:");
-                                for sz in [256u32, 512, 1024] {
-                                    if ui
-                                        .selectable_value(&mut self.spec.size, sz, format!("{sz}"))
-                                        .changed()
-                                    {
-                                        changed = true;
-                                    }
-                                }
-                            });
-
-                            ui.separator();
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(&mut self.spec.ring_thickness, 0.04..=0.28)
-                                        .text("Thickness"),
-                                )
-                                .changed();
-
-                            if self.spec.shape == FrameShape::RoundedSquare {
-                                changed |= ui
-                                    .add(
-                                        egui::Slider::new(
-                                            &mut self.spec.corner_radius,
-                                            0.05..=0.48,
-                                        )
-                                        .text("Corner Radius"),
-                                    )
-                                    .changed();
-                            }
-
-                            if matches!(
-                                self.spec.fill_style,
-                                FrameFillStyle::LinearGradient
-                                    | FrameFillStyle::MetallicBevel
-                                    | FrameFillStyle::NeonGlow
-                            ) {
-                                changed |= ui
-                                    .add(
-                                        egui::Slider::new(
-                                            &mut self.spec.gradient_angle_deg,
-                                            0.0..=360.0,
-                                        )
-                                        .suffix("°")
-                                        .text("Angle"),
-                                    )
-                                    .changed();
-                            }
-
-                            ui.separator();
-                            ui.horizontal(|ui| {
-                                ui.label("Primary:");
-                                changed |= color_btn(ui, &mut self.spec.primary_color);
-                                ui.label("Secondary:");
-                                changed |= color_btn(ui, &mut self.spec.secondary_color);
-                            });
-
-                            ui.separator();
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(&mut self.spec.outer_stroke_px, 0.0..=10.0)
-                                        .text("Outer Stroke"),
-                                )
-                                .changed();
-                            if self.spec.outer_stroke_px > 0.1 {
-                                ui.horizontal(|ui| {
-                                    ui.label("Outer Color:");
-                                    changed |= color_btn(ui, &mut self.spec.outer_stroke_color);
-                                });
-                            }
-
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(&mut self.spec.inner_stroke_px, 0.0..=10.0)
-                                        .text("Inner Stroke"),
-                                )
-                                .changed();
-                            if self.spec.inner_stroke_px > 0.1 {
-                                ui.horizontal(|ui| {
-                                    ui.label("Inner Color:");
-                                    changed |= color_btn(ui, &mut self.spec.inner_stroke_color);
-                                });
-                            }
-
-                            ui.separator();
-                            changed |= ui
-                                .checkbox(&mut self.spec.double_ring, "Decorative Double Ring")
-                                .changed();
-                            changed |= ui
-                                .checkbox(&mut self.spec.drop_shadow, "Baked Drop Shadow")
-                                .changed();
-
-                            if changed {
-                                self.dirty = true;
-                            }
-                        });
-                });
+            });
             });
 
-        self.open = open;
+        // RIGHT INSPECTOR: Shape icons, Fill Style, Dimensions, Colors, Strokes
+        let mut right_ui = ui.new_child(egui::UiBuilder::new().max_rect(right_rect));
+        widgets::panel_header(&mut right_ui, i18n.t("FRAME PARAMETERS"), |ui| {
+            ui.label(
+                RichText::new(i18n.t(self.spec.shape.label()))
+                    .size(10.0)
+                    .color(theme::TEXT_MUTED),
+            );
+        });
+
+        let mut changed = false;
+        egui::ScrollArea::vertical()
+            .id_salt("frame_studio_right_scroll")
+            .auto_shrink([false, false])
+            .show(&mut right_ui, |ui| {
+                widgets::collapsible_section(
+                    ui,
+                    "fs_shape",
+                    i18n.t("Geometry & Shape"),
+                    true,
+                    |ui| {
+                        // 6 Spectrum shape icons in one clean row
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let shapes = [
+                                (FrameShape::Circle, AppIcon::ShapeCircle),
+                                (FrameShape::RoundedSquare, AppIcon::ShapeSq),
+                                (FrameShape::Hexagon, AppIcon::ShapeHex),
+                                (FrameShape::Octagon, AppIcon::ShapeOct),
+                                (FrameShape::Diamond, AppIcon::ShapeDiam),
+                                (FrameShape::Shield, AppIcon::ShapeShield),
+                            ];
+                            for (sh, ico) in shapes {
+                                if widgets::icon_button(
+                                    ui,
+                                    icons,
+                                    ico,
+                                    36.0,
+                                    18.0,
+                                    self.spec.shape == sh,
+                                    true,
+                                    i18n.t(sh.label()),
+                                )
+                                .clicked()
+                                {
+                                    self.spec.shape = sh;
+                                    changed = true;
+                                }
+                            }
+                        });
+
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(i18n.t("Output Size"))
+                                    .size(11.0)
+                                    .color(theme::TEXT_DIM),
+                            );
+                            for sz in [256u32, 512, 1024] {
+                                if widgets::desktop_button(ui, &format!("{sz}px"), self.spec.size == sz)
+                                    .clicked()
+                                {
+                                    self.spec.size = sz;
+                                    changed = true;
+                                }
+                            }
+                        });
+
+                        ui.add_space(5.0);
+                        let mut thick = self.spec.ring_thickness * 100.0;
+                        if widgets::scrub_bar_f32(
+                            ui,
+                            "fs_thick",
+                            i18n.t("Border Thickness"),
+                            &mut thick,
+                            4.0..=28.0,
+                            "%",
+                            1,
+                        ) {
+                            self.spec.ring_thickness = (thick / 100.0).clamp(0.04, 0.28);
+                            changed = true;
+                        }
+
+                        if self.spec.shape == FrameShape::RoundedSquare {
+                            ui.add_space(4.0);
+                            let mut cr = self.spec.corner_radius * 100.0;
+                            if widgets::scrub_bar_f32(
+                                ui,
+                                "fs_cr",
+                                i18n.t("Corner Radius"),
+                                &mut cr,
+                                5.0..=48.0,
+                                "%",
+                                0,
+                            ) {
+                                self.spec.corner_radius = (cr / 100.0).clamp(0.05, 0.48);
+                                changed = true;
+                            }
+                        }
+                    },
+                );
+
+                widgets::collapsible_section(
+                    ui,
+                    "fs_material",
+                    i18n.t("Material & Fill"),
+                    true,
+                    |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for st in FrameFillStyle::ALL {
+                                if widgets::desktop_button(
+                                    ui,
+                                    i18n.t(st.label()),
+                                    self.spec.fill_style == st,
+                                )
+                                .clicked()
+                                {
+                                    self.spec.fill_style = st;
+                                    changed = true;
+                                }
+                            }
+                        });
+
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(i18n.t("Primary"))
+                                    .size(11.0)
+                                    .color(theme::TEXT_DIM),
+                            );
+                            changed |= color_btn(ui, &mut self.spec.primary_color);
+                            ui.add_space(10.0);
+                            ui.label(
+                                RichText::new(i18n.t("Secondary"))
+                                    .size(11.0)
+                                    .color(theme::TEXT_DIM),
+                            );
+                            changed |= color_btn(ui, &mut self.spec.secondary_color);
+                        });
+
+                        if matches!(
+                            self.spec.fill_style,
+                            FrameFillStyle::LinearGradient
+                                | FrameFillStyle::MetallicBevel
+                                | FrameFillStyle::NeonGlow
+                        ) {
+                            ui.add_space(5.0);
+                            changed |= widgets::scrub_bar_f32(
+                                ui,
+                                "fs_angle",
+                                i18n.t("Gradient / Bevel Angle"),
+                                &mut self.spec.gradient_angle_deg,
+                                0.0..=360.0,
+                                "°",
+                                0,
+                            );
+                        }
+                    },
+                );
+
+                widgets::collapsible_section(
+                    ui,
+                    "fs_rims",
+                    i18n.t("Strokes & Detailing"),
+                    true,
+                    |ui| {
+                        changed |= widgets::scrub_bar_f32(
+                            ui,
+                            "fs_outer_s",
+                            i18n.t("Outer Stroke"),
+                            &mut self.spec.outer_stroke_px,
+                            0.0..=10.0,
+                            "px",
+                            1,
+                        );
+                        if self.spec.outer_stroke_px > 0.1 {
+                            ui.add_space(3.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(i18n.t("Outer Color"))
+                                        .size(11.0)
+                                        .color(theme::TEXT_DIM),
+                                );
+                                changed |= color_btn(ui, &mut self.spec.outer_stroke_color);
+                            });
+                        }
+
+                        ui.add_space(5.0);
+                        changed |= widgets::scrub_bar_f32(
+                            ui,
+                            "fs_inner_s",
+                            i18n.t("Inner Stroke"),
+                            &mut self.spec.inner_stroke_px,
+                            0.0..=10.0,
+                            "px",
+                            1,
+                        );
+                        if self.spec.inner_stroke_px > 0.1 {
+                            ui.add_space(3.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(i18n.t("Inner Color"))
+                                        .size(11.0)
+                                        .color(theme::TEXT_DIM),
+                                );
+                                changed |= color_btn(ui, &mut self.spec.inner_stroke_color);
+                            });
+                        }
+
+                        ui.add_space(6.0);
+                        changed |= ui
+                            .checkbox(&mut self.spec.double_ring, i18n.t("Decorative Double Ring"))
+                            .changed();
+                        changed |= ui
+                            .checkbox(&mut self.spec.drop_shadow, i18n.t("Baked Drop Shadow"))
+                            .changed();
+                    },
+                );
+            });
+
+        if changed {
+            self.dirty = true;
+        }
         action
     }
 }

@@ -3,28 +3,70 @@ use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 use image::{Rgba, RgbaImage};
 use std::sync::OnceLock;
 
+static FALLBACK_FONTS: OnceLock<Vec<(FontArc, bool)>> = OnceLock::new();
+
+/// Register bundled TTF/OTF fallback fonts (e.g. from `egui::FontDefinitions::default()`)
+/// so WebAssembly & headless platforms render crisp Unicode/accented/symbol badges (`★`, `Dragão`)
+/// with zero extra binary bloat! Each entry is `(font_bytes, is_bold)`.
+pub fn register_badge_fallback_fonts(fonts: Vec<(Vec<u8>, bool)>) {
+    let _ = FALLBACK_FONTS.get_or_init(|| {
+        fonts
+            .into_iter()
+            .filter_map(|(bytes, is_bold)| FontArc::try_from_vec(bytes).ok().map(|f| (f, is_bold)))
+            .collect()
+    });
+}
+
 fn load_system_bold_font() -> Option<&'static FontArc> {
     static FONT: OnceLock<Option<FontArc>> = OnceLock::new();
     FONT.get_or_init(|| {
-        let candidates = [
-            r"C:\Windows\Fonts\segoeuib.ttf",
-            r"C:\Windows\Fonts\arialbd.ttf",
-            r"C:\Windows\Fonts\calibrib.ttf",
-            r"C:\Windows\Fonts\verdanab.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-            "/System/Library/Fonts/Helvetica.ttc",
-        ];
-        for path in candidates {
-            if let Ok(bytes) = std::fs::read(path) {
-                if let Ok(font) = FontArc::try_from_vec(bytes) {
-                    return Some(font);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let candidates = [
+                r"C:\Windows\Fonts\segoeuib.ttf",
+                r"C:\Windows\Fonts\arialbd.ttf",
+                r"C:\Windows\Fonts\calibrib.ttf",
+                r"C:\Windows\Fonts\verdanab.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+                "/System/Library/Fonts/Helvetica.ttc",
+            ];
+            for path in candidates {
+                if let Ok(bytes) = std::fs::read(path) {
+                    if let Ok(font) = FontArc::try_from_vec(bytes) {
+                        return Some(font);
+                    }
                 }
             }
         }
         None
     })
     .as_ref()
+}
+
+/// Ordered font chain: system bold font (Desktop) followed by registered bundled fallback fonts (WASM/symbols).
+fn resolve_font_for_char(ch: char) -> Option<(&'static FontArc, bool)> {
+    if let Some(sys) = load_system_bold_font() {
+        if sys.glyph_id(ch).0 != 0 {
+            return Some((sys, true));
+        }
+    }
+    if let Some(fallbacks) = FALLBACK_FONTS.get() {
+        for (f, is_bold) in fallbacks {
+            if f.glyph_id(ch).0 != 0 {
+                return Some((f, *is_bold));
+            }
+        }
+        if let Some((f, is_bold)) = fallbacks.first() {
+            return Some((f, *is_bold));
+        }
+    }
+    load_system_bold_font().map(|sys| (sys, true))
+}
+
+fn has_any_vector_font() -> bool {
+    load_system_bold_font().is_some()
+        || FALLBACK_FONTS.get().map(|v| !v.is_empty()).unwrap_or(false)
 }
 
 /// Draw an anti-aliased corner number/letter/nameplate badge onto `img`.
@@ -45,14 +87,26 @@ pub fn draw_token_badge(img: &mut RgbaImage, badge: &TokenBadge) {
     let min_side = w.min(h) as f32;
     let badge_h = (min_side * badge.size_ratio.clamp(0.14, 0.45)).round().max(18.0);
     let char_count = text.chars().count();
-    let font_px = (badge_h * if char_count <= 2 { 0.68 } else { 0.56 }).max(10.0);
+    let mut font_px = (badge_h * if char_count <= 2 { 0.68 } else { 0.56 }).max(10.0);
 
-    // Measure text width
-    let text_w = measure_text_width(text, font_px);
-    let badge_w = if char_count <= 2 {
-        badge_h.max(text_w + badge_h * 0.45)
+    // Measure text width and shrink font size cleanly if long labels would overflow max pill width
+    let max_badge_w = (w as f32 * 0.90).max(badge_h);
+    let pad_x = if char_count <= 2 {
+        badge_h * 0.45
     } else {
-        (text_w + badge_h * 0.65).min(w as f32 * 0.90).max(badge_h)
+        badge_h * 0.65
+    };
+    let mut text_w = measure_text_width(text, font_px);
+    let max_text_w = (max_badge_w - pad_x).max(8.0);
+    if text_w > max_text_w && text_w > 0.0 {
+        let shrink = (max_text_w / text_w).clamp(0.35, 1.0);
+        font_px = (font_px * shrink).max(8.0);
+        text_w = measure_text_width(text, font_px);
+    }
+    let badge_w = if char_count <= 2 {
+        badge_h.max(text_w + pad_x).min(max_badge_w)
+    } else {
+        (text_w + pad_x).min(max_badge_w).max(badge_h)
     };
 
     let margin = (min_side * 0.04).max(3.0);
@@ -157,17 +211,22 @@ fn draw_rounded_pill(
 }
 
 fn measure_text_width(text: &str, font_px: f32) -> f32 {
-    if let Some(font) = load_system_bold_font() {
-        let sf = font.as_scaled(PxScale::from(font_px));
+    if has_any_vector_font() {
+        let scale = PxScale::from(font_px);
         let mut w = 0.0f32;
-        let mut prev = None;
+        let mut prev: Option<(*const FontArc, ab_glyph::GlyphId)> = None;
         for ch in text.chars() {
-            let gid = sf.glyph_id(ch);
-            if let Some(p) = prev {
-                w += sf.kern(p, gid);
+            if let Some((font, _)) = resolve_font_for_char(ch) {
+                let sf = font.as_scaled(scale);
+                let gid = sf.glyph_id(ch);
+                if let Some((pf, pgid)) = prev {
+                    if std::ptr::eq(pf, font as *const FontArc) {
+                        w += sf.kern(pgid, gid);
+                    }
+                }
+                w += sf.h_advance(gid);
+                prev = Some((font as *const FontArc, gid));
             }
-            w += sf.h_advance(gid);
-            prev = Some(gid);
         }
         w
     } else {
@@ -183,21 +242,26 @@ fn draw_centered_text(
     font_px: f32,
     color: [u8; 4],
 ) {
-    if let Some(font) = load_system_bold_font() {
+    if has_any_vector_font() {
         let scale = PxScale::from(font_px);
-        let sf = font.as_scaled(scale);
         let mut glyphs = Vec::new();
         let mut pen_x = 0.0f32;
-        let mut prev = None;
+        let mut prev: Option<(*const FontArc, ab_glyph::GlyphId)> = None;
         let mut min_x = f32::MAX;
         let mut max_x = f32::MIN;
         let mut min_y = f32::MAX;
         let mut max_y = f32::MIN;
 
         for ch in text.chars() {
+            let Some((font, is_bold)) = resolve_font_for_char(ch) else {
+                continue;
+            };
+            let sf = font.as_scaled(scale);
             let gid = sf.glyph_id(ch);
-            if let Some(p) = prev {
-                pen_x += sf.kern(p, gid);
+            if let Some((pf, pgid)) = prev {
+                if std::ptr::eq(pf, font as *const FontArc) {
+                    pen_x += sf.kern(pgid, gid);
+                }
             }
             let g = gid.with_scale_and_position(scale, ab_glyph::point(pen_x, 0.0));
             if let Some(og) = font.outline_glyph(g) {
@@ -206,10 +270,10 @@ fn draw_centered_text(
                 max_x = max_x.max(bb.max.x);
                 min_y = min_y.min(bb.min.y);
                 max_y = max_y.max(bb.max.y);
-                glyphs.push(og);
+                glyphs.push((og, is_bold));
             }
             pen_x += sf.h_advance(gid);
-            prev = Some(gid);
+            prev = Some((font as *const FontArc, gid));
         }
         if glyphs.is_empty() {
             return;
@@ -218,7 +282,7 @@ fn draw_centered_text(
         let off_y = cy - (min_y + max_y) * 0.5;
         let (iw, ih) = img.dimensions();
 
-        for og in glyphs {
+        for (og, is_bold) in glyphs {
             let bb = og.px_bounds();
             og.draw(|gx, gy, cov| {
                 if cov <= 0.004 {
@@ -228,6 +292,10 @@ fn draw_centered_text(
                 let py = (bb.min.y + gy as f32 + off_y).round() as i32;
                 if px >= 0 && py >= 0 && px < iw as i32 && py < ih as i32 {
                     blend_pixel(img, px as u32, py as u32, color, cov);
+                    // Synthesize crisp bold weight when falling back to light/regular fonts (e.g. WASM)
+                    if !is_bold && px + 1 < iw as i32 {
+                        blend_pixel(img, (px + 1) as u32, py as u32, color, cov * 0.55);
+                    }
                 }
             });
         }

@@ -38,8 +38,8 @@ fn win_drag_out(files: &[PathBuf], image: Option<&RgbaImage>) -> Result<bool, Dr
         FORMATETC, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
     };
     use windows::Win32::System::Ole::{
-        DoDragDrop, IDropSource, IDropSource_Impl, OleInitialize, CF_DIB, CF_HDROP, DROPEFFECT,
-        DROPEFFECT_COPY,
+        DoDragDrop, IDropSource, IDropSource_Impl, OleInitialize, OleUninitialize, CF_DIB,
+        CF_HDROP, DROPEFFECT, DROPEFFECT_COPY,
     };
     use windows::Win32::System::SystemServices::{MK_LBUTTON, MK_RBUTTON, MODIFIERKEYS_FLAGS};
     use windows::Win32::UI::Shell::SHCreateStdEnumFmtEtc;
@@ -153,11 +153,16 @@ fn win_drag_out(files: &[PathBuf], image: Option<&RgbaImage>) -> Result<bool, Dr
 
         fn GetCanonicalFormatEtc(
             &self,
-            _pformatectin: *const FORMATETC,
+            pformatectin: *const FORMATETC,
             pformatetcout: *mut FORMATETC,
         ) -> HRESULT {
             if !pformatetcout.is_null() {
                 unsafe {
+                    if !pformatectin.is_null() {
+                        *pformatetcout = *pformatectin;
+                    } else {
+                        *pformatetcout = FORMATETC::default();
+                    }
                     (*pformatetcout).ptd = std::ptr::null_mut();
                 }
             }
@@ -207,10 +212,24 @@ fn win_drag_out(files: &[PathBuf], image: Option<&RgbaImage>) -> Result<bool, Dr
     .into();
     let drop_source: IDropSource = SimpleDropSource.into();
 
+    struct OleGuard;
+    impl Drop for OleGuard {
+        fn drop(&mut self) {
+            unsafe {
+                OleUninitialize();
+            }
+        }
+    }
+
     unsafe {
-        let _ = OleInitialize(None);
+        OleInitialize(None)
+            .map_err(|e| DragOutError::Failed(format!("OleInitialize failed: {e}")))?;
+        let _ole_guard = OleGuard;
         let mut effect = DROPEFFECT::default();
         let hr = DoDragDrop(&data_obj, &drop_source, DROPEFFECT_COPY, &mut effect);
+        if hr.is_err() {
+            return Err(DragOutError::Failed(format!("DoDragDrop returned {hr:?}")));
+        }
         Ok(hr == DRAGDROP_S_DROP && effect != DROPEFFECT(0))
     }
 }

@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#0D0D0D" />
+    <meta name="description" content="TokenTool — Fast, 100% local WebAssembly VTT Token Studio for RPG portraits, custom frames, 3D pop-outs, batch tokens, printable standees, and animations." />
+    <title>TokenTool — VTT Token Studio</title>
+    <link data-trunk rel="copy-file" href="assets/brand/logo.svg" />
+    <link data-trunk rel="copy-file" href="assets/brand/tokentool.ico" />
+    <link data-trunk rel="copy-file" href="assets/brand/apple-touch-icon.png" />
+    <link rel="icon" type="image/svg+xml" href="./logo.svg" />
+    <link rel="icon" href="./tokentool.ico" sizes="any" />
+    <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
+    <link data-trunk rel="rust" href="Cargo.toml" data-bin="tokentool" data-wasm-opt="z" data-wasm-opt-params="--enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-reference-types" />
+    <style>
+        html, body {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            background: #0D0D0D;
+            color: #ECEEEF;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+            -webkit-font-smoothing: antialiased;
+            user-select: none;
+            -webkit-user-select: none;
+        }
+        #tokentool_canvas {
+            position: fixed;
+            inset: 0;
+            width: 100vw;
+            height: 100vh;
+            display: block;
+            outline: none;
+            background: #0D0D0D;
+        }
+        #loading_overlay {
+            position: fixed;
+            inset: 0;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            gap: 14px;
+            background: #0D0D0D;
+            z-index: 10;
+        }
+        .tt-loading-logo {
+            width: 64px;
+            height: 64px;
+            filter: drop-shadow(0 6px 18px rgba(0, 168, 255, 0.22));
+        }
+        .tt-spinner {
+            width: 24px;
+            height: 24px;
+            border-radius: 50%;
+            border: 2.5px solid #262A30;
+            border-top-color: #3574D4;
+            animation: tt-spin 0.8s linear infinite;
+        }
+        .tt-loading-title {
+            font-size: 15px;
+            font-weight: 600;
+            letter-spacing: 0.02em;
+            color: #ECEEEF;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+        .tt-loading-ver {
+            font-size: 11px;
+            font-weight: 500;
+            color: #7CC8FF;
+            background: #162338;
+            border: 1px solid #284168;
+            padding: 1px 6px;
+            border-radius: 999px;
+        }
+        .tt-loading-sub {
+            font-size: 11.5px;
+            color: #7E8794;
+        }
+        @keyframes tt-spin {
+            to { transform: rotate(360deg); }
+        }
+    </style>
+</head>
+<body>
+    <canvas id="tokentool_canvas"></canvas>
+    <div id="loading_overlay" role="status" aria-live="polite">
+        <img src="./logo.svg" alt="TokenTool" class="tt-loading-logo" width="64" height="64" />
+        <div class="tt-loading-title">TokenTool <span class="tt-loading-ver">v1.0.0</span></div>
+        <div class="tt-spinner"></div>
+        <div class="tt-loading-sub">Starting WebAssembly studio (100% local in browser)...</div>
+    </div>
+    <script>
+        // Detect direct file:// opens (browsers block WebAssembly ES modules over file:// due to CORS)
+        // and show actionable instructions instead of spinning indefinitely.
+        if (window.location.protocol === "file:") {
+            var ov = document.getElementById("loading_overlay");
+            if (ov) {
+                ov.innerHTML =
+                    "<div style='max-width:460px;text-align:center;line-height:1.5;padding:24px;background:#171717;border:1px solid #2C2B2B;border-radius:4px'>" +
+                    "<div style='font-size:14px;font-weight:600;color:#ECEEEF;margin-bottom:8px'>TokenTool Browser needs a local HTTP server</div>" +
+                    "<div style='font-size:12px;color:#A8A8A8;margin-bottom:12px'>Browsers block WebAssembly modules when opened directly via <code>file://</code>.</div>" +
+                    "<div style='font-size:12px;color:#ECEEEF;background:#0D0D0D;padding:10px;border-radius:3px;font-family:monospace'>Double-click <b>Launch_TokenTool_Web.bat</b><br/>or run: <b>.\\build_web.ps1 serve-dist -Open</b></div>" +
+                    "</div>";
+            }
+        }
+
+        window.addEventListener("TrunkApplicationStartupFailed", function (e) {
+            var ov = document.getElementById("loading_overlay");
+            if (ov) {
+                var msg = (e && e.detail && e.detail.error) ? String(e.detail.error) : "Unknown WebAssembly startup error";
+                ov.textContent = "";
+                var box = document.createElement("div");
+                box.setAttribute("style", "max-width:480px;text-align:center;padding:20px;background:#171717;border:1px solid #5A2A2A;border-radius:4px;color:#F28B82;font-family:monospace;font-size:12px;white-space:pre-wrap");
+                box.textContent = "Failed to start TokenTool WebAssembly:\n\n" + msg;
+                ov.appendChild(box);
+            }
+        });
+
+        // Prevent browser Save/Open/Print/Search-bar/Page-Zoom popups from intercepting TokenTool shortcuts,
+        // in CAPTURE phase (true) so this runs BEFORE eframe calls stopPropagation() on the canvas!
+        window.addEventListener("keydown", function (e) {
+            if (e.ctrlKey || e.metaKey) {
+                var k = (e.key || "").toLowerCase();
+                if (
+                    k === "s" || k === "o" || k === "p" || k === "e" || k === "m" ||
+                    k === "=" || k === "+" || k === "-" || k === "0" || k === "1" ||
+                    (e.shiftKey && (k === "x" || k === "b" || k === "f" || k === "p" || k === "a"))
+                ) {
+                    e.preventDefault();
+                }
+            }
+        }, true);
+
+        // Prevent browser page zoom on Ctrl+Wheel over the canvas so TokenTool handles Viewport Zoom smoothly.
+        window.addEventListener("wheel", function (e) {
+            if (e.ctrlKey || e.metaKey) {
+                e.preventDefault();
+            }
+        }, { passive: false });
+
+        // Suppress default right-click context menu on the canvas so canvas panning/tools stay clean.
+        window.addEventListener("contextmenu", function (e) {
+            if (e.target && e.target.id === "tokentool_canvas") {
+                e.preventDefault();
+            }
+        });
+    </script>
+</body>
+</html>

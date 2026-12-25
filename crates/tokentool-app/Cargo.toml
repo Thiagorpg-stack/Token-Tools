@@ -2,6 +2,9 @@
 name = "tokentool-app"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description.workspace = true
 
 [[bin]]
 name = "tokentool"
@@ -20,8 +23,20 @@ eframe.workspace = true
 egui.workspace = true
 image.workspace = true
 image-webp.workspace = true
-rayon.workspace = true
+serde.workspace = true
+toml.workspace = true
 zip.workspace = true
 tracing.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+eframe = { workspace = true, features = ["x11", "wayland"] }
+rayon.workspace = true
 tracing-subscriber.workspace = true
 walkdir.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+web-time.workspace = true
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+console_error_panic_hook.workspace = true
+web-sys = { workspace = true, features = ["Window", "Document", "HtmlCanvasElement", "Element", "Storage"] }

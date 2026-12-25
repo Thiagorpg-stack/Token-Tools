@@ -4,10 +4,52 @@ use regex::Regex;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-/// Exact sanitization pattern from `AppConstants.VALID_FILE_NAME_REPLACEMENT_PATTERN`.
-fn sanitize_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[^a-zA-Z0-9._ `~!@#$%^&()\-=+\[\]{}',]").unwrap())
+/// Characters disallowed in filenames on Windows/macOS/Linux (preserves Unicode accents like `Dragão`).
+#[inline]
+fn is_forbidden_filename_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'
+        )
+}
+
+fn is_windows_reserved_stem(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Live-typing sanitizer: strips only OS-forbidden characters (`<>:"/\|?*` and control chars)
+/// while keeping Unicode letters/accents (`Dragão`, `Ameaça`) and spaces intact during editing.
+pub fn strip_invalid_filename_chars(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if is_forbidden_filename_char(c) { '_' } else { c })
+        .collect()
 }
 
 /// Exact URL basename extraction regex from `FileSaveUtil.searchURL`.
@@ -16,14 +58,20 @@ fn url_image_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"([\w-]+)\.(?i:psd|png|gif|jpg|jpeg|bmp|webp)").unwrap())
 }
 
-/// URL-decodes UTF-8 and replaces invalid filename characters with `_`.
+/// URL-decodes UTF-8, replaces OS-forbidden filename characters with `_` (preserving Unicode accents),
+/// strips trailing Windows dots/spaces, blocks `.`/`..`, and neutralizes Windows reserved device names.
 pub fn clean_file_name(raw: &str) -> String {
     let decoded = percent_decode_str(raw).decode_utf8_lossy();
-    let cleaned = sanitize_regex().replace_all(&decoded, "_").into_owned();
-    // Prevent path traversal or trailing dots/spaces on Windows
-    cleaned
-        .trim_matches(|c: char| c == '/' || c == '\\')
-        .to_string()
+    let replaced = strip_invalid_filename_chars(&decoded);
+    let trimmed = replaced.trim_start().trim_end_matches([' ', '.']);
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return String::new();
+    }
+    if is_windows_reserved_stem(trimmed) {
+        format!("_{trimmed}")
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// Extracts an image stem from a URL (matching `FileSaveUtil.searchURL`).
@@ -110,7 +158,16 @@ pub fn unique_file_path(dir: &Path, preferred_stem: &str, ext: &str) -> PathBuf 
             c
         }
     };
-    let ext = ext.trim_start_matches('.');
+    let ext_clean: String = ext
+        .trim_start_matches('.')
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    let ext = if ext_clean.is_empty() {
+        "png"
+    } else {
+        ext_clean.as_str()
+    };
     let candidate = dir.join(format!("{clean_stem}.{ext}"));
     if !candidate.exists() {
         return candidate;

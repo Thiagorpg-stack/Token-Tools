@@ -36,12 +36,38 @@ pub const MAX_OVERLAY_SIZE: u32 = 10_000;
 pub const DEFAULT_OVERLAY_SIZE: u32 = 256;
 pub const MAX_RECENT_OVERLAYS: usize = 10;
 pub const THUMB_SIZE: u32 = 100;
-pub const DEFAULT_WINDOW_WIDTH: f32 = 825.0;
-pub const DEFAULT_WINDOW_HEIGHT: f32 = 825.0;
+pub const DEFAULT_WINDOW_WIDTH: f32 = 1280.0;
+pub const DEFAULT_WINDOW_HEIGHT: f32 = 800.0;
 pub const DEFAULT_TOKEN_NAME: &str = "token";
 pub const DEFAULT_FILE_SUFFIX: &str = "0001";
 pub const DEFAULT_PORTRAIT_SUFFIX: &str = " [Portrait]";
-pub const RPTOOLS_URL: &str = "http://www.rptools.net";
+pub const RPTOOLS_URL: &str = "https://www.rptools.net";
+
+/// Returns `true` if `path` is a Windows UNC / SMB network share or device path (`\\server\share`,
+/// `//server/share`, `\\?\UNC\...`, `\\.\...`), which could trigger unsolicited outbound SMB/NTLM
+/// authentication when probed on Windows.
+pub fn is_unsafe_unc_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    s.starts_with(r"\\") || s.starts_with("//")
+}
+
+#[inline]
+fn clean_f32(v: f32, default: f32, min: f32, max: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(min, max)
+    } else {
+        default
+    }
+}
+
+#[inline]
+fn clean_f64(v: f64, default: f64, min: f64, max: f64) -> f64 {
+    if v.is_finite() {
+        v.clamp(min, max)
+    } else {
+        default
+    }
+}
 
 /// Snap to next larger or smaller preset size when stepping while aspect-locked.
 pub fn step_overlay_size(current: u32, increase: bool) -> u32 {
@@ -136,6 +162,7 @@ impl Default for ActiveLayer {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LayerTransform {
     pub translate_x: f64,
     pub translate_y: f64,
@@ -216,6 +243,13 @@ impl LayerTransform {
         self.translate_x += dx;
         self.translate_y += dy;
     }
+
+    pub fn sanitize(&mut self) {
+        self.translate_x = clean_f64(self.translate_x, 0.0, -50_000.0, 50_000.0);
+        self.translate_y = clean_f64(self.translate_y, 0.0, -50_000.0, 50_000.0);
+        self.scale = clean_f64(self.scale, 1.0, 0.02, 50.0);
+        self.rotation_deg = clean_f64(self.rotation_deg, 0.0, -360.0, 360.0);
+    }
 }
 
 fn default_shadow_blur() -> f32 {
@@ -281,9 +315,18 @@ impl OverlayTint {
             && self.brightness.abs() < 0.005
             && self.tint_color[3] == 0
     }
+
+    pub fn sanitize(&mut self) {
+        self.hue_shift_deg = clean_f32(self.hue_shift_deg, 0.0, -180.0, 180.0);
+        self.saturation = clean_f32(self.saturation, 0.0, -1.0, 1.0);
+        self.brightness = clean_f32(self.brightness, 0.0, -1.0, 1.0);
+        self.inner_shadow_opacity = clean_f32(self.inner_shadow_opacity, 0.0, 0.0, 1.0);
+        self.inner_shadow_blur = clean_f32(self.inner_shadow_blur, 6.0, 0.0, 24.0);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PortraitEffects {
     /// 0.0..=1.0
     pub opacity: f32,
@@ -348,6 +391,18 @@ impl PortraitEffects {
             || self.grayscale
             || self.invert
             || self.tint_color[3] > 0
+    }
+
+    pub fn sanitize(&mut self) {
+        self.opacity = clean_f32(self.opacity, 1.0, 0.0, 1.0);
+        self.blur_radius = clean_f32(self.blur_radius, 0.0, 0.0, 63.0);
+        self.glow_level = clean_f32(self.glow_level, 0.0, 0.0, 1.0);
+        self.brightness = clean_f32(self.brightness, 0.0, -1.0, 1.0);
+        self.contrast = clean_f32(self.contrast, 0.0, -1.0, 1.0);
+        self.saturation = clean_f32(self.saturation, 0.0, -1.0, 1.0);
+        self.hue_shift_deg = clean_f32(self.hue_shift_deg, 0.0, -180.0, 180.0);
+        self.outer_shadow_opacity = clean_f32(self.outer_shadow_opacity, 0.0, 0.0, 1.0);
+        self.outer_shadow_blur = clean_f32(self.outer_shadow_blur, 6.0, 0.0, 24.0);
     }
 }
 
@@ -436,6 +491,15 @@ impl Default for TokenBadge {
     }
 }
 
+impl TokenBadge {
+    pub fn sanitize(&mut self) {
+        self.size_ratio = clean_f32(self.size_ratio, 0.26, 0.14, 0.45);
+        if self.text.chars().count() > 64 {
+            self.text = self.text.chars().take(64).collect();
+        }
+    }
+}
+
 /// Non-destructive per-portrait masks stored in portrait-local pixel coordinates
 /// so zooming, panning, rotating, or swapping overlays keeps cuts & pop-outs aligned!
 #[derive(Clone, Debug, Default)]
@@ -492,6 +556,7 @@ impl PortraitMasks {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TokenComposition {
     /// RGBA sRGB color; alpha == 0 means transparent (no fill).
     pub background_color: [u8; 4],
@@ -543,8 +608,31 @@ impl Default for TokenComposition {
     }
 }
 
+impl TokenComposition {
+    pub fn sanitize(&mut self) {
+        self.background_transform.sanitize();
+        self.portrait_transform.sanitize();
+        self.portrait_effects.sanitize();
+        self.overlay_tint.sanitize();
+        self.badge.sanitize();
+        self.overlay_width = self.overlay_width.clamp(MIN_OVERLAY_SIZE, 4096);
+        self.overlay_height = self.overlay_height.clamp(MIN_OVERLAY_SIZE, 4096);
+        self.overlay_opacity = clean_f32(self.overlay_opacity, 1.0, 0.0, 1.0);
+        self.export_quality = self.export_quality.clamp(1, 100);
+        if self
+            .overlay_path
+            .as_deref()
+            .map(is_unsafe_unc_path)
+            .unwrap_or(false)
+        {
+            self.overlay_path = None;
+        }
+    }
+}
+
 /// Reusable campaign/faction visual style preset (serializable to `.ttstyle` TOML).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct StylePreset {
     pub name: String,
     pub overlay_path: Option<PathBuf>,
@@ -570,7 +658,47 @@ pub struct StylePreset {
     pub export_quality: u8,
 }
 
+impl Default for StylePreset {
+    fn default() -> Self {
+        Self {
+            name: "Preset".to_string(),
+            overlay_path: None,
+            overlay_width: DEFAULT_OVERLAY_SIZE,
+            overlay_height: DEFAULT_OVERLAY_SIZE,
+            overlay_aspect_locked: true,
+            overlay_opacity: 1.0,
+            overlay_use_as_base: false,
+            clip_portrait: true,
+            auto_crop_export: true,
+            overlay_tint: OverlayTint::default(),
+            background_color: [0, 0, 0, 0],
+            portrait_effects: PortraitEffects::default(),
+            badge: TokenBadge::default(),
+            token_format: OutputImageFormat::Webp,
+            export_quality: default_export_quality(),
+        }
+    }
+}
+
 impl StylePreset {
+    pub fn sanitize(&mut self) {
+        self.overlay_width = self.overlay_width.clamp(MIN_OVERLAY_SIZE, 4096);
+        self.overlay_height = self.overlay_height.clamp(MIN_OVERLAY_SIZE, 4096);
+        self.overlay_opacity = clean_f32(self.overlay_opacity, 1.0, 0.0, 1.0);
+        self.overlay_tint.sanitize();
+        self.portrait_effects.sanitize();
+        self.badge.sanitize();
+        self.export_quality = self.export_quality.clamp(1, 100);
+        if self
+            .overlay_path
+            .as_deref()
+            .map(is_unsafe_unc_path)
+            .unwrap_or(false)
+        {
+            self.overlay_path = None;
+        }
+    }
+
     pub fn from_current(name: String, comp: &TokenComposition, save: &SaveOptions) -> Self {
         Self {
             name,
@@ -659,6 +787,7 @@ pub struct LoadedOverlay {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SaveOptions {
     pub token_name: String,
     pub use_file_numbering: bool,
@@ -703,6 +832,7 @@ impl SaveOptions {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WindowGeometry {
     pub x: f32,
     pub y: f32,
@@ -722,6 +852,7 @@ impl Default for WindowGeometry {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PdfPreferences {
     pub save_format: OutputImageFormat,
     pub min_export_dimension: u32,
@@ -740,7 +871,205 @@ impl Default for PdfPreferences {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UiExperienceMode {
+    Simple,
+    Pro,
+}
+
+impl Default for UiExperienceMode {
+    fn default() -> Self {
+        Self::Simple
+    }
+}
+
+/// One-click atmospheric portrait & border mood presets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoodPreset {
+    Original,
+    Spectral,
+    Petrified,
+    CrimsonRage,
+    ShadowInvert,
+    SoftDream,
+}
+
+impl MoodPreset {
+    pub const ALL: &'static [MoodPreset] = &[
+        Self::Original,
+        Self::Spectral,
+        Self::Petrified,
+        Self::CrimsonRage,
+        Self::ShadowInvert,
+        Self::SoftDream,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Original => "Original",
+            Self::Spectral => "Spectral",
+            Self::Petrified => "Petrified",
+            Self::CrimsonRage => "Crimson Rage",
+            Self::ShadowInvert => "Shadow Invert",
+            Self::SoftDream => "Soft Dream",
+        }
+    }
+
+    pub fn apply_to(self, fx: &mut PortraitEffects, tint: &mut OverlayTint) {
+        *fx = PortraitEffects::default();
+        match self {
+            Self::Original => {
+                tint.tint_color = [255, 255, 255, 0];
+            }
+            Self::Spectral => {
+                fx.saturation = -0.55;
+                fx.brightness = 0.10;
+                fx.glow_level = 0.35;
+                fx.tint_color = [85, 215, 235, 130];
+                fx.outer_shadow_opacity = 0.45;
+                fx.outer_shadow_blur = 8.0;
+                tint.tint_color = [65, 215, 235, 165];
+            }
+            Self::Petrified => {
+                fx.grayscale = true;
+                fx.contrast = 0.25;
+                fx.brightness = -0.06;
+                fx.tint_color = [175, 175, 170, 60];
+                tint.tint_color = [110, 114, 122, 180];
+            }
+            Self::CrimsonRage => {
+                fx.contrast = 0.22;
+                fx.saturation = 0.25;
+                fx.tint_color = [225, 45, 45, 110];
+                fx.outer_shadow_opacity = 0.55;
+                fx.outer_shadow_blur = 7.0;
+                tint.tint_color = [220, 45, 45, 175];
+            }
+            Self::ShadowInvert => {
+                fx.invert = true;
+                fx.contrast = 0.18;
+                fx.glow_level = 0.20;
+                fx.tint_color = [130, 65, 225, 95];
+                tint.tint_color = [90, 55, 150, 185];
+            }
+            Self::SoftDream => {
+                fx.blur_radius = 1.2;
+                fx.glow_level = 0.42;
+                fx.brightness = 0.08;
+                fx.saturation = -0.10;
+                fx.tint_color = [245, 205, 160, 55];
+                tint.tint_color = [235, 180, 40, 115];
+            }
+        }
+    }
+}
+
+/// One-click Virtual Tabletop export platform presets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VttExportPreset {
+    FoundryVtt,
+    Roll20,
+    OwlbearRodeo,
+    FoundryDynamicRing,
+    MapToolRptok,
+    DiscordAvatar,
+}
+
+impl VttExportPreset {
+    pub const ALL: &'static [VttExportPreset] = &[
+        Self::FoundryVtt,
+        Self::Roll20,
+        Self::OwlbearRodeo,
+        Self::FoundryDynamicRing,
+        Self::MapToolRptok,
+        Self::DiscordAvatar,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FoundryVtt => "Foundry VTT",
+            Self::Roll20 => "Roll20",
+            Self::OwlbearRodeo => "Owlbear Rodeo",
+            Self::FoundryDynamicRing => "Foundry Ring",
+            Self::MapToolRptok => "MapTool .rptok",
+            Self::DiscordAvatar => "Discord Avatar",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Self::FoundryVtt => "280px WebP • 90% • Crisp HD",
+            Self::Roll20 => "140px PNG • Lightweight",
+            Self::OwlbearRodeo => "256px WebP • Alpha",
+            Self::FoundryDynamicRing => "Subject PNG • Dynamic Ring",
+            Self::MapToolRptok => "256px PNG • Packed .rptok",
+            Self::DiscordAvatar => "512px PNG • High-Res",
+        }
+    }
+
+    pub fn apply_to(
+        self,
+        comp: &mut TokenComposition,
+        save: &mut SaveOptions,
+        grid_base_px: &mut u32,
+    ) {
+        match self {
+            Self::FoundryVtt => {
+                comp.overlay_width = 280;
+                comp.overlay_height = 280;
+                comp.overlay_aspect_locked = true;
+                comp.export_quality = 90;
+                save.token_format = OutputImageFormat::Webp;
+                save.export_rptok = false;
+                *grid_base_px = 140;
+            }
+            Self::Roll20 => {
+                comp.overlay_width = 140;
+                comp.overlay_height = 140;
+                comp.overlay_aspect_locked = true;
+                comp.export_quality = 90;
+                save.token_format = OutputImageFormat::Png;
+                save.export_rptok = false;
+                *grid_base_px = 70;
+            }
+            Self::OwlbearRodeo => {
+                comp.overlay_width = 256;
+                comp.overlay_height = 256;
+                comp.overlay_aspect_locked = true;
+                comp.export_quality = 90;
+                save.token_format = OutputImageFormat::Webp;
+                save.export_rptok = false;
+                *grid_base_px = 256;
+            }
+            Self::FoundryDynamicRing => {
+                comp.overlay_width = 400;
+                comp.overlay_height = 400;
+                comp.overlay_aspect_locked = true;
+                save.token_format = OutputImageFormat::Png;
+                save.export_rptok = false;
+            }
+            Self::MapToolRptok => {
+                comp.overlay_width = 256;
+                comp.overlay_height = 256;
+                comp.overlay_aspect_locked = true;
+                save.token_format = OutputImageFormat::Png;
+                save.export_rptok = true;
+                *grid_base_px = 256;
+            }
+            Self::DiscordAvatar => {
+                comp.overlay_width = 512;
+                comp.overlay_height = 512;
+                comp.overlay_aspect_locked = true;
+                save.token_format = OutputImageFormat::Png;
+                save.export_rptok = false;
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppConfig {
     pub composition: TokenComposition,
     pub save_options: SaveOptions,
@@ -756,6 +1085,14 @@ pub struct AppConfig {
     pub map_preview_style: MapPreviewStyle,
     #[serde(default)]
     pub style_presets: Vec<StylePreset>,
+    #[serde(default)]
+    pub ui_mode: UiExperienceMode,
+    #[serde(default = "default_true")]
+    pub show_simple_notice: bool,
+    #[serde(default = "default_true")]
+    pub show_rulers: bool,
+    #[serde(default = "default_true")]
+    pub batch_pdf_drawer_open: bool,
     pub last_save_file: Option<PathBuf>,
     pub last_portrait_dir: Option<PathBuf>,
     pub last_background_dir: Option<PathBuf>,
@@ -779,6 +1116,10 @@ impl Default for AppConfig {
             show_map_preview: false,
             map_preview_style: MapPreviewStyle::DungeonStone,
             style_presets: Vec::new(),
+            ui_mode: UiExperienceMode::Simple,
+            show_simple_notice: true,
+            show_rulers: true,
+            batch_pdf_drawer_open: true,
             last_save_file: None,
             last_portrait_dir: None,
             last_background_dir: None,
@@ -793,6 +1134,32 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    pub fn sanitize(&mut self) {
+        self.composition.sanitize();
+        self.grid_base_px = self.grid_base_px.clamp(32, 1024);
+        self.recent_overlays.retain(|p| !is_unsafe_unc_path(p));
+        self.favorite_overlays.retain(|p| !is_unsafe_unc_path(p));
+        for p in &mut self.style_presets {
+            p.sanitize();
+        }
+        self.window_main.width = clean_f32(self.window_main.width, DEFAULT_WINDOW_WIDTH, 920.0, 8192.0);
+        self.window_main.height = clean_f32(self.window_main.height, DEFAULT_WINDOW_HEIGHT, 600.0, 8192.0);
+        if !self.window_main.x.is_finite() {
+            self.window_main.x = 100.0;
+        }
+        if !self.window_main.y.is_finite() {
+            self.window_main.y = 100.0;
+        }
+        if self
+            .custom_overlay_dir
+            .as_deref()
+            .map(is_unsafe_unc_path)
+            .unwrap_or(false)
+        {
+            self.custom_overlay_dir = None;
+        }
+    }
+
     /// Push a path to the LRU recent overlays list (most-recent first, capped at 10).
     pub fn push_recent_overlay(&mut self, path: PathBuf) {
         self.recent_overlays.retain(|p| p != &path);
@@ -812,5 +1179,61 @@ impl AppConfig {
             self.favorite_overlays.push(path);
             true
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_config_defaults_and_backwards_compat_toml() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.ui_mode, UiExperienceMode::Simple);
+        assert!(cfg.show_simple_notice);
+        assert!(cfg.show_rulers);
+        assert!(cfg.batch_pdf_drawer_open);
+        assert_eq!(cfg.window_main.width, 1280.0);
+        assert_eq!(cfg.window_main.height, 800.0);
+
+        // Strip newly added keys to verify legacy config.toml files deserialize cleanly.
+        let serialized = toml::to_string(&cfg).expect("serialize");
+        let legacy: String = serialized
+            .lines()
+            .filter(|l| {
+                !l.starts_with("ui_mode")
+                    && !l.starts_with("show_simple_notice")
+                    && !l.starts_with("show_rulers")
+                    && !l.starts_with("batch_pdf_drawer_open")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let parsed: AppConfig = toml::from_str(&legacy).expect("legacy deserialize");
+        assert_eq!(parsed.ui_mode, UiExperienceMode::Simple);
+        assert!(parsed.show_simple_notice);
+        assert!(parsed.show_rulers);
+        assert!(parsed.batch_pdf_drawer_open);
+    }
+
+    #[test]
+    fn mood_and_vtt_presets_apply_cleanly() {
+        let mut fx = PortraitEffects::default();
+        let mut tint = OverlayTint::default();
+        MoodPreset::Petrified.apply_to(&mut fx, &mut tint);
+        assert!(fx.grayscale);
+        MoodPreset::Original.apply_to(&mut fx, &mut tint);
+        assert!(!fx.grayscale);
+        assert_eq!(tint.tint_color[3], 0);
+
+        let mut comp = TokenComposition::default();
+        let mut save = SaveOptions::default();
+        let mut base = 140;
+        VttExportPreset::Roll20.apply_to(&mut comp, &mut save, &mut base);
+        assert_eq!(comp.overlay_width, 140);
+        assert_eq!(save.token_format, OutputImageFormat::Png);
+        assert_eq!(base, 70);
+
+        VttExportPreset::MapToolRptok.apply_to(&mut comp, &mut save, &mut base);
+        assert!(save.export_rptok);
     }
 }

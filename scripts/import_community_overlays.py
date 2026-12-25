@@ -9,6 +9,7 @@ Sources (all public GitHub repositories):
 """
 
 import argparse
+import html
 import os
 import shutil
 import subprocess
@@ -20,7 +21,17 @@ from PIL import Image
 def git_shallow_clone(url: str, dest: Path) -> bool:
     print(f"==> Cloning {url} ...")
     res = subprocess.run(
-        ["git", "clone", "--depth", "1", "--quiet", url, str(dest)],
+        [
+            "git",
+            "clone",
+            "-c",
+            "core.symlinks=false",
+            "--depth",
+            "1",
+            "--quiet",
+            url,
+            str(dest),
+        ],
         capture_output=True,
         text=True,
     )
@@ -51,7 +62,7 @@ def is_valid_overlay_image(path: Path) -> bool:
 
 
 def copy_validated(src: Path, dst_dir: Path, dst_name: str | None = None) -> bool:
-    if not src.is_file():
+    if src.is_symlink() or not src.is_file():
         return False
     if not is_valid_overlay_image(src):
         return False
@@ -75,23 +86,36 @@ def find_headless_browser() -> Path | None:
 
 
 def rasterize_svg_with_browser(browser: Path, svg_path: Path, out_png: Path, size: int = 512) -> bool:
-    """Render an SVG with transparent background to a crisp 512x512 RGBA PNG using headless Edge/Chrome."""
-    svg_text = svg_path.read_text(encoding="utf-8", errors="ignore")
-    html = (
-        f"<!doctype html><html><body style='margin:0;padding:0;background:transparent;"
-        f"width:{size}px;height:{size}px;overflow:hidden;'>"
-        f"<div style='width:{size}px;height:{size}px;display:flex;align-items:center;justify-content:center;'>"
-        f"{svg_text}</div></body></html>"
-    )
-    with tempfile.TemporaryDirectory() as td:
-        html_file = Path(td) / "render.html"
-        html_file.write_text(html, encoding="utf-8")
+    """Render an SVG safely via <img> inside an isolated headless browser profile (zero SVG script execution!)."""
+    if svg_path.is_symlink() or not svg_path.is_file():
+        return False
+    with tempfile.TemporaryDirectory(prefix="tokentool_svg_") as td:
+        td_path = Path(td)
+        profile_dir = td_path / "profile"
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        local_svg = td_path / "frame.svg"
+        shutil.copy2(svg_path, local_svg)
+        safe_uri = html.escape(local_svg.as_uri(), quote=True)
+        # Loading SVG inside <img> disables all embedded JavaScript and external fetches per SVG/HTML spec.
+        page_html = (
+            f"<!doctype html><html><body style='margin:0;padding:0;background:transparent;"
+            f"width:{size}px;height:{size}px;overflow:hidden;'>"
+            f"<img src='{safe_uri}' style='width:{size}px;height:{size}px;display:block;object-fit:contain;'/>"
+            f"</body></html>"
+        )
+        html_file = td_path / "render.html"
+        html_file.write_text(page_html, encoding="utf-8")
         out_png.parent.mkdir(parents=True, exist_ok=True)
         res = subprocess.run(
             [
                 str(browser),
                 "--headless=new",
+                f"--user-data-dir={profile_dir}",
+                "--no-first-run",
+                "--disable-extensions",
+                "--disable-sync",
                 "--disable-gpu",
+                "--proxy-server=http://127.0.0.1:0",
                 "--default-background-color=00000000",
                 "--hide-scrollbars",
                 f"--window-size={size},{size}",

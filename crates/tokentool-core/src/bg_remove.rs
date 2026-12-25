@@ -246,15 +246,20 @@ pub fn paint_mask_stroke(
 
 /// Scanline even-odd polygon fill into `mask` (for Pop-Out Polygon Lasso).
 pub fn fill_mask_polygon(mask: &mut GrayImage, points: &[(f32, f32)], value: u8) {
-    if points.len() < 3 {
+    let (w, h) = mask.dimensions();
+    if points.len() < 3 || w == 0 || h == 0 {
         return;
     }
-    let (w, h) = mask.dimensions();
-    let mut min_y = h as f32;
-    let mut max_y = 0.0f32;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
     for &(_, y) in points {
-        min_y = min_y.min(y);
-        max_y = max_y.max(y);
+        if y.is_finite() {
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+    }
+    if !min_y.is_finite() || !max_y.is_finite() || max_y < 0.0 || min_y >= h as f32 {
+        return;
     }
     let y0 = (min_y.floor() as i32).clamp(0, h as i32 - 1);
     let y1 = (max_y.ceil() as i32).clamp(0, h as i32 - 1);
@@ -274,6 +279,9 @@ pub fn fill_mask_polygon(mask: &mut GrayImage, points: &[(f32, f32)], value: u8)
         }
         xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         for pair in xs.chunks_exact(2) {
+            if pair[1] < 0.0 || pair[0] >= w as f32 {
+                continue;
+            }
             let x_start = (pair[0].floor() as i32).clamp(0, w as i32 - 1);
             let x_end = (pair[1].ceil() as i32).clamp(0, w as i32 - 1);
             for x in x_start..=x_end {
@@ -412,6 +420,8 @@ pub fn compute_auto_popout_mask(
     }
 
     // 1. Ensure clean subject cutout (transparent background) so Pop-Out never floats a square background block!
+    // Guard against mismatched mask dimensions (defense-in-depth against portrait/mask desync).
+    let existing_erase = existing_erase.filter(|m| m.dimensions() == (pw, ph));
     let mut new_erase: Option<GrayImage> = None;
     let effective_erase: Option<&GrayImage> = if existing_erase.is_some() {
         existing_erase

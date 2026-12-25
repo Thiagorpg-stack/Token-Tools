@@ -1,6 +1,6 @@
-# TokenTool (Rust Reconstruction & Modernization)
+# TokenTool v1.0.0 — Native & WebAssembly VTT Token Studio
 
-A pure-Rust desktop & CLI reconstruction and modernization of **RPTools TokenTool v2.2.1**, preserving full compatibility with existing `~/.tokentool-rptools/overlays/` libraries (all 183+ shipped `.psd`, `.png`, and `.jpg` overlays) while fixing every reverse-engineered quirk and adding modern VTT & tabletop authoring studios.
+A fast, pure-Rust **Desktop (Windows x64 + CLI)** and **Browser WebAssembly** reconstruction and modernization of **RPTools TokenTool**, shipping out of the box with **24 original royalty-free procedural frames**, full English & Portuguese (`pt_BR`) localization, and full compatibility with existing `~/.tokentool-rptools/overlays/` libraries (`.psd`, `.png`, `.webp`, and `.jpg`).
 
 ## Key Features
 
@@ -47,11 +47,19 @@ Use the included PowerShell wrapper [`build.ps1`](build.ps1), which automaticall
 # Run all workspace unit & integration tests
 .\build.ps1 test --workspace
 
-# Build optimized release binary -> target\release\tokentool.exe
-.\build.ps1 build --release
+# Build optimized release binary -> target\release\tokentool.exe (with embedded PE icon & manifest)
+.\build.ps1 build --release --bin tokentool
 
-# Launch GUI
+# Launch Native Desktop GUI
 .\target\release\tokentool.exe
+
+# Build or serve the 100% local Browser WebAssembly edition -> dist-web\
+.\build_web.ps1 check
+.\build_web.ps1 build
+.\build_web.ps1 serve-dist -Open   # or double-click Launch_TokenTool_Web.bat
+
+# Package official portable Desktop & Web ZIP archives + SHA256SUMS.txt -> release\
+.\package_release.ps1
 
 # Headless CLI single-token rendering (faction tint, inner shadow, badge, smart AI cutout & framing)
 .\target\release\tokentool.exe render `
@@ -96,10 +104,12 @@ Use the included PowerShell wrapper [`build.ps1`](build.ps1), which automaticall
 ```
 
 ### CLI Flags
+- **`tokentool --help` / `--version`**: Global usage summary and version (`tokentool 1.0.0`); every subcommand also supports `--help`.
 - **`tokentool render`**: `--portrait`, `--background`, `--overlay`, `--out` (`.webp`, `.png`, `.jpg`, `.gif`, `.tif`, or `.rptok`), `--size <px>`, `--scale <f64>`, `--tint <r,g,b,a>`, `--inner-shadow <0..1>`, `--badge <text>`, `--grayscale`, `--flip-x`, `--auto-bg`, `--smart-bg`, `--smart-frame`, `--foundry-ring`, `--base` (Send to Back), `--unclipped`.
 - **`tokentool batch`**: `--input <dir>`, `--overlay <file>`, `--out <dir|file.zip>`, `--size <px>`, `--format <webp|png|jpg|gif|tif>`, `--tint <r,g,b,a>`, `--fit`, `--smart-frame`.
 - **`tokentool print`**: `--input <file|dir>`, `--out <sheet.pdf>`, `--mode <tokens|standees>`, `--paper <a4|letter>`, `--landscape`, `--size-mm <f32>`, `--copies <n>`, `--silhouette-back`, `--color-back`, `--no-guides`.
 - **`tokentool animate`**: `--portrait <file>`, `--overlay <file>`, `--out <file.webp|file.gif>`, `--effect <spin|pulse|shimmer|float|hue>`, `--frames <n>`, `--fps <n>`, `--size <px>`, `--color <r,g,b,a>`, `--smart-frame`.
+- **`tokentool thumb`**: `--in <overlay>` `--out <thumb.png>` `[--size 100]` — renders crisp thumbnails for `.psd`/`.webp`/`.png` overlays (used by `pack_web_overlays.ps1`).
 
 ## Optional Add-Ons
 
