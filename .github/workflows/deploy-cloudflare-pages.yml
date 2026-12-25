@@ -1,0 +1,142 @@
+name: Deploy WebAssembly to Cloudflare Pages
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "README.md"
+      - "LICENSE"
+      - "scripts/**"
+      - ".github/workflows/release.yml"
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  deployments: write
+
+concurrency:
+  group: cloudflare-pages-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TRUNK_VERSION: "0.22.3"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-deploy:
+    name: Build WASM & Deploy (Cloudflare Pages)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (wasm32)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify wasm32 workspace compilation
+        run: cargo check --target wasm32-unknown-unknown --workspace
+
+      - name: Install Trunk v${{ env.TRUNK_VERSION }} (verified SHA-256)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCHIVE="trunk-x86_64-unknown-linux-gnu.tar.gz"
+          BASE_URL="https://github.com/trunk-rs/trunk/releases/download/v${TRUNK_VERSION}"
+          curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "/tmp/${ARCHIVE}"
+          curl -fsSL "${BASE_URL}/${ARCHIVE}.sha256" -o "/tmp/${ARCHIVE}.sha256"
+          EXPECTED="$(awk '{print $1}' "/tmp/${ARCHIVE}.sha256")"
+          echo "${EXPECTED}  /tmp/${ARCHIVE}" | sha256sum -c -
+          mkdir -p "${HOME}/.local/bin"
+          tar -xzf "/tmp/${ARCHIVE}" -C "${HOME}/.local/bin"
+          chmod +x "${HOME}/.local/bin/trunk"
+          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+          "${HOME}/.local/bin/trunk" --version
+
+      - name: Build optimized WebAssembly release bundle
+        working-directory: crates/tokentool-app
+        run: trunk build --release --public-url "./"
+
+      - name: Prepare Cloudflare Pages headers & verify bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -f dist-web/.trunk-lock
+          test -f dist-web/index.html
+          test -f dist-web/logo.svg
+          test -f dist-web/tokentool.ico
+          test -f dist-web/apple-touch-icon.png
+          ls -lh dist-web/
+
+          cat <<'EOF' > dist-web/_headers
+          /*
+            X-Content-Type-Options: nosniff
+            X-Frame-Options: SAMEORIGIN
+            Referrer-Policy: no-referrer
+
+          /index.html
+            Cache-Control: public, max-age=0, must-revalidate
+
+          /*.wasm
+            Content-Type: application/wasm
+            Cache-Control: public, max-age=31536000, immutable
+
+          /*.js
+            Cache-Control: public, max-age=31536000, immutable
+          EOF
+
+      - name: Upload dist-web artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tokentool-web-dist
+          path: dist-web/
+          retention-days: 14
+
+      - name: Check Cloudflare credentials
+        id: cf_check
+        shell: bash
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -n "${CF_TOKEN}" ] && [ -n "${CF_ACCOUNT}" ]; then
+            echo "ready=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "ready=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Deploy to Cloudflare Pages
+        if: steps.cf_check.outputs.ready == 'true'
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: >-
+            pages deploy dist-web
+            --project-name=${{ vars.CLOUDFLARE_PAGES_PROJECT || 'tokentool' }}
+            --branch=${{ github.head_ref || github.ref_name }}
+
+      - name: Cloudflare Pages setup instructions (when secrets are not configured)
+        if: steps.cf_check.outputs.ready != 'true'
+        shell: bash
+        run: |
+          cat <<'EOF' >> "${GITHUB_STEP_SUMMARY}"
+          ### WebAssembly build succeeded — Cloudflare Pages secrets not configured yet
+
+          The static site bundle (`dist-web/`) was built cleanly and uploaded as the **`tokentool-web-dist`** workflow artifact (you can drag-and-drop it directly into Cloudflare Pages Direct Upload right now).
+
+          To enable **automatic deploys on every push to `main`** (and PR previews):
+          1. Create a Cloudflare Pages project (Direct Upload) named `tokentool` (or any name you prefer).
+          2. In this GitHub repository, open **Settings → Secrets and variables → Actions** and add:
+             - Secret `CLOUDFLARE_API_TOKEN` — Cloudflare API token with **Account → Cloudflare Pages: Edit** permission.
+             - Secret `CLOUDFLARE_ACCOUNT_ID` — your Cloudflare Account ID.
+             - *(Optional)* Variable `CLOUDFLARE_PAGES_PROJECT` — your Pages project name (defaults to `tokentool`).
+          3. Re-run this workflow via **Actions → Deploy WebAssembly to Cloudflare Pages → Run workflow**.
+          EOF

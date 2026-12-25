@@ -60,7 +60,22 @@ Use the included PowerShell wrapper [`build.ps1`](build.ps1), which automaticall
 
 # Package official portable Desktop & Web ZIP archives + SHA256SUMS.txt -> release\
 .\package_release.ps1
+```
 
+### Deploying to Cloudflare Pages (GitHub Actions)
+This repository includes [`.github/workflows/deploy-cloudflare-pages.yml`](.github/workflows/deploy-cloudflare-pages.yml) to compile the optimized WebAssembly bundle with Trunk and deploy `dist-web/` (with `_headers` caching & security rules) directly to **Cloudflare Pages** on every push to `main`:
+1. Create a Cloudflare Pages project (Direct Upload) named `tokentool` (or any custom name).
+2. In GitHub **Settings → Secrets and variables → Actions**, add:
+   - Secret **`CLOUDFLARE_API_TOKEN`** (API token with *Account → Cloudflare Pages: Edit* permission)
+   - Secret **`CLOUDFLARE_ACCOUNT_ID`** (your Cloudflare Account ID)
+   - *(Optional)* Variable **`CLOUDFLARE_PAGES_PROJECT`** (defaults to `tokentool`)
+3. Trigger a run via **Actions → Deploy WebAssembly to Cloudflare Pages → Run workflow** (or push to `main`).
+
+Tag pushes (`v*`) also trigger [`.github/workflows/release.yml`](.github/workflows/release.yml) to run tests and publish Windows x64 + Web ZIP bundles to GitHub Releases automatically.
+
+### Headless CLI Examples
+
+```powershell
 # Headless CLI single-token rendering (faction tint, inner shadow, badge, smart AI cutout & framing)
 .\target\release\tokentool.exe render `
   --overlay "$env:USERPROFILE\.tokentool-rptools\overlays\Round\Gears\Gear, Chrome.psd" `

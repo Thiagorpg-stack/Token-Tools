@@ -1,0 +1,93 @@
+name: Release Windows Desktop & Web Bundles
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  TRUNK_VERSION: "0.22.3"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  package-release:
+    name: Test, Build & Package (Windows x64 + WASM)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust GNU + wasm32 toolchains
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable-x86_64-pc-windows-gnu
+          targets: wasm32-unknown-unknown
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Trunk v${{ env.TRUNK_VERSION }} (verified SHA-256)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = $env:TRUNK_VERSION
+          $archive = "trunk-x86_64-pc-windows-msvc.zip"
+          $baseUrl = "https://github.com/trunk-rs/trunk/releases/download/v$ver"
+          $tmpZip  = Join-Path $env:RUNNER_TEMP $archive
+          $tmpSha  = Join-Path $env:RUNNER_TEMP "$archive.sha256"
+          Invoke-WebRequest -Uri "$baseUrl/$archive" -OutFile $tmpZip
+          Invoke-WebRequest -Uri "$baseUrl/$archive.sha256" -OutFile $tmpSha
+          $expected = ((Get-Content $tmpSha -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
+          $actual   = (Get-FileHash -LiteralPath $tmpZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "Trunk SHA-256 mismatch: expected $expected, got $actual" }
+          New-Item -ItemType Directory -Force -Path ".tools" | Out-Null
+          Expand-Archive -Path $tmpZip -DestinationPath ".tools" -Force
+          & ".tools\trunk.exe" --version
+
+      - name: Run workspace unit & integration tests
+        shell: pwsh
+        run: .\build.ps1 test --workspace
+
+      - name: Verify wasm32 workspace compilation
+        shell: pwsh
+        run: .\build_web.ps1 -Mode check
+
+      - name: Build release binaries and portable ZIP archives
+        shell: pwsh
+        run: .\package_release.ps1
+
+      - name: Verify embedded Win32 PE metadata & CLI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exe = Resolve-Path "target\release\tokentool.exe"
+          $vi = (Get-Item $exe).VersionInfo
+          Write-Host "PE Product=$($vi.ProductName) Version=$($vi.ProductVersion) Desc=$($vi.FileDescription)"
+          if ($vi.ProductName -ne "TokenTool") { throw "Missing embedded PE VersionInfo!" }
+          $out = (& $exe --version 2>&1 | Out-String).Trim()
+          Write-Host "CLI --version: $out"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: tokentool-release-packages
+          path: |
+            release/TokenTool-v*-windows-x64.zip
+            release/TokenTool-v*-web.zip
+            release/SHA256SUMS.txt
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release/TokenTool-v*-windows-x64.zip
+            release/TokenTool-v*-web.zip
+            release/SHA256SUMS.txt
