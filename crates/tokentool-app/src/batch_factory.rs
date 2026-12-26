@@ -1,5 +1,5 @@
 use crate::icons::{AppIcon, IconAtlas};
-use crate::state::rgba_to_texture;
+use crate::texture_util::rgba_to_texture;
 use crate::theme;
 use crate::widgets;
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, Ui, Vec2};

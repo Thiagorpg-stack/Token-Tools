@@ -1,6 +1,7 @@
 use crate::icons::AppIcon;
+use crate::overlay_tree::OverlayDirNode;
 use crate::sidebar::rgba_swatch_picker;
-use crate::state::{FramesSubTab, OverlayDirNode, TokenToolApp, WorkspaceMode};
+use crate::state::{FramesSubTab, TokenToolApp, WorkspaceMode};
 use crate::theme;
 use crate::widgets;
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};

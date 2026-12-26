@@ -8,6 +8,7 @@ mod frame_panel;
 mod frame_studio_ui;
 mod icons;
 mod manage_overlays;
+mod overlay_tree;
 mod pdf_viewer;
 mod platform_rt;
 mod print_sheet_ui;
@@ -15,6 +16,7 @@ mod print_sheet_ui;
 mod region_selector;
 mod sidebar;
 mod state;
+mod texture_util;
 mod theme;
 mod widgets;
 

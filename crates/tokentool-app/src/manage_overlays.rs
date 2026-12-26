@@ -1,5 +1,6 @@
 use crate::icons::{AppIcon, IconAtlas};
-use crate::state::{rgba_to_texture, scan_overlay_tree, OverlayDirNode};
+use crate::overlay_tree::{scan_overlay_tree, OverlayDirNode};
+use crate::texture_util::rgba_to_texture;
 use crate::theme;
 use crate::widgets;
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, Ui, Vec2};
