@@ -25,8 +25,20 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $AppDir   = Join-Path $RepoRoot "crates\tokentool-app"
 $ToolsDir = Join-Path $RepoRoot ".tools"
-$CargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
-$TcRoot   = Join-Path $env:USERPROFILE ".rustup\toolchains\stable-x86_64-pc-windows-gnu"
+$CargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+$RustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE ".rustup" }
+$CargoBin = Join-Path $CargoHome "bin"
+$RustcExe = Join-Path $CargoBin "rustc.exe"
+$TcRoot   = $null
+if (Test-Path $RustcExe) {
+    $sysroot = (& $RustcExe +stable-x86_64-pc-windows-gnu --print sysroot 2>$null | Out-String).Trim()
+    if ($LASTEXITCODE -eq 0 -and $sysroot -and (Test-Path $sysroot)) {
+        $TcRoot = $sysroot
+    }
+}
+if (-not $TcRoot) {
+    $TcRoot = Join-Path $RustupHome "toolchains\stable-x86_64-pc-windows-gnu"
+}
 $TcBin    = Join-Path $TcRoot "bin"
 $TcLibBin = Join-Path $TcRoot "lib\rustlib\x86_64-pc-windows-gnu\bin"
 $RustLld  = Join-Path $TcLibBin "rust-lld.exe"
