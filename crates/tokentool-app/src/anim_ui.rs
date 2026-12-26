@@ -17,15 +17,14 @@ use std::sync::Arc;
 #[cfg(target_arch = "wasm32")]
 use tokentool_core::encode_animated_token_bytes_with_quality;
 #[cfg(not(target_arch = "wasm32"))]
+use tokentool_core::{render_animated_sources_with_progress, write_animated_token_file_with_quality};
 use tokentool_core::{
-    composite_animated_portrait_frames_with_effect, render_animation_frames_with_progress,
-    write_animated_token_file_with_quality,
-};
-use tokentool_core::{
-    clean_file_name, compose_token_for_export_with_masks, decode_gif_frames,
-    encode_image_bytes_with_quality, render_animation_frame, AnimatedOutputFormat, LayerTransform,
-    LoadedOverlay, OutputImageFormat, PortraitMasks, TokenAnimationEffect, TokenAnimationSpec,
-    TokenComposition,
+    clean_file_name, compose_token_for_export_with_masks, decode_animated_image_frames,
+    decode_rgba_from_bytes, encode_animated_webm_with_quality, encode_image_bytes_with_quality,
+    overlays_from_animated_frames, render_animation_frame, slice_sprite_sheet,
+    AnimatedOutputFormat, LayerTransform, LoadedOverlay, OutputImageFormat, PortraitMasks,
+    TokenAnimationPreset, TokenAnimationSpec, TokenComposition, TokenMotionEffect, TokenVfxEffect,
+    ELEMENTAL_FX_SWATCHES,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -73,19 +72,25 @@ fn check_anim_memory_budget(w: u32, h: u32, frames: usize, clip_portrait: bool) 
     Ok(())
 }
 
-type PickedGifLoad = Result<(String, Vec<(RgbaImage, u32)>, PathBuf), String>;
+type PickedAnimPortraitLoad = Result<(String, Vec<(RgbaImage, u32)>, PathBuf), String>;
+type PickedAnimOverlayLoad = Result<(String, Vec<(LoadedOverlay, u32)>, PathBuf), String>;
+type PickedSpriteSheetLoad = Result<(String, RgbaImage, PathBuf), String>;
 
 #[allow(dead_code)]
 enum AnimAsyncMsg {
-    PickedGif(Option<PickedGifLoad>),
-    WebPickedGif(Option<(String, Vec<u8>)>),
+    PickedAnimPortrait(Option<PickedAnimPortraitLoad>),
+    WebPickedAnimPortrait(Option<(String, Vec<u8>)>),
+    PickedAnimOverlay(Option<PickedAnimOverlayLoad>),
+    WebPickedAnimOverlay(Option<(String, Vec<u8>)>),
+    PickedSpriteSheet(Option<PickedSpriteSheetLoad>),
+    WebPickedSpriteSheet(Option<(String, Vec<u8>)>),
     PickedSave {
         path: Option<PathBuf>,
-        prefer_gif: bool,
+        format: AnimatedOutputFormat,
     },
     WebTriggerExport {
         filename: String,
-        prefer_gif: bool,
+        format: AnimatedOutputFormat,
     },
     ExportProgress(u32, u32),
     ExportDone(Result<(usize, PathBuf), String>),
@@ -97,13 +102,14 @@ struct WebAnimExportJob {
     format: AnimatedOutputFormat,
     comp: TokenComposition,
     overlay: Option<LoadedOverlay>,
+    overlay_anim_frames: Option<Arc<Vec<(LoadedOverlay, u32)>>>,
     background: Option<RgbaImage>,
     portrait: Option<RgbaImage>,
+    portrait_anim_frames: Option<Arc<Vec<(RgbaImage, u32)>>>,
     masks: Option<PortraitMasks>,
     spec: TokenAnimationSpec,
-    gif_frames: Option<Arc<Vec<(RgbaImage, u32)>>>,
-    apply_effect_over_gif: bool,
-    webp_quality: u8,
+    apply_effect_over_media: bool,
+    quality: u8,
     total_frames: usize,
     frames_out: Vec<(RgbaImage, u32)>,
 }
@@ -111,21 +117,30 @@ struct WebAnimExportJob {
 pub struct AnimStudioState {
     pub spec: TokenAnimationSpec,
     pub playing: bool,
-    pub gif_frames: Option<Arc<Vec<(RgbaImage, u32)>>>,
-    pub gif_transform: LayerTransform,
-    pub gif_source_name: Option<String>,
-    pub apply_effect_over_gif: bool,
+    pub portrait_anim_frames: Option<Arc<Vec<(RgbaImage, u32)>>>,
+    pub portrait_anim_transform: LayerTransform,
+    pub portrait_anim_source_name: Option<String>,
+    pub overlay_anim_frames: Option<Arc<Vec<(LoadedOverlay, u32)>>>,
+    pub overlay_anim_source_name: Option<String>,
+    pub apply_effect_over_media: bool,
+    pub sheet_image: Option<(String, RgbaImage)>,
+    pub sheet_cols: u32,
+    pub sheet_rows: u32,
+    pub sheet_max_frames: u32,
+    pub sheet_fps: u32,
+    pub sheet_target_overlay: bool,
+    pub output_format: AnimatedOutputFormat,
     pub export_max_side: Option<u32>,
-    pub webp_quality: u8,
+    pub quality: u8,
     preview_cache: Vec<Option<TextureHandle>>,
     preview_cache_hash: u64,
     cur_frame_idx: usize,
     last_tick: Instant,
     accum_ms: f32,
     last_input_hash: u64,
-    est_webp_kb: Option<f32>,
-    est_gif_kb: Option<f32>,
-    est_key: (u64, usize, Option<u32>, u8, u8, u32, bool, bool),
+    est_sample_frame: Option<RgbaImage>,
+    est_kb: Option<f32>,
+    est_key: (u64, usize, Option<u32>, u8, u8, u8, u8, u32, bool, bool),
     busy: bool,
     export_progress: Option<(u32, u32)>,
     export_cancel: Arc<AtomicBool>,
@@ -141,24 +156,37 @@ pub struct AnimStudioState {
 impl AnimStudioState {
     pub fn new(last_dir: Option<PathBuf>) -> Self {
         let (tx, rx) = mpsc::channel();
+        let mut spec = TokenAnimationSpec::default();
+        spec.apply_preset(TokenAnimationPreset::BlazingBoss);
+        spec.frame_count = 16;
+        spec.fps = 16;
         Self {
-            spec: TokenAnimationSpec::default(),
+            spec,
             playing: true,
-            gif_frames: None,
-            gif_transform: LayerTransform::default(),
-            gif_source_name: None,
-            apply_effect_over_gif: false,
+            portrait_anim_frames: None,
+            portrait_anim_transform: LayerTransform::default(),
+            portrait_anim_source_name: None,
+            overlay_anim_frames: None,
+            overlay_anim_source_name: None,
+            apply_effect_over_media: false,
+            sheet_image: None,
+            sheet_cols: 4,
+            sheet_rows: 4,
+            sheet_max_frames: 16,
+            sheet_fps: 12,
+            sheet_target_overlay: false,
+            output_format: AnimatedOutputFormat::WebmVp8,
             export_max_side: Some(280),
-            webp_quality: 82,
+            quality: 82,
             preview_cache: Vec::new(),
             preview_cache_hash: 0,
             cur_frame_idx: 0,
             last_tick: Instant::now(),
             accum_ms: 0.0,
             last_input_hash: 0,
-            est_webp_kb: None,
-            est_gif_kb: None,
-            est_key: (0, 0, None, 0, 0, 0, false, false),
+            est_sample_frame: None,
+            est_kb: None,
+            est_key: (0, 0, None, 0, 0, 0, 0, 0, false, false),
             busy: false,
             export_progress: None,
             export_cancel: Arc::new(AtomicBool::new(false)),
@@ -171,44 +199,52 @@ impl AnimStudioState {
         }
     }
 
+    pub fn has_animated_media(&self) -> bool {
+        self.portrait_anim_frames.is_some() || self.overlay_anim_frames.is_some()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn compute_input_hash(
         comp: &TokenComposition,
         overlay: Option<&LoadedOverlay>,
+        overlay_anim: Option<&Arc<Vec<(LoadedOverlay, u32)>>>,
         background: Option<&RgbaImage>,
         portrait: Option<&RgbaImage>,
+        portrait_anim: Option<&Arc<Vec<(RgbaImage, u32)>>>,
+        portrait_anim_tf: &LayerTransform,
         masks: Option<&PortraitMasks>,
         spec: &TokenAnimationSpec,
-        gif_frames: Option<&Arc<Vec<(RgbaImage, u32)>>>,
-        gif_tf: &LayerTransform,
-        apply_effect_over_gif: bool,
+        apply_effect_over_media: bool,
     ) -> u64 {
         let mut h = DefaultHasher::new();
-        if let Some(gf) = gif_frames {
-            (Arc::as_ptr(gf) as usize).hash(&mut h);
-            gf.len().hash(&mut h);
-            gif_tf.scale.to_bits().hash(&mut h);
-            gif_tf.translate_x.to_bits().hash(&mut h);
-            gif_tf.translate_y.to_bits().hash(&mut h);
-            gif_tf.rotation_deg.to_bits().hash(&mut h);
-            gif_tf.flip_x.hash(&mut h);
-            gif_tf.flip_y.hash(&mut h);
-            apply_effect_over_gif.hash(&mut h);
+        if let Some(pf) = portrait_anim {
+            (Arc::as_ptr(pf) as usize).hash(&mut h);
+            pf.len().hash(&mut h);
+            portrait_anim_tf.scale.to_bits().hash(&mut h);
+            portrait_anim_tf.translate_x.to_bits().hash(&mut h);
+            portrait_anim_tf.translate_y.to_bits().hash(&mut h);
+            portrait_anim_tf.rotation_deg.to_bits().hash(&mut h);
+            portrait_anim_tf.flip_x.hash(&mut h);
+            portrait_anim_tf.flip_y.hash(&mut h);
         } else if let Some(p) = portrait {
             (p.as_raw().as_ptr() as usize).hash(&mut h);
             p.dimensions().hash(&mut h);
         }
-        if let Some(b) = background {
-            (b.as_raw().as_ptr() as usize).hash(&mut h);
-            b.dimensions().hash(&mut h);
-        }
-        if let Some(ov) = overlay {
+        if let Some(of) = overlay_anim {
+            (Arc::as_ptr(of) as usize).hash(&mut h);
+            of.len().hash(&mut h);
+        } else if let Some(ov) = overlay {
             (ov.overlay_rgba.as_raw().as_ptr() as usize).hash(&mut h);
             ov.name.hash(&mut h);
             ov.native_width.hash(&mut h);
             ov.native_height.hash(&mut h);
         }
-        if gif_frames.is_none() {
+        apply_effect_over_media.hash(&mut h);
+        if let Some(b) = background {
+            (b.as_raw().as_ptr() as usize).hash(&mut h);
+            b.dimensions().hash(&mut h);
+        }
+        if portrait_anim.is_none() {
             if let Some(m) = masks {
                 if let Some(ref em) = m.erase_mask {
                     (em.as_raw().as_ptr() as usize).hash(&mut h);
@@ -226,7 +262,8 @@ impl AnimStudioState {
                 }
             }
         }
-        (spec.effect as u8).hash(&mut h);
+        (spec.resolved_motion() as u8).hash(&mut h);
+        (spec.resolved_vfx() as u8).hash(&mut h);
         spec.frame_count.hash(&mut h);
         spec.fps.hash(&mut h);
         spec.intensity.to_bits().hash(&mut h);
@@ -282,8 +319,8 @@ impl AnimStudioState {
 
     fn effective_export_comp(&self, comp: &TokenComposition) -> TokenComposition {
         let mut base = comp.clone();
-        if self.gif_frames.is_some() {
-            base.portrait_transform = self.gif_transform;
+        if self.portrait_anim_frames.is_some() {
+            base.portrait_transform = self.portrait_anim_transform;
         }
         if let Some(target_side) = self.export_max_side {
             scale_composition(&base, target_side)
@@ -292,20 +329,61 @@ impl AnimStudioState {
         }
     }
 
+    fn total_timeline_frames(&self) -> usize {
+        let p_len = self.portrait_anim_frames.as_ref().map_or(0, |v| v.len());
+        let o_len = self.overlay_anim_frames.as_ref().map_or(0, |v| v.len());
+        if p_len > 0 || o_len > 0 {
+            p_len.max(o_len).max(1)
+        } else {
+            self.spec.frame_count.clamp(2, 60) as usize
+        }
+    }
+
+    fn frame_delay_at(&self, idx: usize) -> u32 {
+        let p_len = self.portrait_anim_frames.as_ref().map_or(0, |v| v.len());
+        let o_len = self.overlay_anim_frames.as_ref().map_or(0, |v| v.len());
+        if p_len >= o_len && p_len > 0 {
+            self.portrait_anim_frames.as_ref().unwrap()[idx % p_len].1.max(20)
+        } else if o_len > 0 {
+            self.overlay_anim_frames.as_ref().unwrap()[idx % o_len].1.max(20)
+        } else {
+            self.spec.frame_delay_ms().max(16)
+        }
+    }
+
     fn invalidate_preview_cache(&mut self) {
         self.preview_cache.clear();
         self.preview_cache_hash = 0;
+        self.est_sample_frame = None;
     }
 
-    pub fn clear_gif(&mut self) {
-        self.gif_frames = None;
-        self.gif_source_name = None;
+    pub fn clear_portrait_anim(&mut self) {
+        self.portrait_anim_frames = None;
+        self.portrait_anim_source_name = None;
         self.cur_frame_idx = 0;
         self.accum_ms = 0.0;
         self.invalidate_preview_cache();
     }
 
-    pub fn pick_gif_async(&mut self, ctx: &egui::Context) {
+    pub fn clear_overlay_anim(&mut self) {
+        self.overlay_anim_frames = None;
+        self.overlay_anim_source_name = None;
+        self.cur_frame_idx = 0;
+        self.accum_ms = 0.0;
+        self.invalidate_preview_cache();
+    }
+
+    pub fn clear_all_animated_media(&mut self) {
+        self.portrait_anim_frames = None;
+        self.portrait_anim_source_name = None;
+        self.overlay_anim_frames = None;
+        self.overlay_anim_source_name = None;
+        self.cur_frame_idx = 0;
+        self.accum_ms = 0.0;
+        self.invalidate_preview_cache();
+    }
+
+    pub fn pick_portrait_anim_async(&mut self, ctx: &egui::Context) {
         if self.busy {
             return;
         }
@@ -315,13 +393,13 @@ impl AnimStudioState {
         {
             wasm_bindgen_futures::spawn_local(async move {
                 let mut files = tokentool_platform::pick_open_files_bytes(
-                    "Load Animated GIF Portrait",
-                    "GIF Image",
-                    &["gif"],
+                    "Load Animated Portrait (WebP / APNG / GIF)",
+                    "Animated Images",
+                    &["webp", "png", "apng", "gif"],
                     false,
                 )
                 .await;
-                let _ = tx.send(AnimAsyncMsg::WebPickedGif(files.pop()));
+                let _ = tx.send(AnimAsyncMsg::WebPickedAnimPortrait(files.pop()));
                 ctx_clone.request_repaint();
             });
         }
@@ -332,32 +410,143 @@ impl AnimStudioState {
             let dir = self.last_dir.clone();
             std::thread::spawn(move || {
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let p = tokentool_platform::pick_open_gif(dir.as_deref())?;
+                    let p = tokentool_platform::pick_open_animated_media(
+                        "Open Animated Portrait (WebP / APNG / GIF)",
+                        dir.as_deref(),
+                    )?;
                     let loaded = std::fs::read(&p)
                         .map_err(|e| e.to_string())
-                        .and_then(|b| decode_gif_frames(&b))
+                        .and_then(|b| decode_animated_image_frames(&b))
                         .map(|frames| {
                             let name = p
                                 .file_name()
                                 .and_then(|s| s.to_str())
-                                .unwrap_or("animated.gif")
+                                .unwrap_or("animated")
                                 .to_string();
                             (name, frames, p)
                         });
                     Some(loaded)
                 }))
-                .unwrap_or_else(|_| Some(Err("Unexpected error loading GIF".to_string())));
-                let _ = tx.send(AnimAsyncMsg::PickedGif(res));
+                .unwrap_or_else(|_| Some(Err("Unexpected error loading animated portrait".to_string())));
+                let _ = tx.send(AnimAsyncMsg::PickedAnimPortrait(res));
                 ctx_clone.request_repaint();
             });
         }
     }
 
-    pub fn pick_save_async(&mut self, ctx: &egui::Context, default_stem: &str, prefer_gif: bool) {
+    pub fn pick_overlay_anim_async(&mut self, ctx: &egui::Context) {
         if self.busy {
             return;
         }
-        let ext = if prefer_gif { "gif" } else { "webp" };
+        let tx = self.tx.clone();
+        let ctx_clone = ctx.clone();
+        #[cfg(target_arch = "wasm32")]
+        {
+            wasm_bindgen_futures::spawn_local(async move {
+                let mut files = tokentool_platform::pick_open_files_bytes(
+                    "Load Animated Frame / Overlay (WebP / APNG / GIF)",
+                    "Animated Images",
+                    &["webp", "png", "apng", "gif"],
+                    false,
+                )
+                .await;
+                let _ = tx.send(AnimAsyncMsg::WebPickedAnimOverlay(files.pop()));
+                ctx_clone.request_repaint();
+            });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.busy = true;
+            self.status = Some("Waiting for file dialog...".to_string());
+            let dir = self.last_dir.clone();
+            std::thread::spawn(move || {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let p = tokentool_platform::pick_open_animated_media(
+                        "Open Animated Frame / Overlay (WebP / APNG / GIF)",
+                        dir.as_deref(),
+                    )?;
+                    let loaded = std::fs::read(&p)
+                        .map_err(|e| e.to_string())
+                        .and_then(|b| decode_animated_image_frames(&b))
+                        .map(|frames| {
+                            let name = p
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("animated_frame")
+                                .to_string();
+                            let ovs = overlays_from_animated_frames(&frames, &name);
+                            (name, ovs, p)
+                        });
+                    Some(loaded)
+                }))
+                .unwrap_or_else(|_| Some(Err("Unexpected error loading animated overlay".to_string())));
+                let _ = tx.send(AnimAsyncMsg::PickedAnimOverlay(res));
+                ctx_clone.request_repaint();
+            });
+        }
+    }
+
+    pub fn pick_sprite_sheet_async(&mut self, ctx: &egui::Context) {
+        if self.busy {
+            return;
+        }
+        let tx = self.tx.clone();
+        let ctx_clone = ctx.clone();
+        #[cfg(target_arch = "wasm32")]
+        {
+            wasm_bindgen_futures::spawn_local(async move {
+                let mut files = tokentool_platform::pick_open_files_bytes(
+                    "Load Sprite Sheet Image",
+                    "Image",
+                    &["png", "webp", "jpg", "jpeg", "gif", "bmp"],
+                    false,
+                )
+                .await;
+                let _ = tx.send(AnimAsyncMsg::WebPickedSpriteSheet(files.pop()));
+                ctx_clone.request_repaint();
+            });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.busy = true;
+            self.status = Some("Waiting for file dialog...".to_string());
+            let dir = self.last_dir.clone();
+            std::thread::spawn(move || {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let p = tokentool_platform::pick_open_image(
+                        "Open Sprite Sheet Image",
+                        dir.as_deref(),
+                    )?;
+                    let loaded = std::fs::read(&p)
+                        .map_err(|e| e.to_string())
+                        .and_then(|b| decode_rgba_from_bytes(&b))
+                        .map(|img| {
+                            let name = p
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("spritesheet.png")
+                                .to_string();
+                            (name, img, p)
+                        });
+                    Some(loaded)
+                }))
+                .unwrap_or_else(|_| Some(Err("Unexpected error loading sprite sheet".to_string())));
+                let _ = tx.send(AnimAsyncMsg::PickedSpriteSheet(res));
+                ctx_clone.request_repaint();
+            });
+        }
+    }
+
+    pub fn pick_save_async(
+        &mut self,
+        ctx: &egui::Context,
+        default_stem: &str,
+        format: AnimatedOutputFormat,
+    ) {
+        if self.busy {
+            return;
+        }
+        let ext = format.extension();
         let clean_stem = clean_file_name(default_stem);
         let stem = if clean_stem.is_empty() {
             "token"
@@ -369,7 +558,7 @@ impl AnimStudioState {
         {
             let _ = self.tx.send(AnimAsyncMsg::WebTriggerExport {
                 filename: def,
-                prefer_gif,
+                format,
             });
             ctx.request_repaint();
         }
@@ -382,14 +571,52 @@ impl AnimStudioState {
             let ctx_clone = ctx.clone();
             std::thread::spawn(move || {
                 let path = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    tokentool_platform::pick_save_animated(dir.as_deref(), &def, prefer_gif)
+                    tokentool_platform::pick_save_animated(dir.as_deref(), &def, format)
                 }))
                 .ok()
                 .flatten();
-                let _ = tx.send(AnimAsyncMsg::PickedSave { path, prefer_gif });
+                let _ = tx.send(AnimAsyncMsg::PickedSave { path, format });
                 ctx_clone.request_repaint();
             });
         }
+    }
+
+    fn install_portrait_frames(
+        &mut self,
+        name: String,
+        frames: Vec<(RgbaImage, u32)>,
+        comp: &TokenComposition,
+    ) {
+        let count = frames.len();
+        if let Some((first, _)) = frames.first() {
+            self.portrait_anim_transform = LayerTransform::fit_to_frame(
+                first.width(),
+                first.height(),
+                comp.overlay_width,
+                comp.overlay_height,
+                true,
+            );
+        }
+        self.portrait_anim_frames = Some(Arc::new(frames));
+        self.portrait_anim_source_name = Some(name.clone());
+        self.invalidate_preview_cache();
+        self.cur_frame_idx = 0;
+        self.accum_ms = 0.0;
+        self.status = Some(format!(
+            "Loaded animated portrait '{name}' ({count} frames)."
+        ));
+    }
+
+    fn install_overlay_frames(&mut self, name: String, overlays: Vec<(LoadedOverlay, u32)>) {
+        let count = overlays.len();
+        self.overlay_anim_frames = Some(Arc::new(overlays));
+        self.overlay_anim_source_name = Some(name.clone());
+        self.invalidate_preview_cache();
+        self.cur_frame_idx = 0;
+        self.accum_ms = 0.0;
+        self.status = Some(format!(
+            "Loaded animated frame '{name}' ({count} frames)."
+        ));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -410,83 +637,105 @@ impl AnimStudioState {
 
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                AnimAsyncMsg::PickedGif(res_opt) => {
+                AnimAsyncMsg::PickedAnimPortrait(res_opt) => {
                     self.busy = false;
                     #[cfg(not(target_arch = "wasm32"))]
                     match res_opt {
                         Some(Ok((name, frames, p))) => {
                             self.last_dir = p.parent().map(PathBuf::from);
-                            let count = frames.len();
-                            if let Some((first, _)) = frames.first() {
-                                self.gif_transform = LayerTransform::fit_to_frame(
-                                    first.width(),
-                                    first.height(),
-                                    comp.overlay_width,
-                                    comp.overlay_height,
-                                    true,
-                                );
-                            }
-                            self.gif_frames = Some(Arc::new(frames));
-                            self.gif_source_name = Some(name.clone());
-                            self.invalidate_preview_cache();
-                            self.cur_frame_idx = 0;
-                            self.accum_ms = 0.0;
-                            self.status = Some(format!(
-                                "Loaded animated GIF '{name}' ({count} frames)."
-                            ));
+                            self.install_portrait_frames(name, frames, comp);
                         }
                         Some(Err(e)) => {
-                            self.status = Some(format!("GIF load failed: {e}"));
+                            self.status = Some(format!("Animated portrait load failed: {e}"));
                         }
-                        None => {
-                            self.status = None;
-                        }
+                        None => self.status = None,
                     }
                     #[cfg(target_arch = "wasm32")]
                     let _ = res_opt;
                 }
-                AnimAsyncMsg::WebPickedGif(file_opt) => {
+                AnimAsyncMsg::WebPickedAnimPortrait(file_opt) => {
                     self.busy = false;
                     if let Some((name, bytes)) = file_opt {
-                        match decode_gif_frames(&bytes) {
-                            Ok(frames) => {
-                                let count = frames.len();
-                                if let Some((first, _)) = frames.first() {
-                                    self.gif_transform = LayerTransform::fit_to_frame(
-                                        first.width(),
-                                        first.height(),
-                                        comp.overlay_width,
-                                        comp.overlay_height,
-                                        true,
-                                    );
-                                }
-                                self.gif_frames = Some(Arc::new(frames));
-                                self.gif_source_name = Some(name.clone());
-                                self.invalidate_preview_cache();
-                                self.cur_frame_idx = 0;
-                                self.accum_ms = 0.0;
-                                self.status = Some(format!(
-                                    "Loaded animated GIF '{name}' ({count} frames)."
-                                ));
-                            }
+                        match decode_animated_image_frames(&bytes) {
+                            Ok(frames) => self.install_portrait_frames(name, frames, comp),
                             Err(e) => {
-                                self.status = Some(format!("GIF load failed: {e}"));
+                                self.status = Some(format!("Animated portrait load failed: {e}"));
                             }
                         }
                     }
                 }
-                AnimAsyncMsg::WebTriggerExport {
-                    filename,
-                    prefer_gif,
-                } => {
+                AnimAsyncMsg::PickedAnimOverlay(res_opt) => {
+                    self.busy = false;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    match res_opt {
+                        Some(Ok((name, ovs, p))) => {
+                            self.last_dir = p.parent().map(PathBuf::from);
+                            self.install_overlay_frames(name, ovs);
+                        }
+                        Some(Err(e)) => {
+                            self.status = Some(format!("Animated frame load failed: {e}"));
+                        }
+                        None => self.status = None,
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    let _ = res_opt;
+                }
+                AnimAsyncMsg::WebPickedAnimOverlay(file_opt) => {
+                    self.busy = false;
+                    if let Some((name, bytes)) = file_opt {
+                        match decode_animated_image_frames(&bytes) {
+                            Ok(frames) => {
+                                let ovs = overlays_from_animated_frames(&frames, &name);
+                                self.install_overlay_frames(name, ovs);
+                            }
+                            Err(e) => {
+                                self.status = Some(format!("Animated frame load failed: {e}"));
+                            }
+                        }
+                    }
+                }
+                AnimAsyncMsg::PickedSpriteSheet(res_opt) => {
+                    self.busy = false;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    match res_opt {
+                        Some(Ok((name, img, p))) => {
+                            self.last_dir = p.parent().map(PathBuf::from);
+                            let (w, h) = img.dimensions();
+                            self.sheet_image = Some((name.clone(), img));
+                            self.status = Some(format!(
+                                "Loaded sprite sheet '{name}' ({w}x{h}). Set grid and click Slice & Apply."
+                            ));
+                        }
+                        Some(Err(e)) => {
+                            self.status = Some(format!("Sprite sheet load failed: {e}"));
+                        }
+                        None => self.status = None,
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    let _ = res_opt;
+                }
+                AnimAsyncMsg::WebPickedSpriteSheet(file_opt) => {
+                    self.busy = false;
+                    if let Some((name, bytes)) = file_opt {
+                        match decode_rgba_from_bytes(&bytes) {
+                            Ok(img) => {
+                                let (w, h) = img.dimensions();
+                                self.sheet_image = Some((name.clone(), img));
+                                self.status = Some(format!(
+                                    "Loaded sprite sheet '{name}' ({w}x{h}). Set grid and click Slice & Apply."
+                                ));
+                            }
+                            Err(e) => {
+                                self.status = Some(format!("Sprite sheet load failed: {e}"));
+                            }
+                        }
+                    }
+                }
+                AnimAsyncMsg::WebTriggerExport { filename, format } => {
                     #[cfg(target_arch = "wasm32")]
                     {
                         let eff_comp = self.effective_export_comp(comp);
-                        let total = self
-                            .gif_frames
-                            .as_ref()
-                            .map(|g| g.len().max(1))
-                            .unwrap_or_else(|| self.spec.frame_count.clamp(2, 60) as usize);
+                        let total = self.total_timeline_frames();
                         if let Err(err) = check_anim_memory_budget(
                             eff_comp.overlay_width,
                             eff_comp.overlay_height,
@@ -496,11 +745,6 @@ impl AnimStudioState {
                             self.status = Some(err);
                             continue;
                         }
-                        let format = if prefer_gif {
-                            AnimatedOutputFormat::AnimatedGif
-                        } else {
-                            AnimatedOutputFormat::AnimatedWebp
-                        };
                         self.export_cancel = Arc::new(AtomicBool::new(false));
                         self.busy = true;
                         self.export_progress = Some((0, total as u32));
@@ -509,22 +753,23 @@ impl AnimStudioState {
                             format,
                             comp: eff_comp,
                             overlay: overlay.cloned(),
+                            overlay_anim_frames: self.overlay_anim_frames.clone(),
                             background: background.cloned(),
                             portrait: portrait.cloned(),
+                            portrait_anim_frames: self.portrait_anim_frames.clone(),
                             masks: masks.cloned(),
                             spec: self.spec.clone(),
-                            gif_frames: self.gif_frames.clone(),
-                            apply_effect_over_gif: self.apply_effect_over_gif,
-                            webp_quality: self.webp_quality,
+                            apply_effect_over_media: self.apply_effect_over_media,
+                            quality: self.quality,
                             total_frames: total,
                             frames_out: Vec::with_capacity(total),
                         });
                         ctx.request_repaint();
                     }
                     #[cfg(not(target_arch = "wasm32"))]
-                    let _ = (filename, prefer_gif);
+                    let _ = (filename, format);
                 }
-                AnimAsyncMsg::PickedSave { path, prefer_gif } => {
+                AnimAsyncMsg::PickedSave { path, format } => {
                     #[cfg(not(target_arch = "wasm32"))]
                     if let Some(mut out_path) = path {
                         let ext = out_path
@@ -532,24 +777,17 @@ impl AnimStudioState {
                             .and_then(|e| e.to_str())
                             .unwrap_or("")
                             .to_ascii_lowercase();
-                        let fmt = if ext == "gif" || (ext.is_empty() && prefer_gif) {
-                            AnimatedOutputFormat::AnimatedGif
+                        let fmt = if ext.is_empty() {
+                            format
                         } else {
-                            AnimatedOutputFormat::AnimatedWebp
+                            AnimatedOutputFormat::from_extension(&ext).unwrap_or(format)
                         };
                         if ext.is_empty() {
-                            out_path.set_extension(match fmt {
-                                AnimatedOutputFormat::AnimatedGif => "gif",
-                                AnimatedOutputFormat::AnimatedWebp => "webp",
-                            });
+                            out_path.set_extension(fmt.extension());
                         }
                         self.last_dir = out_path.parent().map(PathBuf::from);
                         let comp_c = self.effective_export_comp(comp);
-                        let total = self
-                            .gif_frames
-                            .as_ref()
-                            .map(|g| g.len().max(1))
-                            .unwrap_or_else(|| self.spec.frame_count.clamp(2, 60) as usize);
+                        let total = self.total_timeline_frames();
                         if let Err(err) = check_anim_memory_budget(
                             comp_c.overlay_width,
                             comp_c.overlay_height,
@@ -561,13 +799,14 @@ impl AnimStudioState {
                             continue;
                         }
                         let ov_c = overlay.cloned();
+                        let ov_anim_c = self.overlay_anim_frames.clone();
                         let bg_c = background.cloned();
                         let port_c = portrait.cloned();
+                        let port_anim_c = self.portrait_anim_frames.clone();
                         let masks_c = masks.cloned();
                         let spec_c = self.spec.clone();
-                        let gif_c = self.gif_frames.clone();
-                        let apply_fx_gif = self.apply_effect_over_gif;
-                        let webp_q = self.webp_quality;
+                        let apply_fx_media = self.apply_effect_over_media;
+                        let quality = self.quality;
                         let cancel = Arc::new(AtomicBool::new(false));
                         self.export_cancel = Arc::clone(&cancel);
                         self.export_progress = Some((0, total as u32));
@@ -576,39 +815,24 @@ impl AnimStudioState {
                         self.status = Some("Rendering animated token...".to_string());
                         std::thread::spawn(move || {
                             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                let frames = if let Some(ref gframes) = gif_c {
-                                    let _ = tx.send(AnimAsyncMsg::ExportProgress(0, total as u32));
-                                    ctx_clone.request_repaint();
-                                    let out = composite_animated_portrait_frames_with_effect(
-                                        &comp_c,
-                                        ov_c.as_ref(),
-                                        bg_c.as_ref(),
-                                        gframes,
-                                        None,
-                                        if apply_fx_gif { Some(&spec_c) } else { None },
-                                    );
-                                    if cancel.load(Ordering::Relaxed) {
-                                        return Err("Animation export cancelled".to_string());
-                                    }
-                                    out
-                                } else {
-                                    render_animation_frames_with_progress(
-                                        &comp_c,
-                                        ov_c.as_ref(),
-                                        bg_c.as_ref(),
-                                        port_c.as_ref(),
-                                        masks_c.as_ref(),
-                                        &spec_c,
-                                        Some(&cancel),
-                                        |cur, tot| {
-                                            let _ =
-                                                tx.send(AnimAsyncMsg::ExportProgress(cur, tot));
-                                            ctx_clone.request_repaint();
-                                        },
-                                    )?
-                                };
+                                let frames = render_animated_sources_with_progress(
+                                    &comp_c,
+                                    ov_c.as_ref(),
+                                    ov_anim_c.as_deref().map(|v| v.as_slice()),
+                                    bg_c.as_ref(),
+                                    port_c.as_ref(),
+                                    port_anim_c.as_deref().map(|v| v.as_slice()),
+                                    masks_c.as_ref(),
+                                    &spec_c,
+                                    apply_fx_media,
+                                    Some(&cancel),
+                                    |cur, tot| {
+                                        let _ = tx.send(AnimAsyncMsg::ExportProgress(cur, tot));
+                                        ctx_clone.request_repaint();
+                                    },
+                                )?;
                                 let count = frames.len();
-                                write_animated_token_file_with_quality(&frames, fmt, webp_q, &out_path)
+                                write_animated_token_file_with_quality(&frames, fmt, quality, &out_path)
                                     .map(|()| (count, out_path))
                             }))
                             .unwrap_or_else(|_| {
@@ -624,7 +848,7 @@ impl AnimStudioState {
                     }
                     #[cfg(target_arch = "wasm32")]
                     {
-                        let _ = (path, prefer_gif);
+                        let _ = (path, format);
                         self.busy = false;
                     }
                 }
@@ -652,7 +876,7 @@ impl AnimStudioState {
             }
         }
 
-        // Incremental WebAssembly export (2-3 frames per repaint) with progress + Cancel
+        // Incremental WebAssembly export (2 frames per repaint) with progress + Cancel
         #[cfg(target_arch = "wasm32")]
         if let Some(mut job) = self.web_export_job.take() {
             if self.export_cancel.load(Ordering::Relaxed) {
@@ -662,6 +886,9 @@ impl AnimStudioState {
             } else {
                 let batch = 2usize;
                 let mut done = false;
+                let has_anim_p = job.portrait_anim_frames.as_ref().is_some_and(|v| !v.is_empty());
+                let has_anim_o = job.overlay_anim_frames.as_ref().is_some_and(|v| !v.is_empty());
+                let has_media = has_anim_p || has_anim_o;
                 for _ in 0..batch {
                     let idx = job.frames_out.len();
                     if idx >= job.total_frames {
@@ -669,42 +896,58 @@ impl AnimStudioState {
                         break;
                     }
                     let phase = idx as f32 / job.total_frames.max(1) as f32;
-                    let (frame_img, delay_ms) = if let Some(ref gframes) = job.gif_frames {
-                        let (ref gimg, d) = gframes[idx % gframes.len()];
-                        let img = if job.apply_effect_over_gif {
-                            let mut fx_comp = job.comp.clone();
-                            fx_comp.auto_crop_export = false;
-                            render_animation_frame(
-                                &fx_comp,
-                                job.overlay.as_ref(),
-                                job.background.as_ref(),
-                                Some(gimg),
-                                None,
-                                &job.spec,
-                                phase,
-                            )
-                        } else {
-                            compose_token_for_export_with_masks(
-                                &job.comp,
-                                job.overlay.as_ref(),
-                                job.background.as_ref(),
-                                Some(gimg),
-                                None,
-                                (job.comp.overlay_width, job.comp.overlay_height),
-                            )
-                        };
-                        (img, d.max(20))
+                    let port_ref = if let Some(ref pf) = job.portrait_anim_frames {
+                        let pi = ((phase * pf.len() as f32).floor() as usize).min(pf.len() - 1);
+                        Some(&pf[pi].0)
                     } else {
-                        let img = render_animation_frame(
-                            &job.comp,
-                            job.overlay.as_ref(),
+                        job.portrait.as_ref()
+                    };
+                    let ov_ref = if let Some(ref of) = job.overlay_anim_frames {
+                        let oi = ((phase * of.len() as f32).floor() as usize).min(of.len() - 1);
+                        Some(&of[oi].0)
+                    } else {
+                        job.overlay.as_ref()
+                    };
+                    let delay_ms = if let (Some(ref pf), Some(ref of)) =
+                        (&job.portrait_anim_frames, &job.overlay_anim_frames)
+                    {
+                        if pf.len() >= of.len() {
+                            pf[idx % pf.len()].1.max(20)
+                        } else {
+                            of[idx % of.len()].1.max(20)
+                        }
+                    } else if let Some(ref pf) = job.portrait_anim_frames {
+                        pf[idx % pf.len()].1.max(20)
+                    } else if let Some(ref of) = job.overlay_anim_frames {
+                        of[idx % of.len()].1.max(20)
+                    } else {
+                        job.spec.frame_delay_ms().max(20)
+                    };
+                    let eff_masks = if has_anim_p { None } else { job.masks.as_ref() };
+
+                    let frame_img = if !has_media || job.apply_effect_over_media {
+                        let mut fx_comp = job.comp.clone();
+                        fx_comp.auto_crop_export = false;
+                        render_animation_frame(
+                            &fx_comp,
+                            ov_ref,
                             job.background.as_ref(),
-                            job.portrait.as_ref(),
-                            job.masks.as_ref(),
+                            port_ref,
+                            eff_masks,
                             &job.spec,
                             phase,
-                        );
-                        (img, job.spec.frame_delay_ms().max(20))
+                        )
+                    } else {
+                        let mut fc = job.comp.clone();
+                        fc.auto_crop_export = false;
+                        compose_token_for_export_with_masks(
+                            &fc,
+                            ov_ref,
+                            job.background.as_ref(),
+                            port_ref,
+                            eff_masks,
+                            (fc.overlay_width, fc.overlay_height),
+                        )
                     };
                     job.frames_out.push((frame_img, delay_ms));
                     if job.frames_out.len() >= job.total_frames {
@@ -714,14 +957,13 @@ impl AnimStudioState {
                 }
                 if done {
                     let count = job.frames_out.len();
-                    let prefer_gif = matches!(job.format, AnimatedOutputFormat::AnimatedGif);
                     match encode_animated_token_bytes_with_quality(
                         &job.frames_out,
                         job.format,
-                        job.webp_quality,
+                        job.quality,
                     ) {
                         Ok(bytes) => {
-                            let mime = if prefer_gif { "image/gif" } else { "image/webp" };
+                            let mime = job.format.mime_type();
                             let kb = bytes.len() as f32 / 1024.0;
                             match tokentool_platform::download_bytes(&job.filename, mime, &bytes) {
                                 Ok(()) => {
@@ -749,13 +991,14 @@ impl AnimStudioState {
         let input_hash = Self::compute_input_hash(
             comp,
             overlay,
+            self.overlay_anim_frames.as_ref(),
             background,
             portrait,
+            self.portrait_anim_frames.as_ref(),
+            &self.portrait_anim_transform,
             masks,
             &self.spec,
-            self.gif_frames.as_ref(),
-            &self.gif_transform,
-            self.apply_effect_over_gif,
+            self.apply_effect_over_media,
         );
         if input_hash != self.last_input_hash {
             self.last_input_hash = input_hash;
@@ -766,22 +1009,14 @@ impl AnimStudioState {
         let dt_ms = (now.saturating_duration_since(self.last_tick).as_secs_f32() * 1000.0).min(250.0);
         self.last_tick = now;
 
-        let total_frames = if let Some(ref gf) = self.gif_frames {
-            gf.len().max(1)
-        } else {
-            self.spec.frame_count.clamp(2, 60) as usize
-        };
+        let total_frames = self.total_timeline_frames();
         self.cur_frame_idx = self.cur_frame_idx.min(total_frames - 1);
 
         if self.playing && total_frames > 1 {
             self.accum_ms += dt_ms;
             let mut steps = 0usize;
             while steps < total_frames {
-                let frame_delay = if let Some(ref gf) = self.gif_frames {
-                    gf[self.cur_frame_idx % gf.len()].1.max(20) as f32
-                } else {
-                    self.spec.frame_delay_ms().max(16) as f32
-                };
+                let frame_delay = self.frame_delay_at(self.cur_frame_idx) as f32;
                 if self.accum_ms >= frame_delay {
                     self.accum_ms -= frame_delay;
                     self.cur_frame_idx = (self.cur_frame_idx + 1) % total_frames;
@@ -805,48 +1040,51 @@ impl AnimStudioState {
 
         if self.preview_cache[cur_idx].is_none() {
             let mut preview_comp = scale_composition(comp, 180);
-            if self.gif_frames.is_some() {
-                let scale_ratio = 180.0 / comp.overlay_width.max(comp.overlay_height).max(1) as f64;
-                preview_comp.portrait_transform = self.gif_transform;
+            if self.portrait_anim_frames.is_some() {
+                let scale_ratio =
+                    180.0 / comp.overlay_width.max(comp.overlay_height).max(1) as f64;
+                preview_comp.portrait_transform = self.portrait_anim_transform;
                 preview_comp.portrait_transform.scale *= scale_ratio;
                 preview_comp.portrait_transform.translate_x *= scale_ratio;
                 preview_comp.portrait_transform.translate_y *= scale_ratio;
             }
+            preview_comp.auto_crop_export = false;
 
-            let frame_img = if let Some(ref gf) = self.gif_frames {
-                let (ref gimg, _d) = gf[cur_idx % gf.len()];
-                if self.apply_effect_over_gif {
-                    let phase = cur_idx as f32 / total_frames.max(1) as f32;
-                    preview_comp.auto_crop_export = false;
-                    render_animation_frame(
-                        &preview_comp,
-                        overlay,
-                        background,
-                        Some(gimg),
-                        None,
-                        &self.spec,
-                        phase,
-                    )
-                } else {
-                    compose_token_for_export_with_masks(
-                        &preview_comp,
-                        overlay,
-                        background,
-                        Some(gimg),
-                        None,
-                        (preview_comp.overlay_width, preview_comp.overlay_height),
-                    )
-                }
+            let phase = cur_idx as f32 / total_frames.max(1) as f32;
+            let has_anim_p = self.portrait_anim_frames.is_some();
+            let has_media = self.has_animated_media();
+            let port_ref = if let Some(ref pf) = self.portrait_anim_frames {
+                let pi = ((phase * pf.len() as f32).floor() as usize).min(pf.len() - 1);
+                Some(&pf[pi].0)
             } else {
-                let phase = cur_idx as f32 / total_frames as f32;
+                portrait
+            };
+            let ov_ref = if let Some(ref of) = self.overlay_anim_frames {
+                let oi = ((phase * of.len() as f32).floor() as usize).min(of.len() - 1);
+                Some(&of[oi].0)
+            } else {
+                overlay
+            };
+            let eff_masks = if has_anim_p { None } else { masks };
+
+            let frame_img = if !has_media || self.apply_effect_over_media {
                 render_animation_frame(
                     &preview_comp,
-                    overlay,
+                    ov_ref,
                     background,
-                    portrait,
-                    masks,
+                    port_ref,
+                    eff_masks,
                     &self.spec,
                     phase,
+                )
+            } else {
+                compose_token_for_export_with_masks(
+                    &preview_comp,
+                    ov_ref,
+                    background,
+                    port_ref,
+                    eff_masks,
+                    (preview_comp.overlay_width, preview_comp.overlay_height),
                 )
             };
             self.preview_cache[cur_idx] = Some(rgba_to_texture(
@@ -854,48 +1092,68 @@ impl AnimStudioState {
                 &format!("anim_studio_preview_{cur_idx}"),
                 &frame_img,
             ));
+            if self.est_sample_frame.is_none() {
+                self.est_sample_frame = Some(frame_img);
+            }
+        }
 
-            // Update fast file-size estimate whenever input, effect, quality, or export size changes
+        // Update fast file-size estimate whenever input, layers, format, quality, or export size changes
+        if let Some(ref sample) = self.est_sample_frame {
             let eff_comp = self.effective_export_comp(comp);
             let cur_est_key = (
                 input_hash,
                 total_frames,
                 self.export_max_side,
-                self.spec.effect as u8,
-                self.webp_quality,
+                self.spec.resolved_motion() as u8,
+                self.spec.resolved_vfx() as u8,
+                self.output_format as u8,
+                self.quality,
                 self.spec.intensity.to_bits(),
                 self.spec.reverse,
-                self.apply_effect_over_gif,
+                self.apply_effect_over_media,
             );
             if self.est_key != cur_est_key {
                 self.est_key = cur_est_key;
                 let area_scale = ((eff_comp.overlay_width as f64 * eff_comp.overlay_height as f64)
-                    / (frame_img.width().max(1) as f64 * frame_img.height().max(1) as f64))
+                    / (sample.width().max(1) as f64 * sample.height().max(1) as f64))
                 .powf(0.85);
-                let frame_mult = (total_frames as f64) * 0.78;
-                self.est_webp_kb =
-                    encode_image_bytes_with_quality(&frame_img, OutputImageFormat::Webp, self.webp_quality)
-                        .ok()
-                        .map(|b| ((b.len() as f64 * area_scale * frame_mult) / 1024.0) as f32);
-                self.est_gif_kb =
-                    encode_image_bytes_with_quality(&frame_img, OutputImageFormat::Gif, 100)
-                        .ok()
-                        .map(|b| ((b.len() as f64 * area_scale * frame_mult) / 1024.0) as f32);
+                let n = total_frames as f64;
+                self.est_kb = match self.output_format {
+                    AnimatedOutputFormat::WebmVp8 => {
+                        encode_animated_webm_with_quality(&[(sample.clone(), 62)], self.quality)
+                            .ok()
+                            .map(|b| {
+                                let frame_bytes = b.len().saturating_sub(180).max(64) as f64;
+                                ((frame_bytes * area_scale * n * 0.98) / 1024.0) as f32
+                            })
+                    }
+                    AnimatedOutputFormat::AnimatedWebp => {
+                        encode_image_bytes_with_quality(sample, OutputImageFormat::Webp, self.quality)
+                            .ok()
+                            .map(|b| ((b.len() as f64 * area_scale * n * 0.78) / 1024.0) as f32)
+                    }
+                    AnimatedOutputFormat::AnimatedGif => {
+                        encode_image_bytes_with_quality(sample, OutputImageFormat::Gif, 100)
+                            .ok()
+                            .map(|b| ((b.len() as f64 * area_scale * n * 0.78) / 1024.0) as f32)
+                    }
+                    AnimatedOutputFormat::AnimatedPng => {
+                        encode_image_bytes_with_quality(sample, OutputImageFormat::Png, 100)
+                            .ok()
+                            .map(|b| ((b.len() as f64 * area_scale * n * 0.95) / 1024.0) as f32)
+                    }
+                };
             }
         }
 
         if self.playing && total_frames > 1 {
-            let cur_delay = if let Some(ref gf) = self.gif_frames {
-                gf[cur_idx % gf.len()].1.max(20) as f32
-            } else {
-                self.spec.frame_delay_ms().max(16) as f32
-            };
+            let cur_delay = self.frame_delay_at(cur_idx) as f32;
             let wait_ms = ((cur_delay - self.accum_ms).ceil() as u64).clamp(16, 250);
             ctx.request_repaint_after(Duration::from_millis(wait_ms));
         }
 
         let total_rect = ui.available_rect_before_wrap();
-        let right_w = 296.0_f32.min(total_rect.width() * 0.36);
+        let right_w = 304.0_f32.min(total_rect.width() * 0.37);
         let stage_w = (total_rect.width() - right_w).max(320.0);
         let timeline_h = 56.0;
 
@@ -960,40 +1218,44 @@ impl AnimStudioState {
 
             ui.add_space(8.0);
             let eff_comp = self.effective_export_comp(comp);
-            let info_text = if let Some(ref gf) = self.gif_frames {
-                let dur_s = gf.iter().map(|(_, d)| (*d).max(20) as f32).sum::<f32>() / 1000.0;
-                if i18n.is_pt_br() {
-                    format!(
-                        "{}x{} px  •  {} quadros GIF  (loop {:.2}s)",
-                        eff_comp.overlay_width, eff_comp.overlay_height, total_frames, dur_s
-                    )
-                } else {
-                    format!(
-                        "{}x{} px  •  {} GIF frames  ({:.2}s loop)",
-                        eff_comp.overlay_width, eff_comp.overlay_height, total_frames, dur_s
-                    )
-                }
+            let dur_s: f32 = if self.has_animated_media() {
+                (0..total_frames)
+                    .map(|i| self.frame_delay_at(i) as f32)
+                    .sum::<f32>()
+                    / 1000.0
             } else {
-                let dur_s = total_frames as f32 / self.spec.fps.max(1) as f32;
+                total_frames as f32 / self.spec.fps.max(1) as f32
+            };
+            let info_text = if self.has_animated_media() {
                 if i18n.is_pt_br() {
                     format!(
-                        "{}x{} px  •  {} quadros @ {} FPS  (loop {:.2}s)",
-                        eff_comp.overlay_width,
-                        eff_comp.overlay_height,
-                        total_frames,
-                        self.spec.fps,
-                        dur_s
+                        "{}x{} px  •  {} quadros importados  (loop {:.2}s)",
+                        eff_comp.overlay_width, eff_comp.overlay_height, total_frames, dur_s
                     )
                 } else {
                     format!(
-                        "{}x{} px  •  {} frames @ {} FPS  ({:.2}s loop)",
-                        eff_comp.overlay_width,
-                        eff_comp.overlay_height,
-                        total_frames,
-                        self.spec.fps,
-                        dur_s
+                        "{}x{} px  •  {} imported frames  ({:.2}s loop)",
+                        eff_comp.overlay_width, eff_comp.overlay_height, total_frames, dur_s
                     )
                 }
+            } else if i18n.is_pt_br() {
+                format!(
+                    "{}x{} px  •  {} quadros @ {} FPS  (loop {:.2}s)",
+                    eff_comp.overlay_width,
+                    eff_comp.overlay_height,
+                    total_frames,
+                    self.spec.fps,
+                    dur_s
+                )
+            } else {
+                format!(
+                    "{}x{} px  •  {} frames @ {} FPS  ({:.2}s loop)",
+                    eff_comp.overlay_width,
+                    eff_comp.overlay_height,
+                    total_frames,
+                    self.spec.fps,
+                    dur_s
+                )
             };
             ui.label(
                 RichText::new(info_text)
@@ -1083,114 +1345,196 @@ impl AnimStudioState {
             });
         });
 
-        // RIGHT INSPECTOR: 5 Spectrum-Icon Loop Effects + Timing + GIF Source
+        // RIGHT INSPECTOR: RPG Quick Presets + Motion/VFX Layers + Tuning + Animated Media + Export
         let mut right_ui = ui.new_child(egui::UiBuilder::new().max_rect(right_rect));
         widgets::panel_header(&mut right_ui, i18n.t("ANIMATION STUDIO"), |_| {});
 
         let mut changed = false;
+        let has_media = self.has_animated_media();
         egui::ScrollArea::vertical()
             .id_salt("anim_right_scroll")
             .auto_shrink([false, false])
             .show(&mut right_ui, |ui| {
+                // 1. Curated 1-Click RPG Presets (2x4 grid)
                 widgets::collapsible_section(
                     ui,
-                    "anim_effects",
-                    i18n.t("Procedural Loop Effects"),
+                    "anim_presets",
+                    i18n.t("RPG Quick Presets"),
                     true,
                     |ui| {
-                        let eff_rows = [
-                            (TokenAnimationEffect::SpinOverlay, AppIcon::RotateAnim),
-                            (TokenAnimationEffect::PulseAura, AppIcon::Glow),
-                            (TokenAnimationEffect::ShimmerSweep, AppIcon::Shimmer),
-                            (TokenAnimationEffect::FloatHover, AppIcon::Float),
-                            (TokenAnimationEffect::HueCycleOverlay, AppIcon::Hue),
-                        ];
-                        let full_w = ui.available_width();
-                        for (eff, ico) in eff_rows {
-                            let active = (self.gif_frames.is_none() || self.apply_effect_over_gif)
-                                && self.spec.effect == eff;
-                            let (rect, resp) =
-                                ui.allocate_exact_size(Vec2::new(full_w, 28.0), Sense::click());
-                            let fill = if active {
-                                theme::ACCENT_SUBTLE
-                            } else if resp.hovered() {
-                                theme::BG_CONTROL_HOVER
-                            } else {
-                                theme::BG_CONTROL
-                            };
-                            let stroke = if active {
-                                Stroke::new(1.0_f32, theme::ACCENT)
-                            } else {
-                                Stroke::new(1.0_f32, theme::DIVIDER)
-                            };
-                            ui.painter()
-                                .rect(rect, theme::RADIUS, fill, stroke, StrokeKind::Inside);
-                            let tex_id = icons.texture_id(&ctx, ico);
-                            ui.painter().image(
-                                tex_id,
-                                Rect::from_center_size(
-                                    Pos2::new(rect.left() + 16.0, rect.center().y),
-                                    Vec2::splat(15.0),
-                                ),
-                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                if active {
-                                    theme::ICON_ACTIVE
-                                } else {
-                                    theme::ICON_IDLE
-                                },
-                            );
-                            ui.painter().text(
-                                Pos2::new(rect.left() + 32.0, rect.center().y),
-                                Align2::LEFT_CENTER,
-                                i18n.t(eff.label()),
-                                FontId::proportional(11.5),
-                                if active {
-                                    theme::ICON_ACTIVE
-                                } else {
-                                    theme::TEXT
-                                },
-                            );
-                            if resp.clicked() {
-                                self.spec.effect = eff;
-                                if !self.apply_effect_over_gif {
-                                    self.gif_frames = None;
-                                    self.gif_source_name = None;
+                        let gap = 5.0;
+                        let btn_w = (ui.available_width() - gap) * 0.5;
+                        let active_preset = self.spec.matching_preset();
+                        for pair in TokenAnimationPreset::ALL.chunks(2) {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                for &preset in pair {
+                                    let active = active_preset == Some(preset)
+                                        && (!has_media || self.apply_effect_over_media);
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        Vec2::new(btn_w, 25.0),
+                                        Sense::click(),
+                                    );
+                                    let fill = if active {
+                                        theme::ACCENT_SUBTLE
+                                    } else if resp.hovered() {
+                                        theme::BG_CONTROL_HOVER
+                                    } else {
+                                        theme::BG_CONTROL
+                                    };
+                                    let stroke = if active {
+                                        Stroke::new(1.0_f32, theme::ACCENT)
+                                    } else {
+                                        Stroke::new(1.0_f32, theme::DIVIDER)
+                                    };
+                                    ui.painter().rect(
+                                        rect,
+                                        theme::RADIUS,
+                                        fill,
+                                        stroke,
+                                        StrokeKind::Inside,
+                                    );
+                                    let ac = preset.accent_color();
+                                    ui.painter().circle_filled(
+                                        Pos2::new(rect.left() + 11.0, rect.center().y),
+                                        3.8,
+                                        Color32::from_rgb(ac[0], ac[1], ac[2]),
+                                    );
+                                    ui.painter().text(
+                                        Pos2::new(rect.left() + 20.0, rect.center().y),
+                                        Align2::LEFT_CENTER,
+                                        i18n.t(preset.label()),
+                                        FontId::proportional(10.5),
+                                        if active {
+                                            theme::ICON_ACTIVE
+                                        } else {
+                                            theme::TEXT
+                                        },
+                                    );
+                                    if resp.clicked() {
+                                        self.spec.apply_preset(preset);
+                                        if has_media {
+                                            self.apply_effect_over_media = true;
+                                        }
+                                        changed = true;
+                                    }
                                 }
-                                changed = true;
-                            }
-                            ui.add_space(3.0);
+                            });
+                            ui.add_space(4.0);
                         }
                     },
                 );
 
+                // 2. Stackable Motion + VFX Layers
+                widgets::collapsible_section(
+                    ui,
+                    "anim_layers",
+                    i18n.t("Motion & VFX Layers"),
+                    true,
+                    |ui| {
+                        let cur_motion = self.spec.resolved_motion();
+                        let cur_vfx = self.spec.resolved_vfx();
+                        let combo_w = (ui.available_width() - 68.0).max(140.0);
+
+                        ui.horizontal(|ui| {
+                            ui.allocate_ui(Vec2::new(62.0, 22.0), |ui| {
+                                ui.label(
+                                    RichText::new(i18n.t("Motion"))
+                                        .size(10.5)
+                                        .color(theme::TEXT_DIM),
+                                );
+                            });
+                            egui::ComboBox::from_id_salt("anim_motion_combo")
+                                .width(combo_w)
+                                .selected_text(i18n.t(cur_motion.label()))
+                                .show_ui(ui, |ui| {
+                                    for &m in TokenMotionEffect::ALL {
+                                        if ui
+                                            .selectable_label(cur_motion == m, i18n.t(m.label()))
+                                            .clicked()
+                                        {
+                                            self.spec.set_motion(m);
+                                            if has_media {
+                                                self.apply_effect_over_media = true;
+                                            }
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                        });
+
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.allocate_ui(Vec2::new(62.0, 22.0), |ui| {
+                                ui.label(
+                                    RichText::new(i18n.t("VFX Overlay"))
+                                        .size(10.5)
+                                        .color(theme::TEXT_DIM),
+                                );
+                            });
+                            egui::ComboBox::from_id_salt("anim_vfx_combo")
+                                .width(combo_w)
+                                .selected_text(i18n.t(cur_vfx.label()))
+                                .show_ui(ui, |ui| {
+                                    for &v in TokenVfxEffect::ALL {
+                                        if ui
+                                            .selectable_label(cur_vfx == v, i18n.t(v.label()))
+                                            .clicked()
+                                        {
+                                            self.spec.set_vfx(v);
+                                            if has_media {
+                                                self.apply_effect_over_media = true;
+                                            }
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                        });
+
+                        if cur_motion != TokenMotionEffect::None && cur_vfx != TokenVfxEffect::None {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} + {}",
+                                    i18n.t(cur_motion.short_label()),
+                                    i18n.t(cur_vfx.short_label())
+                                ))
+                                .size(9.5)
+                                .monospace()
+                                .color(theme::ACCENT),
+                            );
+                        }
+                    },
+                );
+
+                // 3. Playback & Tuning + Elemental Accent Color Swatches
                 widgets::collapsible_section(
                     ui,
                     "anim_timing",
                     i18n.t("Playback & Tuning"),
                     true,
                     |ui| {
-                        let is_gif = self.gif_frames.is_some();
-                        if is_gif {
+                        if has_media {
                             changed |= ui
                                 .checkbox(
-                                    &mut self.apply_effect_over_gif,
-                                    i18n.t("Apply loop effect over GIF"),
+                                    &mut self.apply_effect_over_media,
+                                    i18n.t("Apply Motion & VFX over imported media"),
                                 )
                                 .changed();
                             ui.add_space(4.0);
-                            if !self.apply_effect_over_gif {
+                            if !self.apply_effect_over_media {
                                 ui.label(
                                     RichText::new(i18n.t(
-                                        "Using imported GIF frame timings. Enable the option above or click Use Static for procedural tuning.",
+                                        "Using imported animation timings. Enable the option above to layer Motion & VFX on top.",
                                     ))
-                                    .size(10.0)
+                                    .size(9.5)
                                     .color(theme::TEXT_MUTED),
                                 );
                                 ui.add_space(4.0);
                             }
                         }
-                        ui.add_enabled_ui(!is_gif || self.apply_effect_over_gif, |ui| {
-                            ui.add_enabled_ui(!is_gif, |ui| {
+                        ui.add_enabled_ui(!has_media || self.apply_effect_over_media, |ui| {
+                            ui.add_enabled_ui(!has_media, |ui| {
                                 changed |= widgets::scrub_bar_u32(
                                     ui,
                                     "anim_frames",
@@ -1228,15 +1572,12 @@ impl AnimStudioState {
                                 .checkbox(&mut self.spec.reverse, i18n.t("Reverse Direction"))
                                 .changed();
 
-                            if matches!(
-                                self.spec.effect,
-                                TokenAnimationEffect::PulseAura | TokenAnimationEffect::ShimmerSweep
-                            ) {
-                                ui.add_space(4.0);
+                            if self.spec.uses_accent_color() {
+                                ui.add_space(5.0);
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         RichText::new(i18n.t("Accent Color"))
-                                            .size(11.0)
+                                            .size(10.5)
                                             .color(theme::TEXT_DIM),
                                     );
                                     let mut c = Color32::from_rgba_unmultiplied(
@@ -1255,58 +1596,90 @@ impl AnimStudioState {
                                         self.spec.accent_color = [c.r(), c.g(), c.b(), c.a()];
                                         changed = true;
                                     }
+                                    ui.add_space(4.0);
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    for &(sname, rgba) in ELEMENTAL_FX_SWATCHES {
+                                        let (srect, sresp) = ui.allocate_exact_size(
+                                            Vec2::splat(16.0),
+                                            Sense::click(),
+                                        );
+                                        let selected = self.spec.accent_color[0..3] == rgba[0..3];
+                                        ui.painter().rect(
+                                            srect,
+                                            3.0,
+                                            Color32::from_rgb(rgba[0], rgba[1], rgba[2]),
+                                            Stroke::new(
+                                                if selected { 1.8_f32 } else { 1.0_f32 },
+                                                if selected {
+                                                    Color32::WHITE
+                                                } else {
+                                                    theme::STROKE
+                                                },
+                                            ),
+                                            StrokeKind::Inside,
+                                        );
+                                        if sresp.on_hover_text(i18n.t(sname)).clicked() {
+                                            self.spec.accent_color = rgba;
+                                            changed = true;
+                                        }
+                                    }
                                 });
                             }
                         });
                     },
                 );
 
+                // 4. Animated Media (Portrait + Overlay) & Sprite Sheet Slicer
                 widgets::collapsible_section(
                     ui,
-                    "anim_gif_src",
-                    i18n.t("Animated GIF Portrait"),
-                    false,
+                    "anim_media_src",
+                    i18n.t("Animated Media & Sprite Sheets"),
+                    has_media || self.sheet_image.is_some(),
                     |ui| {
-                        if let Some(ref gname) = self.gif_source_name {
+                        // 4a. Animated Portrait (GIF / WebP / APNG)
+                        ui.label(
+                            RichText::new(i18n.t("Animated Portrait (GIF / WebP / APNG)"))
+                                .size(10.0)
+                                .strong()
+                                .color(theme::TEXT_DIM),
+                        );
+                        if let Some(ref pname) = self.portrait_anim_source_name {
+                            let n = self.portrait_anim_frames.as_ref().map_or(0, |v| v.len());
                             ui.label(
-                                RichText::new(if i18n.is_pt_br() {
-                                    format!("GIF Ativo: {gname}")
-                                } else {
-                                    format!("Active GIF: {gname}")
-                                })
-                                .size(11.0)
-                                .color(theme::TEXT_STRONG),
+                                RichText::new(format!("{pname} ({n})"))
+                                    .size(10.5)
+                                    .color(theme::TEXT_STRONG),
                             );
-                            ui.add_space(4.0);
-                            if let Some(ref gf) = self.gif_frames {
-                                if let Some((first, _)) = gf.first() {
+                            if let Some(ref pf) = self.portrait_anim_frames {
+                                if let Some((first, _)) = pf.first() {
                                     ui.horizontal(|ui| {
                                         if widgets::desktop_button(ui, i18n.t("Fill"), false)
                                             .clicked()
                                         {
-                                            self.gif_transform = LayerTransform::fit_to_frame(
-                                                first.width(),
-                                                first.height(),
-                                                comp.overlay_width,
-                                                comp.overlay_height,
-                                                true,
-                                            );
+                                            self.portrait_anim_transform =
+                                                LayerTransform::fit_to_frame(
+                                                    first.width(),
+                                                    first.height(),
+                                                    comp.overlay_width,
+                                                    comp.overlay_height,
+                                                    true,
+                                                );
                                             changed = true;
                                         }
                                         if widgets::desktop_button(ui, i18n.t("Fit"), false)
                                             .clicked()
                                         {
-                                            self.gif_transform = LayerTransform::fit_to_frame(
-                                                first.width(),
-                                                first.height(),
-                                                comp.overlay_width,
-                                                comp.overlay_height,
-                                                false,
-                                            );
+                                            self.portrait_anim_transform =
+                                                LayerTransform::fit_to_frame(
+                                                    first.width(),
+                                                    first.height(),
+                                                    comp.overlay_width,
+                                                    comp.overlay_height,
+                                                    false,
+                                                );
                                             changed = true;
                                         }
                                     });
-                                    ui.add_space(4.0);
                                 }
                             }
                         }
@@ -1315,26 +1688,211 @@ impl AnimStudioState {
                                 ui,
                                 icons,
                                 AppIcon::Open,
-                                i18n.t("Load GIF..."),
+                                i18n.t("Load Portrait..."),
                                 false,
                                 false,
                                 !self.busy,
                             )
                             .clicked()
                             {
-                                self.pick_gif_async(&ctx);
+                                self.pick_portrait_anim_async(&ctx);
                             }
-                            if self.gif_frames.is_some()
+                            if self.portrait_anim_frames.is_some()
                                 && widgets::desktop_button(ui, i18n.t("Use Static"), false)
                                     .clicked()
                             {
-                                self.clear_gif();
+                                self.clear_portrait_anim();
                                 changed = true;
                             }
                         });
+
+                        ui.add_space(7.0);
+                        ui.separator();
+                        ui.add_space(5.0);
+
+                        // 4b. Animated Frame / Overlay (GIF / WebP / APNG)
+                        ui.label(
+                            RichText::new(i18n.t("Animated Frame / Overlay"))
+                                .size(10.0)
+                                .strong()
+                                .color(theme::TEXT_DIM),
+                        );
+                        if let Some(ref oname) = self.overlay_anim_source_name {
+                            let n = self.overlay_anim_frames.as_ref().map_or(0, |v| v.len());
+                            ui.label(
+                                RichText::new(format!("{oname} ({n})"))
+                                    .size(10.5)
+                                    .color(theme::TEXT_STRONG),
+                            );
+                        }
+                        ui.horizontal(|ui| {
+                            if widgets::icon_text_button(
+                                ui,
+                                icons,
+                                AppIcon::Layers,
+                                i18n.t("Load Animated Frame..."),
+                                false,
+                                false,
+                                !self.busy,
+                            )
+                            .clicked()
+                            {
+                                self.pick_overlay_anim_async(&ctx);
+                            }
+                            if self.overlay_anim_frames.is_some()
+                                && widgets::desktop_button(ui, i18n.t("Use Static Frame"), false)
+                                    .clicked()
+                            {
+                                self.clear_overlay_anim();
+                                changed = true;
+                            }
+                        });
+
+                        ui.add_space(7.0);
+                        ui.separator();
+                        ui.add_space(5.0);
+
+                        // 4c. Sprite Sheet Slicer
+                        ui.label(
+                            RichText::new(i18n.t("Sprite Sheet Slicer"))
+                                .size(10.0)
+                                .strong()
+                                .color(theme::TEXT_DIM),
+                        );
+                        if widgets::icon_text_button(
+                            ui,
+                            icons,
+                            AppIcon::Image,
+                            i18n.t("Load Sprite Sheet..."),
+                            false,
+                            false,
+                            !self.busy,
+                        )
+                        .clicked()
+                        {
+                            self.pick_sprite_sheet_async(&ctx);
+                        }
+
+                        if let Some((sname, simg)) = self.sheet_image.clone() {
+                            let (sw, sh) = simg.dimensions();
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!("{sname}  ({sw}×{sh})"))
+                                    .size(10.0)
+                                    .color(theme::TEXT_STRONG),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(i18n.t("Target"))
+                                        .size(10.0)
+                                        .color(theme::TEXT_DIM),
+                                );
+                                if widgets::desktop_button(
+                                    ui,
+                                    i18n.t("Portrait"),
+                                    !self.sheet_target_overlay,
+                                )
+                                .clicked()
+                                {
+                                    self.sheet_target_overlay = false;
+                                }
+                                if widgets::desktop_button(
+                                    ui,
+                                    i18n.t("Overlay"),
+                                    self.sheet_target_overlay,
+                                )
+                                .clicked()
+                                {
+                                    self.sheet_target_overlay = true;
+                                }
+                            });
+                            let prev_total = self.sheet_cols * self.sheet_rows;
+                            let mut grid_changed = false;
+                            ui.add_space(3.0);
+                            grid_changed |= widgets::scrub_bar_u32(
+                                ui,
+                                "sheet_cols",
+                                i18n.t("Cols"),
+                                &mut self.sheet_cols,
+                                1..=16,
+                                "",
+                            );
+                            ui.add_space(3.0);
+                            grid_changed |= widgets::scrub_bar_u32(
+                                ui,
+                                "sheet_rows",
+                                i18n.t("Rows"),
+                                &mut self.sheet_rows,
+                                1..=16,
+                                "",
+                            );
+                            let total_cells = (self.sheet_cols * self.sheet_rows).max(1);
+                            if grid_changed && self.sheet_max_frames == prev_total {
+                                self.sheet_max_frames = total_cells;
+                            }
+                            self.sheet_max_frames = self.sheet_max_frames.clamp(1, total_cells);
+                            ui.add_space(3.0);
+                            widgets::scrub_bar_u32(
+                                ui,
+                                "sheet_frames",
+                                i18n.t("Frame Count"),
+                                &mut self.sheet_max_frames,
+                                1..=total_cells,
+                                "",
+                            );
+                            ui.add_space(3.0);
+                            widgets::scrub_bar_u32(
+                                ui,
+                                "sheet_fps",
+                                i18n.t("Frame Rate"),
+                                &mut self.sheet_fps,
+                                4..=30,
+                                " fps",
+                            );
+                            let cw = sw / self.sheet_cols.max(1);
+                            let ch = sh / self.sheet_rows.max(1);
+                            ui.add_space(3.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}×{} → {} ({}×{} px)",
+                                    self.sheet_cols,
+                                    self.sheet_rows,
+                                    self.sheet_max_frames,
+                                    cw,
+                                    ch
+                                ))
+                                .size(9.5)
+                                .monospace()
+                                .color(theme::TEXT_MUTED),
+                            );
+                            ui.add_space(4.0);
+                            if widgets::desktop_button(ui, i18n.t("Slice & Apply"), true).clicked() {
+                                match slice_sprite_sheet(
+                                    &simg,
+                                    self.sheet_cols,
+                                    self.sheet_rows,
+                                    Some(self.sheet_max_frames),
+                                    self.sheet_fps,
+                                ) {
+                                    Ok(frames) => {
+                                        if self.sheet_target_overlay {
+                                            let ovs = overlays_from_animated_frames(&frames, &sname);
+                                            self.install_overlay_frames(sname, ovs);
+                                        } else {
+                                            self.install_portrait_frames(sname, frames, comp);
+                                        }
+                                        changed = true;
+                                    }
+                                    Err(e) => {
+                                        self.status = Some(format!("Sprite sheet error: {e}"));
+                                    }
+                                }
+                            }
+                        }
                     },
                 );
 
+                // 5. Export Animated Token (WebM / WebP / GIF / APNG)
                 widgets::collapsible_section(
                     ui,
                     "anim_export",
@@ -1343,25 +1901,55 @@ impl AnimStudioState {
                     |ui| {
                         let full_w = ui.available_width();
 
-                        let is_foundry_opt = self.export_max_side == Some(280)
+                        let is_vtt_opt = self.output_format == AnimatedOutputFormat::WebmVp8
+                            && self.export_max_side == Some(280)
                             && self.spec.frame_count == 16
                             && self.spec.fps == 16;
                         if widgets::desktop_button(
                             ui,
-                            i18n.t("Foundry VTT (Optimized: 280px • 16fps)"),
-                            is_foundry_opt,
+                            i18n.t("Foundry / FGU (Optimized: 280px • 16fps)"),
+                            is_vtt_opt,
                         )
                         .on_hover_text(i18n.t(
-                            "Lightweight smooth looping WebP tuned for fast Foundry VTT loading",
+                            "Smooth VP8 + Alpha WebM tuned for Foundry VTT canvas, Fantasy Grounds Unity & Roll20",
                         ))
                         .clicked()
                         {
+                            self.output_format = AnimatedOutputFormat::WebmVp8;
                             self.export_max_side = Some(280);
                             self.spec.frame_count = 16;
                             self.spec.fps = 16;
-                            self.webp_quality = 82;
+                            self.quality = 82;
                             changed = true;
                         }
+
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(i18n.t("Format"))
+                                    .size(10.5)
+                                    .color(theme::TEXT_DIM),
+                            );
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            for &fmt in AnimatedOutputFormat::ALL {
+                                if widgets::desktop_button(
+                                    ui,
+                                    fmt.short_label(),
+                                    self.output_format == fmt,
+                                )
+                                .on_hover_text(i18n.t(fmt.vtt_hint()))
+                                .clicked()
+                                {
+                                    self.output_format = fmt;
+                                }
+                            }
+                        });
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(i18n.t(self.output_format.vtt_hint()))
+                                .size(9.5)
+                                .color(theme::TEXT_MUTED),
+                        );
 
                         ui.add_space(5.0);
                         ui.horizontal(|ui| {
@@ -1382,33 +1970,35 @@ impl AnimStudioState {
                                     .clicked()
                                 {
                                     self.export_max_side = sz;
-                                    changed = true;
                                 }
                             }
                         });
 
-                        ui.add_space(5.0);
-                        let mut q_u32 = self.webp_quality as u32;
-                        if widgets::scrub_bar_u32(
-                            ui,
-                            "anim_webp_q",
-                            i18n.t("WebP Quality"),
-                            &mut q_u32,
-                            1..=100,
-                            "%",
-                        ) {
-                            self.webp_quality = q_u32.clamp(1, 100) as u8;
-                            changed = true;
-                        }
-                        if self.webp_quality >= 100 {
-                            ui.label(
-                                RichText::new(i18n.t("100% = Lossless"))
-                                    .size(9.5)
-                                    .color(theme::TEXT_MUTED),
-                            );
+                        if self.output_format.supports_quality() {
+                            ui.add_space(5.0);
+                            let mut q_u32 = self.quality as u32;
+                            if widgets::scrub_bar_u32(
+                                ui,
+                                "anim_quality",
+                                i18n.t("Quality"),
+                                &mut q_u32,
+                                1..=100,
+                                "%",
+                            ) {
+                                self.quality = q_u32.clamp(1, 100) as u8;
+                            }
+                            if self.output_format == AnimatedOutputFormat::AnimatedWebp
+                                && self.quality >= 100
+                            {
+                                ui.label(
+                                    RichText::new(i18n.t("100% = Lossless"))
+                                        .size(9.5)
+                                        .color(theme::TEXT_MUTED),
+                                );
+                            }
                         }
 
-                        if let (Some(wkb), Some(gkb)) = (self.est_webp_kb, self.est_gif_kb) {
+                        if let Some(est_kb) = self.est_kb {
                             let fmt_sz = |kb: f32| -> String {
                                 if kb >= 1024.0 {
                                     format!("{:.1} MB", kb / 1024.0)
@@ -1417,13 +2007,13 @@ impl AnimStudioState {
                                 }
                             };
                             ui.add_space(4.0);
-                            let heavy = wkb > 2048.0;
+                            let heavy = est_kb > 2048.0;
                             ui.label(
                                 RichText::new(format!(
-                                    "{}:  WebP {}  •  GIF {}",
+                                    "{}:  {} {}",
                                     i18n.t("Est. size"),
-                                    fmt_sz(wkb),
-                                    fmt_sz(gkb),
+                                    self.output_format.short_label(),
+                                    fmt_sz(est_kb),
                                 ))
                                 .size(10.0)
                                 .monospace()
@@ -1436,7 +2026,7 @@ impl AnimStudioState {
                             if heavy {
                                 ui.label(
                                     RichText::new(i18n.t(
-                                        "Large file for VTT — try Foundry VTT (Optimized) above",
+                                        "Large file for VTT — try Foundry / FGU (Optimized) above",
                                     ))
                                     .size(9.5)
                                     .color(Color32::from_rgb(0xF5, 0xB8, 0x4C)),
@@ -1449,7 +2039,7 @@ impl AnimStudioState {
                             .add_enabled(
                                 !self.busy,
                                 egui::Button::new(
-                                    RichText::new(i18n.t("Export Animated WebP..."))
+                                    RichText::new(i18n.t(self.output_format.export_button_label()))
                                         .size(11.5)
                                         .strong()
                                         .color(Color32::WHITE),
@@ -1459,30 +2049,10 @@ impl AnimStudioState {
                                 .stroke(Stroke::new(1.0_f32, theme::ACCENT_HOVER))
                                 .corner_radius(theme::RADIUS),
                             )
-                            .on_hover_text(i18n.t(
-                                "Lossy or lossless RGBA looping WebP for Foundry VTT, Roll20 & Alchemy",
-                            ))
+                            .on_hover_text(i18n.t(self.output_format.vtt_hint()))
                             .clicked()
                         {
-                            self.pick_save_async(&ctx, default_stem, false);
-                        }
-                        ui.add_space(5.0);
-                        if ui
-                            .add_enabled(
-                                !self.busy,
-                                egui::Button::new(
-                                    RichText::new(i18n.t("Export Animated GIF..."))
-                                        .size(11.5)
-                                        .color(theme::TEXT),
-                                )
-                                .min_size(Vec2::new(full_w, 26.0))
-                                .fill(theme::BG_CONTROL)
-                                .stroke(Stroke::new(1.0_f32, theme::STROKE))
-                                .corner_radius(theme::RADIUS),
-                            )
-                            .clicked()
-                        {
-                            self.pick_save_async(&ctx, default_stem, true);
+                            self.pick_save_async(&ctx, default_stem, self.output_format);
                         }
                     },
                 );

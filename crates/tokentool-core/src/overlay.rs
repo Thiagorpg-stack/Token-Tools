@@ -757,6 +757,16 @@ pub fn load_raster_overlay_bytes(
         path: path.to_path_buf(),
         message: msg,
     })?;
+    Ok(overlay_from_rgba_image(img, name, file_type_label))
+}
+
+/// Convert an already-decoded RGBA frame into a `LoadedOverlay` with automatic
+/// magenta chroma-key (`#FF00FF`) or exterior alpha transparency ring masking.
+pub fn overlay_from_rgba_image(
+    img: RgbaImage,
+    name: String,
+    file_type_label: String,
+) -> LoadedOverlay {
     let (w, h) = img.dimensions();
 
     let mut overlay_rgba = img.clone();
@@ -815,7 +825,7 @@ pub fn load_raster_overlay_bytes(
         mask_alpha = auto_mask;
     }
 
-    Ok(LoadedOverlay {
+    LoadedOverlay {
         overlay_rgba,
         mask_alpha,
         source_format: OverlaySourceFormat::Raster,
@@ -823,7 +833,7 @@ pub fn load_raster_overlay_bytes(
         native_height: h,
         name,
         file_type_label,
-    })
+    }
 }
 
 /// Automatically derives a TokenTool clip mask (`255` = cut out exterior, `0` = keep interior)

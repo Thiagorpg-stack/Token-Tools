@@ -19,6 +19,7 @@ percent-encoding.workspace = true
 zip.workspace = true
 ab_glyph.workspace = true
 gif.workspace = true
+png.workspace = true
 image-webp.workspace = true
 zenwebp.workspace = true
 

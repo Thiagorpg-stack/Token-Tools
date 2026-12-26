@@ -34,6 +34,7 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2-zli
 rayon = "1"
 ab_glyph = "0.2"
 gif = "0.14"
+png = "0.18"
 image-webp = "0.2"
 zenwebp = "0.5"
 lopdf = { version = "0.48", default-features = false }

@@ -34,14 +34,17 @@ use tokentool_assets::i18n::SUPPORTED_LOCALES;
 #[cfg(not(target_arch = "wasm32"))]
 use tokentool_core::{
     auto_corner_remove_bg, compose_foundry_dynamic_subject, compose_token_for_export_with_masks,
-    compute_auto_popout_mask, load_overlay, render_animation_frames, run_batch_export,
-    smart_ai_remove_bg, smart_auto_frame, write_animated_token_file,
-    write_image_file_with_quality, write_rptok_file, AnimatedOutputFormat, AppPaths,
-    BatchInputItem, BatchOutputTarget, OutputImageFormat, PortraitMasks, TokenAnimationEffect,
-    TokenAnimationSpec, TokenComposition,
+    compute_auto_popout_mask, decode_animated_image_frames, load_overlay,
+    overlays_from_animated_frames, render_animated_sources_with_progress, run_batch_export,
+    slice_sprite_sheet, smart_ai_remove_bg, smart_auto_frame,
+    write_animated_token_file_with_quality, write_image_file_with_quality, write_rptok_file,
+    AppPaths, BatchInputItem, BatchOutputTarget, OutputImageFormat, PortraitMasks,
+    TokenAnimationEffect, TokenAnimationPreset, TokenAnimationSpec, TokenComposition,
+    TokenMotionEffect, TokenVfxEffect,
 };
 use tokentool_core::{
-    ActiveLayer, LayerTransform, SmartFrameFocus, UiExperienceMode, WindowGeometry, RPTOOLS_URL,
+    ActiveLayer, AnimatedOutputFormat, LayerTransform, SmartFrameFocus, UiExperienceMode,
+    WindowGeometry, RPTOOLS_URL,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use tokentool_pdf::{
@@ -98,7 +101,7 @@ fn print_cli_help() {
            tokentool render  --portrait <p> --out <o>  Render a single token headlessly\n\
            tokentool batch   --input <dir> --out <o>   Batch-render tokens to folder or .zip\n\
            tokentool print   --input <p> --out <pdf>   Export 300 DPI printable token/standee PDF\n\
-           tokentool animate --portrait <p> --out <o>  Export animated WebP/GIF token\n\
+           tokentool animate --portrait <p> --out <o>  Export animated WebM/WebP/GIF/APNG token\n\
            tokentool thumb   --in <ov> --out <png>     Render an overlay thumbnail (.psd/.webp/etc.)\n\
            tokentool --version | --help                Show version or this help message\n\
          \n\
@@ -162,7 +165,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     //   tokentool render  --portrait <p> --overlay <o> --out <out> [--size 256] [--tint r,g,b,a] [--badge 1] [--auto-bg] [--smart-bg] [--smart-frame] [--foundry-ring]
     //   tokentool batch   --input <dir> --overlay <o> --out <dir|file.zip> [--size 256] [--format webp] [--tint r,g,b,a] [--smart-frame]
     //   tokentool print   --input <file|dir> --out <sheet.pdf> [--mode tokens|standees] [--paper a4|letter] [--size-mm 25.4] [--copies 1] [--silhouette-back]
-    //   tokentool animate --portrait <p> --overlay <o> --effect spin|pulse|shimmer|float|hue [--frames 24] [--fps 16] [--size 256] --out <token.webp|token.gif>
+    //   tokentool animate --portrait <p> --overlay <o> --effect spin|pulse|shimmer|float|hue [--frames 24] [--fps 16] [--size 256] [--format webm|webp|gif|apng] [--quality 82] --out <token.webm|token.webp|token.gif|token.png>
     match cli_cmd {
         Some("render") => return run_cli_render(&args[2..]),
         Some("batch") => return run_cli_batch(&args[2..]),
@@ -2146,47 +2149,62 @@ fn draw_context_toolbar(app: &mut TokenToolApp, ctx: &egui::Context, ui: &mut eg
                         ui,
                         &mut app.icons,
                         AppIcon::Film,
-                        i18n.t("Load Animated GIF..."),
+                        i18n.t("Load Animated..."),
                         false,
                         false,
                         !anim.is_busy(),
                     )
                     .clicked()
                     {
-                        anim.pick_gif_async(ctx);
+                        anim.pick_portrait_anim_async(ctx);
                     }
-                    if anim.gif_frames.is_some()
-                        && widgets::desktop_button(ui, i18n.t("Clear GIF"), false).clicked()
+                    if widgets::icon_text_button(
+                        ui,
+                        &mut app.icons,
+                        AppIcon::Layers,
+                        i18n.t("Animated Frame..."),
+                        false,
+                        false,
+                        !anim.is_busy(),
+                    )
+                    .clicked()
                     {
-                        anim.clear_gif();
+                        anim.pick_overlay_anim_async(ctx);
+                    }
+                    if anim.has_animated_media()
+                        && widgets::desktop_button(ui, i18n.t("Clear Animated"), false).clicked()
+                    {
+                        anim.clear_all_animated_media();
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let cur_fmt = anim.output_format;
                         if widgets::icon_text_button(
                             ui,
                             &mut app.icons,
                             AppIcon::Save,
-                            i18n.t("Export WebP..."),
+                            i18n.t(cur_fmt.export_button_label()),
                             false,
                             true,
                             !anim.is_busy(),
                         )
+                        .on_hover_text(i18n.t(cur_fmt.vtt_hint()))
                         .clicked()
                         {
-                            anim.pick_save_async(ctx, &stem, false);
+                            anim.pick_save_async(ctx, &stem, cur_fmt);
                         }
-                        if widgets::icon_text_button(
-                            ui,
-                            &mut app.icons,
-                            AppIcon::Film,
-                            i18n.t("Export GIF..."),
-                            false,
-                            false,
-                            !anim.is_busy(),
-                        )
-                        .clicked()
-                        {
-                            anim.pick_save_async(ctx, &stem, true);
+                        widgets::toolbar_separator(ui);
+                        for &fmt in AnimatedOutputFormat::ALL.iter().rev() {
+                            if widgets::desktop_button(
+                                ui,
+                                fmt.short_label(),
+                                anim.output_format == fmt,
+                            )
+                            .on_hover_text(i18n.t(fmt.vtt_hint()))
+                            .clicked()
+                            {
+                                anim.output_format = fmt;
+                            }
                         }
                     });
                 }
@@ -2728,10 +2746,18 @@ fn run_cli_print(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(not(target_arch = "wasm32"))]
 fn run_cli_animate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut portrait_path: Option<PathBuf> = None;
+    let mut anim_portrait_path: Option<PathBuf> = None;
     let mut overlay_path: Option<PathBuf> = None;
+    let mut anim_overlay_path: Option<PathBuf> = None;
+    let mut sprite_sheet_path: Option<PathBuf> = None;
+    let mut sprite_grid: Option<(u32, u32)> = None;
+    let mut sprite_target_overlay = false;
     let mut out_path: Option<PathBuf> = None;
+    let mut format_override: Option<AnimatedOutputFormat> = None;
+    let mut quality: u8 = 82;
     let mut comp = TokenComposition::default();
     let mut spec = TokenAnimationSpec::default();
+    let mut has_explicit_procedural = false;
     let mut smart_frame = false;
 
     let mut i = 0;
@@ -2739,35 +2765,155 @@ fn run_cli_animate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         match args[i].as_str() {
             "--help" | "-h" => {
                 println!(
-                    "Usage: tokentool animate --out <token.webp|token.gif> [options]\n\
+                    "Usage: tokentool animate --out <token.webm|token.webp|token.gif|token.png> [options]\n\
                      \n\
                      Options:\n\
-                       --portrait <file>      Portrait image file\n\
-                       --overlay <file>       Overlay frame (.png/.psd/.webp)\n\
-                       --out <file>           Output .webp or .gif file\n\
-                       --effect <name>        spin | pulse | shimmer | float | hue\n\
-                       --frames <n>           Frame count (2..=120)\n\
-                       --fps <n>              Frames per second (1..=60)\n\
-                       --size <px>            Output width & height in px (50..=4096)\n\
-                       --color <r,g,b[,a]>    Accent aura/shimmer color\n\
-                       --smart-frame          Auto-frame portrait head & shoulders"
+                       --portrait <file>            Static portrait image file\n\
+                       --animated-portrait <file>   Animated portrait (GIF / WebP / APNG)\n\
+                       --overlay <file>             Static overlay frame (.png/.psd/.webp)\n\
+                       --animated-overlay <file>    Animated overlay frame (GIF / WebP / APNG)\n\
+                       --sprite-sheet <file>        Sprite sheet image sliced via --sprite-grid\n\
+                       --sprite-grid <CxR>          Grid dimensions for --sprite-sheet (e.g. 4x4)\n\
+                       --sprite-target <t>          portrait | overlay (default portrait)\n\
+                       --out <file>                 Output .webm, .webp, .gif, or .png (APNG) file\n\
+                       --format <fmt>               webm | webp | gif | apng (auto-detected from --out)\n\
+                       --quality <1..=100>          Compression quality for WebM/WebP (default 82)\n\
+                       --preset <name>              blazing-boss | arcane-archmage | storm-caller |\n\
+                                                    raging-barbarian | frost-lich | spectral-phantom |\n\
+                                                    paladin-aura | cyberpunk-glitch\n\
+                       --effect <name>              spin | pulse | shimmer | float | hue | breathing |\n\
+                                                    rage | ghost | mirror | fire | embers | lightning |\n\
+                                                    frost | runes | shockwave | glitch\n\
+                       --motion <name>              none | spin | float | breathing | rage | ghost | mirror\n\
+                       --vfx <name>                 none | pulse | shimmer | hue | fire | embers |\n\
+                                                    lightning | frost | runes | shockwave | glitch\n\
+                       --frames <n>                 Frame count (2..=120)\n\
+                       --fps <n>                    Frames per second (1..=60)\n\
+                       --intensity <0.1..2.0>       Effect intensity multiplier (default 1.0)\n\
+                       --reverse                    Reverse spin/sweep/particle direction\n\
+                       --size <px>                  Output width & height in px (50..=4096)\n\
+                       --color <r,g,b[,a]>          Accent aura/elemental color\n\
+                       --smart-frame                Auto-frame portrait head & shoulders"
                 );
                 return Ok(());
             }
             "--portrait" => {
                 portrait_path = Some(PathBuf::from(next_cli_value(args, &mut i, "--portrait")?));
             }
+            "--animated-portrait" => {
+                anim_portrait_path = Some(PathBuf::from(next_cli_value(
+                    args,
+                    &mut i,
+                    "--animated-portrait",
+                )?));
+            }
             "--overlay" => {
                 overlay_path = Some(PathBuf::from(next_cli_value(args, &mut i, "--overlay")?));
+            }
+            "--animated-overlay" => {
+                anim_overlay_path = Some(PathBuf::from(next_cli_value(
+                    args,
+                    &mut i,
+                    "--animated-overlay",
+                )?));
+            }
+            "--sprite-sheet" => {
+                sprite_sheet_path = Some(PathBuf::from(next_cli_value(
+                    args,
+                    &mut i,
+                    "--sprite-sheet",
+                )?));
+            }
+            "--sprite-grid" => {
+                let v = next_cli_value(args, &mut i, "--sprite-grid")?;
+                let (c_s, r_s) = v
+                    .split_once('x')
+                    .or_else(|| v.split_once('X'))
+                    .ok_or_else(|| format!("Invalid --sprite-grid '{v}' (expected CxR, e.g. 4x4)"))?;
+                let cols: u32 = c_s
+                    .parse()
+                    .map_err(|_| format!("Invalid cols in --sprite-grid: '{v}'"))?;
+                let rows: u32 = r_s
+                    .parse()
+                    .map_err(|_| format!("Invalid rows in --sprite-grid: '{v}'"))?;
+                sprite_grid = Some((cols, rows));
+            }
+            "--sprite-target" => {
+                let v = next_cli_value(args, &mut i, "--sprite-target")?;
+                match v.to_ascii_lowercase().as_str() {
+                    "portrait" => sprite_target_overlay = false,
+                    "overlay" | "frame" | "border" => sprite_target_overlay = true,
+                    _ => {
+                        return Err(format!(
+                            "Invalid --sprite-target '{v}' (expected portrait or overlay)"
+                        )
+                        .into())
+                    }
+                }
             }
             "--out" => {
                 out_path = Some(PathBuf::from(next_cli_value(args, &mut i, "--out")?));
             }
+            "--format" => {
+                let v = next_cli_value(args, &mut i, "--format")?;
+                format_override = Some(AnimatedOutputFormat::from_cli_str(v).ok_or_else(|| {
+                    format!("Invalid --format '{v}' (expected webm, webp, gif, apng)")
+                })?);
+            }
+            "--quality" => {
+                let v = next_cli_value(args, &mut i, "--quality")?;
+                let q: u8 = v
+                    .parse()
+                    .map_err(|_| format!("Invalid integer for --quality: '{v}'"))?;
+                if !(1..=100).contains(&q) {
+                    return Err(format!("--quality must be in 1..=100 (got {q})").into());
+                }
+                quality = q;
+            }
+            "--preset" => {
+                let v = next_cli_value(args, &mut i, "--preset")?;
+                let preset = TokenAnimationPreset::from_cli_str(v).ok_or_else(|| {
+                    format!("Invalid --preset '{v}' (run `tokentool animate --help`)")
+                })?;
+                spec.apply_preset(preset);
+                has_explicit_procedural = true;
+            }
             "--effect" => {
                 let v = next_cli_value(args, &mut i, "--effect")?;
-                spec.effect = TokenAnimationEffect::from_cli_str(v)
-                    .ok_or_else(|| format!("Invalid --effect '{v}' (expected spin, pulse, shimmer, float, hue)"))?;
+                let eff = TokenAnimationEffect::from_cli_str(v).ok_or_else(|| {
+                    format!("Invalid --effect '{v}' (run `tokentool animate --help`)")
+                })?;
+                let (m, fx) = eff.to_layers();
+                spec.set_layers(m, fx);
+                has_explicit_procedural = true;
             }
+            "--motion" => {
+                let v = next_cli_value(args, &mut i, "--motion")?;
+                let m = TokenMotionEffect::from_cli_str(v).ok_or_else(|| {
+                    format!("Invalid --motion '{v}' (expected none, spin, float, breathing, rage, ghost, mirror)")
+                })?;
+                spec.set_motion(m);
+                has_explicit_procedural = true;
+            }
+            "--vfx" => {
+                let v = next_cli_value(args, &mut i, "--vfx")?;
+                let fx = TokenVfxEffect::from_cli_str(v).ok_or_else(|| {
+                    format!("Invalid --vfx '{v}' (expected none, pulse, shimmer, hue, fire, embers, lightning, frost, runes, shockwave, glitch)")
+                })?;
+                spec.set_vfx(fx);
+                has_explicit_procedural = true;
+            }
+            "--intensity" => {
+                let v = next_cli_value(args, &mut i, "--intensity")?;
+                let val: f32 = v
+                    .parse()
+                    .map_err(|_| format!("Invalid float for --intensity: '{v}'"))?;
+                if !(0.1..=2.0).contains(&val) {
+                    return Err(format!("--intensity must be in 0.1..=2.0 (got {val})").into());
+                }
+                spec.intensity = val;
+            }
+            "--reverse" => spec.reverse = true,
             "--frames" => {
                 let v = next_cli_value(args, &mut i, "--frames")?;
                 let n: u32 = v
@@ -2809,7 +2955,8 @@ fn run_cli_animate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         i += 1;
     }
 
-    let out = out_path.ok_or("Missing required --out <file.webp|file.gif> argument")?;
+    let out = out_path
+        .ok_or("Missing required --out <file.webm|file.webp|file.gif|file.png> argument")?;
     let portrait = match portrait_path {
         Some(p) => Some(tokentool_core::open_rgba_image(&p)?),
         None => None,
@@ -2819,7 +2966,53 @@ fn run_cli_animate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         None => None,
     };
 
-    if let Some(ref p) = portrait {
+    let mut anim_portraits = match anim_portrait_path {
+        Some(ref p) => {
+            let bytes = std::fs::read(p)?;
+            Some(decode_animated_image_frames(&bytes)?)
+        }
+        None => None,
+    };
+    let mut anim_overlays = match anim_overlay_path {
+        Some(ref p) => {
+            let bytes = std::fs::read(p)?;
+            let frames = decode_animated_image_frames(&bytes)?;
+            let name = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("animated_overlay");
+            Some(overlays_from_animated_frames(&frames, name))
+        }
+        None => None,
+    };
+
+    if let Some(ref sp) = sprite_sheet_path {
+        let (cols, rows) =
+            sprite_grid.ok_or("--sprite-sheet requires --sprite-grid <cols>x<rows>")?;
+        let sheet_img = tokentool_core::open_rgba_image(sp)?;
+        let frames = slice_sprite_sheet(&sheet_img, cols, rows, None, spec.fps)?;
+        if sprite_target_overlay {
+            let name = sp
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("sprite_overlay");
+            anim_overlays = Some(overlays_from_animated_frames(&frames, name));
+        } else {
+            anim_portraits = Some(frames);
+        }
+    }
+
+    if let Some(ref ap) = anim_portraits {
+        if let Some((first, _)) = ap.first() {
+            comp.portrait_transform = LayerTransform::fit_to_frame(
+                first.width(),
+                first.height(),
+                comp.overlay_width,
+                comp.overlay_height,
+                true,
+            );
+        }
+    } else if let Some(ref p) = portrait {
         comp.portrait_transform = if smart_frame {
             smart_auto_frame(
                 p,
@@ -2840,21 +3033,30 @@ fn run_cli_animate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         };
     }
 
-    let frames = render_animation_frames(&comp, overlay.as_ref(), None, portrait.as_ref(), None, &spec);
-    let is_gif = out
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.eq_ignore_ascii_case("gif"))
-        .unwrap_or(false);
-    let fmt = if is_gif {
-        AnimatedOutputFormat::AnimatedGif
-    } else {
-        AnimatedOutputFormat::AnimatedWebp
-    };
-    write_animated_token_file(&frames, fmt, &out)?;
+    let frames = render_animated_sources_with_progress(
+        &comp,
+        overlay.as_ref(),
+        anim_overlays.as_deref(),
+        None,
+        portrait.as_ref(),
+        anim_portraits.as_deref(),
+        None,
+        &spec,
+        has_explicit_procedural,
+        None,
+        |_, _| {},
+    )?;
+    let fmt = format_override.unwrap_or_else(|| {
+        out.extension()
+            .and_then(|e| e.to_str())
+            .and_then(AnimatedOutputFormat::from_extension)
+            .unwrap_or(AnimatedOutputFormat::WebmVp8)
+    });
+    write_animated_token_file_with_quality(&frames, fmt, quality, &out)?;
     println!(
-        "Rendered {}-frame animated token -> {}",
+        "Rendered {}-frame {} animated token -> {}",
         frames.len(),
+        fmt.short_label(),
         out.display()
     );
     Ok(())

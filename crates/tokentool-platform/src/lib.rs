@@ -15,7 +15,8 @@ pub use clipboard::{clipboard_copy_token, clipboard_paste, fetch_image_from_url,
 #[cfg(not(target_arch = "wasm32"))]
 pub use dialogs::{
     download_file_to, harden_windows_dll_search, open_local_pdf, open_url, pick_export_folder,
-    pick_open_gif, pick_open_image, pick_open_images_multi, pick_open_onnx,
+    pick_open_animated_media, pick_open_gif, pick_open_image, pick_open_images_multi,
+    pick_open_onnx,
     pick_open_overlays_multi, pick_open_pdf, pick_open_project, pick_open_style_preset,
     pick_save_animated, pick_save_pdf, pick_save_project, pick_save_style_preset, pick_save_token,
     pick_save_zip,

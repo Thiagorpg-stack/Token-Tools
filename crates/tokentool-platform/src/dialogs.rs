@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use tokentool_core::OutputImageFormat;
+use tokentool_core::{AnimatedOutputFormat, OutputImageFormat};
 
 pub fn pick_open_image(title: &str, initial_dir: Option<&Path>) -> Option<PathBuf> {
     let mut dlg = rfd::FileDialog::new()
@@ -138,19 +138,16 @@ pub fn pick_save_pdf(initial_dir: Option<&Path>, default_name: &str) -> Option<P
 pub fn pick_save_animated(
     initial_dir: Option<&Path>,
     default_name: &str,
-    prefer_gif: bool,
+    preferred: AnimatedOutputFormat,
 ) -> Option<PathBuf> {
     let mut dlg = rfd::FileDialog::new()
         .set_title("Export Animated Token")
-        .set_file_name(default_name);
-    if prefer_gif {
-        dlg = dlg
-            .add_filter("Animated GIF", &["gif"])
-            .add_filter("Animated WebP", &["webp"]);
-    } else {
-        dlg = dlg
-            .add_filter("Animated WebP", &["webp"])
-            .add_filter("Animated GIF", &["gif"]);
+        .set_file_name(default_name)
+        .add_filter(preferred.description(), &[preferred.extension()]);
+    for &fmt in AnimatedOutputFormat::ALL {
+        if fmt != preferred {
+            dlg = dlg.add_filter(fmt.description(), &[fmt.extension()]);
+        }
     }
     if let Some(dir) = initial_dir.filter(|d| d.is_dir()) {
         dlg = dlg.set_directory(dir);
@@ -158,14 +155,21 @@ pub fn pick_save_animated(
     dlg.save_file()
 }
 
-pub fn pick_open_gif(initial_dir: Option<&Path>) -> Option<PathBuf> {
+pub fn pick_open_animated_media(title: &str, initial_dir: Option<&Path>) -> Option<PathBuf> {
     let mut dlg = rfd::FileDialog::new()
-        .set_title("Open Animated GIF Portrait")
+        .set_title(title)
+        .add_filter("Animated Images (WebP, APNG, GIF)", &["webp", "png", "apng", "gif"])
+        .add_filter("Animated WebP", &["webp"])
+        .add_filter("Animated PNG (APNG)", &["png", "apng"])
         .add_filter("Animated GIF", &["gif"]);
     if let Some(dir) = initial_dir.filter(|d| d.is_dir()) {
         dlg = dlg.set_directory(dir);
     }
     dlg.pick_file()
+}
+
+pub fn pick_open_gif(initial_dir: Option<&Path>) -> Option<PathBuf> {
+    pick_open_animated_media("Open Animated Portrait (GIF / WebP / APNG)", initial_dir)
 }
 
 pub fn pick_save_project(initial_dir: Option<&Path>, default_name: &str) -> Option<PathBuf> {

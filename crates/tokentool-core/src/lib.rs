@@ -1,4 +1,6 @@
 pub mod ai_bg;
+pub mod anim_decode;
+pub mod anim_fx;
 pub mod animate;
 pub mod auto_frame;
 pub mod badge;
@@ -12,6 +14,7 @@ pub mod naming;
 pub mod overlay;
 pub mod project;
 pub mod storage;
+pub mod webm;
 
 pub use ai_bg::{
     detect_ai_bg_status, postprocess_neural_mask, postprocess_neural_mask_with_options,
@@ -21,15 +24,21 @@ pub use ai_bg::{
     MAX_RMBG14_MODEL_BYTES, RMBG14_ONNX_MODEL_FILENAME, RMBG14_ONNX_MODEL_SHA256,
     RMBG14_ONNX_MODEL_URL,
 };
+pub use anim_decode::{
+    decode_animated_image_frames, decode_apng_frames, decode_webp_frames,
+    overlays_from_animated_frames, slice_sprite_sheet,
+};
 pub use animate::{
     composite_animated_portrait_frames, composite_animated_portrait_frames_with_effect,
-    decode_gif_frames, encode_animated_gif, encode_animated_token_bytes,
+    decode_gif_frames, encode_animated_apng, encode_animated_gif, encode_animated_token_bytes,
     encode_animated_token_bytes_with_quality, encode_animated_webp,
-    encode_animated_webp_with_quality, render_animation_frame, render_animation_frames,
-    render_animation_frames_with_progress, write_animated_token_file,
-    write_animated_token_file_with_quality, AnimatedOutputFormat, TokenAnimationEffect,
-    TokenAnimationSpec,
+    encode_animated_webp_with_quality, render_animated_sources_with_progress,
+    render_animation_frame, render_animation_frames, render_animation_frames_with_progress,
+    write_animated_token_file, write_animated_token_file_with_quality, AnimatedOutputFormat,
+    TokenAnimationEffect, TokenAnimationPreset, TokenAnimationSpec, TokenMotionEffect,
+    TokenVfxEffect, ELEMENTAL_FX_SWATCHES,
 };
+pub use webm::{encode_animated_webm, encode_animated_webm_with_quality};
 pub use auto_frame::{smart_auto_frame, SmartFrameFocus, SmartFrameResult};
 pub use badge::{draw_token_badge, register_badge_fallback_fonts};
 pub use batch::{
@@ -65,7 +74,7 @@ pub use naming::{
 pub use overlay::{
     atomic_write_bytes, decode_rgba_from_bytes, is_magenta_rgba, is_supported_overlay_path,
     load_overlay, load_overlay_from_bytes, load_overlay_thumbnail, open_rgba_image,
-    read_file_bounded, safe_image_limits, OverlayThumbCache,
+    overlay_from_rgba_image, read_file_bounded, safe_image_limits, OverlayThumbCache,
 };
 pub use project::{
     decode_project_bytes, encode_project_bytes, read_project_file, write_project_file,

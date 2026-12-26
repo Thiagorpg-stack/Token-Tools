@@ -1397,3 +1397,421 @@ fn test_phase6_security_webp_naming_dedup_bg_and_compositor() {
         );
     }
 }
+
+#[test]
+fn test_animated_token_webm_vp8_alpha_and_apng_roundtrip() {
+    use std::io::Cursor;
+    use tokentool_core::{
+        encode_animated_apng, encode_animated_token_bytes_with_quality, encode_animated_webm,
+        encode_animated_webm_with_quality, generate_procedural_overlay, render_animation_frames,
+        AnimatedOutputFormat, ProceduralFrameSpec, TokenAnimationEffect, TokenAnimationSpec,
+        TokenComposition,
+    };
+
+    // Minimal EBML reader helpers to verify real WebM v4 structure byte-by-byte
+    fn read_vint_id(buf: &[u8], pos: &mut usize) -> u32 {
+        let first = buf[*pos];
+        let len = first.leading_zeros() as usize + 1;
+        let mut id = 0u32;
+        for i in 0..len {
+            id = (id << 8) | buf[*pos + i] as u32;
+        }
+        *pos += len;
+        id
+    }
+    fn read_vint_size(buf: &[u8], pos: &mut usize) -> usize {
+        let first = buf[*pos];
+        let len = first.leading_zeros() as usize + 1;
+        let mask = (1u8 << (8 - len)) - 1;
+        let mut val = (first & mask) as usize;
+        for i in 1..len {
+            val = (val << 8) | buf[*pos + i] as usize;
+        }
+        *pos += len;
+        val
+    }
+    fn read_uint(slice: &[u8]) -> u64 {
+        slice.iter().fold(0u64, |acc, &b| (acc << 8) | b as u64)
+    }
+    fn wrap_vp8_as_webp(vp8: &[u8]) -> Vec<u8> {
+        let pad = vp8.len() & 1;
+        let riff_size = (4 + 8 + vp8.len() + pad) as u32;
+        let mut out = Vec::with_capacity(8 + riff_size as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&riff_size.to_le_bytes());
+        out.extend_from_slice(b"WEBP");
+        out.extend_from_slice(b"VP8 ");
+        out.extend_from_slice(&(vp8.len() as u32).to_le_bytes());
+        out.extend_from_slice(vp8);
+        if pad == 1 {
+            out.push(0);
+        }
+        out
+    }
+
+    let mut ov_spec = ProceduralFrameSpec::preset_gold_bevel();
+    ov_spec.size = 64;
+    let ov = generate_procedural_overlay(&ov_spec);
+    let portrait = RgbaImage::from_pixel(64, 64, Rgba([65, 110, 185, 255]));
+    let comp = TokenComposition {
+        overlay_width: 64,
+        overlay_height: 64,
+        portrait_transform: tokentool_core::LayerTransform::default(),
+        ..TokenComposition::default()
+    };
+    let anim_spec = TokenAnimationSpec {
+        effect: TokenAnimationEffect::SpinOverlay,
+        frame_count: 6,
+        fps: 15,
+        ..TokenAnimationSpec::default()
+    };
+    let frames = render_animation_frames(&comp, Some(&ov), None, Some(&portrait), None, &anim_spec);
+    assert_eq!(frames.len(), 6);
+    assert_eq!(frames[0].0.get_pixel(0, 0)[3], 0, "outer corner must be transparent");
+    assert_eq!(frames[0].0.get_pixel(32, 32)[3], 255, "center must be opaque");
+
+    // 1. WebM (VP8 + Alpha) full EBML + VP8 bitstream round-trip
+    let webm_bytes = encode_animated_webm(&frames).expect("encode animated webm");
+    assert_eq!(&webm_bytes[..4], &[0x1A, 0x45, 0xDF, 0xA3], "EBML signature");
+
+    let mut pos = 0usize;
+    let mut doc_type = String::new();
+    let mut codec_id = String::new();
+    let mut alpha_mode = 0u64;
+    let mut max_block_add_id = 0u64;
+    let mut pixel_w = 0u64;
+    let mut pixel_h = 0u64;
+    let mut block_groups = Vec::<(Vec<u8>, Vec<u8>, u64)>::new();
+
+    while pos < webm_bytes.len() {
+        let id = read_vint_id(&webm_bytes, &mut pos);
+        let sz = read_vint_size(&webm_bytes, &mut pos);
+        let body = &webm_bytes[pos..pos + sz];
+        pos += sz;
+        match id {
+            0x1A45DFA3 => {
+                let mut p = 0;
+                while p < body.len() {
+                    let cid = read_vint_id(body, &mut p);
+                    let csz = read_vint_size(body, &mut p);
+                    let cbody = &body[p..p + csz];
+                    p += csz;
+                    if cid == 0x4282 {
+                        doc_type = String::from_utf8_lossy(cbody).into_owned();
+                    }
+                }
+            }
+            0x18538067 => {
+                let mut p = 0;
+                while p < body.len() {
+                    let cid = read_vint_id(body, &mut p);
+                    let csz = read_vint_size(body, &mut p);
+                    let cbody = &body[p..p + csz];
+                    p += csz;
+                    if cid == 0x1654AE6B {
+                        // Tracks -> TrackEntry
+                        let mut tp = 0;
+                        while tp < cbody.len() {
+                            let tid = read_vint_id(cbody, &mut tp);
+                            let tsz = read_vint_size(cbody, &mut tp);
+                            let tbody = &cbody[tp..tp + tsz];
+                            tp += tsz;
+                            if tid == 0xAE {
+                                let mut ep = 0;
+                                while ep < tbody.len() {
+                                    let eid = read_vint_id(tbody, &mut ep);
+                                    let esz = read_vint_size(tbody, &mut ep);
+                                    let ebody = &tbody[ep..ep + esz];
+                                    ep += esz;
+                                    match eid {
+                                        0x86 => codec_id = String::from_utf8_lossy(ebody).into_owned(),
+                                        0x55EE => max_block_add_id = read_uint(ebody),
+                                        0xE0 => {
+                                            let mut vp = 0;
+                                            while vp < ebody.len() {
+                                                let vid = read_vint_id(ebody, &mut vp);
+                                                let vsz = read_vint_size(ebody, &mut vp);
+                                                let vbody = &ebody[vp..vp + vsz];
+                                                vp += vsz;
+                                                match vid {
+                                                    0xB0 => pixel_w = read_uint(vbody),
+                                                    0xBA => pixel_h = read_uint(vbody),
+                                                    0x53C0 => alpha_mode = read_uint(vbody),
+                                                    _ => {}
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    } else if cid == 0x1F43B675 {
+                        // Cluster -> BlockGroup
+                        let mut cp = 0;
+                        while cp < cbody.len() {
+                            let blkid = read_vint_id(cbody, &mut cp);
+                            let blksz = read_vint_size(cbody, &mut cp);
+                            let blkbody = &cbody[cp..cp + blksz];
+                            cp += blksz;
+                            if blkid == 0xA0 {
+                                let mut gp = 0;
+                                let mut color_vp8 = Vec::new();
+                                let mut alpha_vp8 = Vec::new();
+                                let mut dur = 0u64;
+                                while gp < blkbody.len() {
+                                    let gid = read_vint_id(blkbody, &mut gp);
+                                    let gsz = read_vint_size(blkbody, &mut gp);
+                                    let gbody = &blkbody[gp..gp + gsz];
+                                    gp += gsz;
+                                    match gid {
+                                        0xA1 => {
+                                            assert_eq!(gbody[0], 0x81, "Block track number must be 1");
+                                            color_vp8 = gbody[4..].to_vec();
+                                        }
+                                        0x9B => dur = read_uint(gbody),
+                                        0x75A1 => {
+                                            let mut ap = 0;
+                                            while ap < gbody.len() {
+                                                let aid = read_vint_id(gbody, &mut ap);
+                                                let asz = read_vint_size(gbody, &mut ap);
+                                                let abody = &gbody[ap..ap + asz];
+                                                ap += asz;
+                                                if aid == 0xA6 {
+                                                    let mut mp = 0;
+                                                    let mut add_id = 0u64;
+                                                    while mp < abody.len() {
+                                                        let mid = read_vint_id(abody, &mut mp);
+                                                        let msz = read_vint_size(abody, &mut mp);
+                                                        let mbody = &abody[mp..mp + msz];
+                                                        mp += msz;
+                                                        match mid {
+                                                            0xEE => add_id = read_uint(mbody),
+                                                            0xA5 => alpha_vp8 = mbody.to_vec(),
+                                                            _ => {}
+                                                        }
+                                                    }
+                                                    assert_eq!(add_id, 1, "BlockAddID must be 1 for alpha");
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                block_groups.push((color_vp8, alpha_vp8, dur));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    assert_eq!(doc_type, "webm");
+    assert_eq!(codec_id, "V_VP8");
+    assert_eq!(pixel_w, 64);
+    assert_eq!(pixel_h, 64);
+    assert_eq!(alpha_mode, 1, "Transparent WebM must declare AlphaMode=1");
+    assert_eq!(max_block_add_id, 1, "Transparent WebM must declare MaxBlockAdditionID=1");
+    assert_eq!(block_groups.len(), 6, "WebM must contain 6 BlockGroup frames");
+
+    // Decode both VP8 color and VP8 alpha bitstreams of every frame via image_webp
+    for (idx, (color_vp8, alpha_vp8, dur)) in block_groups.iter().enumerate() {
+        assert_eq!(*dur, 66, "frame {idx} duration should match 15fps delay");
+
+        let color_webp = wrap_vp8_as_webp(color_vp8);
+        let mut cdec = image_webp::WebPDecoder::new(Cursor::new(&color_webp))
+            .expect("VP8 color bitstream must decode cleanly");
+        assert_eq!(cdec.dimensions(), (64, 64));
+        let mut cbuf = vec![0u8; cdec.output_buffer_size().unwrap()];
+        cdec.read_image(&mut cbuf).expect("read color VP8 pixels");
+
+        let alpha_webp = wrap_vp8_as_webp(alpha_vp8);
+        let mut adec = image_webp::WebPDecoder::new(Cursor::new(&alpha_webp))
+            .expect("VP8 alpha bitstream must decode cleanly");
+        assert_eq!(adec.dimensions(), (64, 64));
+        let mut abuf = vec![0u8; adec.output_buffer_size().unwrap()];
+        adec.read_image(&mut abuf).expect("read alpha VP8 pixels");
+        let bpp = if adec.has_alpha() { 4 } else { 3 };
+        let corner_alpha = abuf[0];
+        let center_alpha = abuf[(32 * 64 + 32) * bpp];
+        assert!(
+            corner_alpha <= 16,
+            "WebM frame {idx} outer corner alpha must be transparent (~0), got {corner_alpha}"
+        );
+        assert!(
+            center_alpha >= 235,
+            "WebM frame {idx} center alpha must be opaque (~255), got {center_alpha}"
+        );
+    }
+
+    // Quality knob check: lower quality produces smaller WebM
+    let webm_q50 = encode_animated_webm_with_quality(&frames, 50).expect("webm q50");
+    let webm_q95 = encode_animated_webm_with_quality(&frames, 95).expect("webm q95");
+    assert!(
+        webm_q50.len() < webm_q95.len(),
+        "WebM q50 ({}B) should be smaller than q95 ({}B)",
+        webm_q50.len(),
+        webm_q95.len()
+    );
+
+    // 2. APNG lossless RGBA round-trip
+    let apng_bytes = encode_animated_apng(&frames).expect("encode apng");
+    assert!(apng_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let decoder = png::Decoder::new(Cursor::new(&apng_bytes));
+    let mut reader = decoder.read_info().expect("read apng header");
+    let actl = reader
+        .info()
+        .animation_control()
+        .expect("APNG must contain acTL chunk");
+    assert_eq!(actl.num_frames, 6);
+    assert_eq!(actl.num_plays, 0, "APNG must loop forever");
+    let mut fbuf = vec![0u8; reader.output_buffer_size().unwrap()];
+    for (idx, (orig_img, orig_delay)) in frames.iter().enumerate() {
+        let fctl = reader
+            .info()
+            .frame_control()
+            .expect("APNG frame must have fcTL");
+        assert_eq!(fctl.delay_num, (*orig_delay).max(16) as u16);
+        assert_eq!(fctl.delay_den, 1000);
+        let out_info = reader.next_frame(&mut fbuf).expect("decode apng frame");
+        assert_eq!((out_info.width, out_info.height), (64, 64));
+        assert_eq!(
+            &fbuf[..out_info.buffer_size()],
+            orig_img.as_raw().as_slice(),
+            "APNG frame {idx} must be pixel-exact lossless RGBA"
+        );
+    }
+
+    // 3. Unified dispatcher handles every AnimatedOutputFormat variant
+    for &fmt in AnimatedOutputFormat::ALL {
+        let bytes = encode_animated_token_bytes_with_quality(&frames, fmt, 80)
+            .expect("unified animated encode");
+        assert!(bytes.len() > 100, "{fmt:?} should produce non-trivial output");
+    }
+}
+
+#[test]
+fn test_stacked_motion_vfx_presets_animated_overlay_and_sprite_sheet() {
+    use tokentool_core::{
+        decode_animated_image_frames, encode_animated_apng, encode_animated_webm_with_quality,
+        encode_animated_webp, generate_procedural_overlay, overlays_from_animated_frames,
+        render_animated_sources_with_progress, render_animation_frames, slice_sprite_sheet,
+        LayerTransform, ProceduralFrameSpec, TokenAnimationPreset, TokenAnimationSpec,
+        TokenComposition, TokenMotionEffect, TokenVfxEffect,
+    };
+
+    let mut ov_spec = ProceduralFrameSpec::preset_gold_bevel();
+    ov_spec.size = 64;
+    let ov = generate_procedural_overlay(&ov_spec);
+    let portrait = RgbaImage::from_pixel(64, 64, Rgba([75, 115, 190, 255]));
+    let comp = TokenComposition {
+        overlay_width: 64,
+        overlay_height: 64,
+        portrait_transform: LayerTransform::default(),
+        ..TokenComposition::default()
+    };
+
+    // 1. Every curated 1-click RPG preset renders cleanly & encodes to WebM (VP8 + Alpha)
+    for &preset in TokenAnimationPreset::ALL {
+        let mut spec = TokenAnimationSpec {
+            frame_count: 6,
+            fps: 12,
+            ..TokenAnimationSpec::default()
+        };
+        spec.apply_preset(preset);
+        assert_eq!(spec.matching_preset(), Some(preset));
+        let frames = render_animation_frames(&comp, Some(&ov), None, Some(&portrait), None, &spec);
+        assert_eq!(frames.len(), 6);
+        assert_eq!(frames[0].0.dimensions(), (64, 64));
+        assert_ne!(
+            frames[0].0.as_raw(),
+            frames[1].0.as_raw(),
+            "preset {preset:?} must produce animated frames"
+        );
+        let webm = encode_animated_webm_with_quality(&frames, 75).expect("preset webm");
+        assert!(webm.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]));
+    }
+
+    // 2. Explicit custom Motion + VFX stacking (MirrorImage + ShockwaveRing)
+    let mut custom = TokenAnimationSpec {
+        frame_count: 4,
+        fps: 12,
+        ..TokenAnimationSpec::default()
+    };
+    custom.set_layers(TokenMotionEffect::MirrorImage, TokenVfxEffect::ShockwaveRing);
+    assert_eq!(custom.resolved_motion(), TokenMotionEffect::MirrorImage);
+    assert_eq!(custom.resolved_vfx(), TokenVfxEffect::ShockwaveRing);
+    let custom_frames =
+        render_animation_frames(&comp, Some(&ov), None, Some(&portrait), None, &custom);
+    assert_eq!(custom_frames.len(), 4);
+    assert_ne!(custom_frames[0].0.as_raw(), custom_frames[1].0.as_raw());
+
+    // 3. Animated Overlay (WebP & APNG decoded -> overlays_from_animated_frames -> composed over static portrait)
+    let mut ring_frames = Vec::new();
+    for i in 0..4u32 {
+        let mut ring = RgbaImage::from_pixel(64, 64, Rgba([0, 0, 0, 0]));
+        let c = (180 + i * 18) as u8;
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                let d = ((x as f32 - 32.0).powi(2) + (y as f32 - 32.0).powi(2)).sqrt();
+                if (22.0..=28.0).contains(&d) {
+                    ring.put_pixel(x, y, Rgba([c, 90, 255 - i as u8 * 40, 255]));
+                }
+            }
+        }
+        ring_frames.push((ring, 70u32));
+    }
+    let webp_border = encode_animated_webp(&ring_frames).expect("encode webp border");
+    let dec_webp_border = decode_animated_image_frames(&webp_border).expect("decode webp border");
+    assert_eq!(dec_webp_border.len(), 4);
+    let anim_ovs = overlays_from_animated_frames(&dec_webp_border, "NeonRing");
+    let composed_ov = render_animated_sources_with_progress(
+        &comp,
+        None,
+        Some(&anim_ovs),
+        None,
+        Some(&portrait),
+        None,
+        None,
+        &custom,
+        true, // layer procedural VFX on top of animated overlay
+        None,
+        |_, _| {},
+    )
+    .expect("compose animated overlay + vfx");
+    assert_eq!(composed_ov.len(), 4);
+    assert_eq!(composed_ov[0].0.dimensions(), (64, 64));
+
+    // 4. Sprite Sheet -> APNG -> decode_animated_image_frames -> Animated Portrait + Static Overlay -> WebM
+    let mut sheet = RgbaImage::new(128, 64); // 2x1 cells of 64x64
+    for y in 0..64 {
+        for x in 0..64 {
+            sheet.put_pixel(x, y, Rgba([220, 60, 60, 255]));
+            sheet.put_pixel(x + 64, y, Rgba([60, 220, 60, 255]));
+        }
+    }
+    let sliced = slice_sprite_sheet(&sheet, 2, 1, None, 10).expect("slice sprite sheet");
+    let apng_bytes = encode_animated_apng(&sliced).expect("encode apng from sheet");
+    let dec_apng = decode_animated_image_frames(&apng_bytes).expect("decode apng");
+    assert_eq!(dec_apng.len(), 2);
+    let final_frames = render_animated_sources_with_progress(
+        &comp,
+        Some(&ov),
+        None,
+        None,
+        None,
+        Some(&dec_apng),
+        None,
+        &custom,
+        false,
+        None,
+        |_, _| {},
+    )
+    .expect("compose animated portrait");
+    assert_eq!(final_frames.len(), 2);
+    // Center pixel should be reddish on frame 0 and greenish on frame 1
+    assert!(final_frames[0].0.get_pixel(32, 32)[0] > 180);
+    assert!(final_frames[1].0.get_pixel(32, 32)[1] > 180);
+}

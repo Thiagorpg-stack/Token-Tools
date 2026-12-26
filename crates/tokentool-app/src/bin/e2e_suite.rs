@@ -1652,6 +1652,7 @@ pub fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 intensity: 1.0,
                 accent_color: color,
                 reverse: false,
+                ..TokenAnimationSpec::default()
             };
             let frames = render_animation_frames(&comp, Some(ov), None, Some(&port.image), None, &spec);
 
@@ -1967,6 +1968,140 @@ pub fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 Some(suite.rel(&cli_anim_g)),
                 true,
             );
+
+            let cli_anim_webm = dir.join("cli_animate_spin.webm");
+            let r8 = run_cli(
+                &cli_exe,
+                &[
+                    "animate",
+                    "--portrait",
+                    &hero_viktor.path.to_string_lossy(),
+                    "--overlay",
+                    &ov_arg,
+                    "--effect",
+                    "spin",
+                    "--frames",
+                    "10",
+                    "--fps",
+                    "14",
+                    "--size",
+                    "160",
+                    "--quality",
+                    "82",
+                    "--smart-frame",
+                    "--out",
+                    &cli_anim_webm.to_string_lossy(),
+                ],
+            );
+            let webm_sig_ok = std::fs::read(&cli_anim_webm)
+                .map(|b| b.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) && b.windows(5).any(|w| w == b"V_VP8"))
+                .unwrap_or(false);
+            suite.record(
+                sec,
+                "CLI animate (--effect spin -> WebM VP8 + Alpha)",
+                r8.is_ok() && webm_sig_ok,
+                r8.unwrap_or_else(|e| e),
+                Some(suite.rel(&cli_anim_webm)),
+                false,
+            );
+
+            let cli_anim_apng = dir.join("cli_animate_float.png");
+            let r9 = run_cli(
+                &cli_exe,
+                &[
+                    "animate",
+                    "--portrait",
+                    &hero_ezzayn.path.to_string_lossy(),
+                    "--overlay",
+                    &ov_arg,
+                    "--effect",
+                    "float",
+                    "--frames",
+                    "8",
+                    "--fps",
+                    "12",
+                    "--size",
+                    "128",
+                    "--out",
+                    &cli_anim_apng.to_string_lossy(),
+                ],
+            );
+            let apng_sig_ok = std::fs::read(&cli_anim_apng)
+                .map(|b| b.starts_with(b"\x89PNG\r\n\x1a\n") && b.windows(4).any(|w| w == b"acTL"))
+                .unwrap_or(false);
+            suite.record(
+                sec,
+                "CLI animate (--effect float -> APNG)",
+                r9.is_ok() && apng_sig_ok,
+                r9.unwrap_or_else(|e| e),
+                Some(suite.rel(&cli_anim_apng)),
+                true,
+            );
+
+            let cli_anim_boss = dir.join("cli_animate_blazing_boss.webm");
+            let r10 = run_cli(
+                &cli_exe,
+                &[
+                    "animate",
+                    "--portrait",
+                    &hero_viktor.path.to_string_lossy(),
+                    "--overlay",
+                    &ov_arg,
+                    "--preset",
+                    "blazing-boss",
+                    "--frames",
+                    "10",
+                    "--fps",
+                    "14",
+                    "--size",
+                    "160",
+                    "--smart-frame",
+                    "--out",
+                    &cli_anim_boss.to_string_lossy(),
+                ],
+            );
+            let boss_ok = std::fs::read(&cli_anim_boss)
+                .map(|b| b.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) && b.windows(5).any(|w| w == b"V_VP8"))
+                .unwrap_or(false);
+            suite.record(
+                sec,
+                "CLI animate (--preset blazing-boss -> WebM VP8 + Alpha)",
+                r10.is_ok() && boss_ok,
+                r10.unwrap_or_else(|e| e),
+                Some(suite.rel(&cli_anim_boss)),
+                false,
+            );
+
+            let cli_anim_stack = dir.join("cli_animate_stacked_lightning.webm");
+            let r11 = run_cli(
+                &cli_exe,
+                &[
+                    "animate",
+                    "--portrait",
+                    &hero_ezzayn.path.to_string_lossy(),
+                    "--animated-overlay",
+                    &cli_anim_apng.to_string_lossy(),
+                    "--motion",
+                    "breathing",
+                    "--vfx",
+                    "lightning",
+                    "--size",
+                    "128",
+                    "--out",
+                    &cli_anim_stack.to_string_lossy(),
+                ],
+            );
+            let stack_ok = std::fs::read(&cli_anim_stack)
+                .map(|b| b.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]))
+                .unwrap_or(false);
+            suite.record(
+                sec,
+                "CLI animate (--animated-overlay + --motion breathing --vfx lightning)",
+                r11.is_ok() && stack_ok,
+                r11.unwrap_or_else(|e| e),
+                Some(suite.rel(&cli_anim_stack)),
+                false,
+            );
         } else {
             suite.record(
                 sec,
@@ -2183,6 +2318,22 @@ pub fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 "lossy={}B lossless={}B",
                 aw_lossy.as_ref().map(|b| b.len()).unwrap_or(0),
                 aw_lossless.as_ref().map(|b| b.len()).unwrap_or(0)
+            ),
+            None,
+            false,
+        );
+
+        let webm_bytes = tokentool_core::encode_animated_webm_with_quality(&anim_frames, 82);
+        let apng_bytes = tokentool_core::encode_animated_apng(&anim_frames);
+        suite.record(
+            sec,
+            "Animated WebM (VP8+Alpha) & APNG in-memory encoders",
+            webm_bytes.as_ref().map(|b| b.starts_with(&[0x1A, 0x45, 0xDF, 0xA3])).unwrap_or(false)
+                && apng_bytes.as_ref().map(|b| b.starts_with(b"\x89PNG\r\n\x1a\n")).unwrap_or(false),
+            format!(
+                "webm={}B apng={}B",
+                webm_bytes.as_ref().map(|b| b.len()).unwrap_or(0),
+                apng_bytes.as_ref().map(|b| b.len()).unwrap_or(0)
             ),
             None,
             false,

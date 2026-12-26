@@ -3773,6 +3773,7 @@ dependencies = [
  "image-webp",
  "md-5 0.10.6",
  "percent-encoding",
+ "png",
  "psd",
  "rayon",
  "regex",

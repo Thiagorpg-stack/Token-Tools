@@ -12,7 +12,7 @@
 
 ## Purpose
 
-**TokenTool** turns character artwork, screenshots, and RPG book PDFs into game-ready tokens for Virtual Tabletops (**Foundry VTT**, **Roll20**, **Owlbear Rodeo**, **MapTool**) and **300 DPI printable miniature sheets** for physical tables.
+**TokenTool** turns character artwork, screenshots, and RPG book PDFs into game-ready static and animated tokens for Virtual Tabletops (**Foundry VTT**, **Fantasy Grounds Unity**, **Roll20**, **Owlbear Rodeo**, **MapTool**) and **300 DPI printable miniature sheets** for physical tables.
 
 Rebuilt from the ground up in pure Rust as a modern successor to RPTools TokenTool, it runs **100% offline and locally**—both as a portable **Windows x64 Desktop + CLI** executable and inside **any modern browser via WebAssembly**—with no Java runtime, no installer, and zero artwork uploaded to external servers.
 
@@ -20,7 +20,7 @@ Rebuilt from the ground up in pure Rust as a modern successor to RPTools TokenTo
 <summary><strong>🇧🇷 Português (Brasil) — Finalidade e Como Usar</strong></summary>
 
 ### Finalidade
-O **TokenTool** transforma ilustrações, capturas de tela e artes de PDFs de RPG em tokens prontos para mesas virtuais (**Foundry VTT**, **Roll20**, **Owlbear Rodeo**, **MapTool**) e **folhas de impressão em 300 DPI** (tokens planos e miniaturas dobráveis de papel) para mesas presenciais. Roda **100% local e offline** no **Windows x64 (GUI + CLI)** ou **direto no navegador (WebAssembly)**, sem Java, sem instalador e com interface completa em **Português (Brasil)** (*Help → Language*).
+O **TokenTool** transforma ilustrações, capturas de tela e artes de PDFs de RPG em tokens estáticos e animados prontos para mesas virtuais (**Foundry VTT**, **Fantasy Grounds Unity**, **Roll20**, **Owlbear Rodeo**, **MapTool**) e **folhas de impressão em 300 DPI** (tokens planos e miniaturas dobráveis de papel) para mesas presenciais. Roda **100% local e offline** no **Windows x64 (GUI + CLI)** ou **direto no navegador (WebAssembly)**, sem Java, sem instalador e com interface completa em **Português (Brasil)** (*Help → Language*).
 
 ### Instalação Rápida
 Baixe a versão mais recente em [**Releases**](https://github.com/Thiagorpg-stack/Token-Tools/releases/latest):
@@ -30,8 +30,8 @@ Baixe a versão mais recente em [**Releases**](https://github.com/Thiagorpg-stac
 ### Como Usar (4 Passos)
 1. **Importe a arte:** arraste uma imagem para a janela, cole (`Ctrl+V`), capture uma região da tela (`Ctrl+R`) ou extraia imagens de um PDF na aba **Lote & PDF** (`Ctrl+Shift+B`).
 2. **Escolha e personalize a moldura:** selecione uma das **24 molduras procedurais inclusas** (ou suas molduras `.psd`/`.png`/`.webp` em `~/.tokentool-rptools/overlays/`), use **Smart Frame** (`Head` / `Bust` / `Full`) para centralizar o rosto automaticamente e ajuste cor da borda, sombra interna e badges (`1`, `A`, `★`).
-3. **Recorte de fundo e Pop-Out 3D *(opcional)*:** remova o fundo com **Smart Cutout**, **Auto-BG**, **Varinha Mágica** ou **IA ONNX local**, e pinte áreas de **Pop-Out** para armas, asas ou chifres saltarem para fora do anel.
-4. **Exporte:** arraste o token pronto direto para o VTT/pasta, copie (`Ctrl+C`) ou salve em **WebP** (com/sem perdas ou animado), **PNG**, **JPG**, **Foundry Dynamic Ring**, **`.rptok`**, **Swarm** (`1..N`) ou **PDF 300 DPI** (`Ctrl+Shift+P`).
+3. **Recorte de fundo, Pop-Out 3D e Animações *(opcional)*:** remova o fundo com **Smart Cutout**, **Auto-BG**, **Varinha Mágica** ou **IA ONNX local**, pinte áreas de **Pop-Out** ou abra o **Estúdio de Animação (`Ctrl+Shift+A`)** para aplicar **8 presets de RPG** (*Chefe Flamejante*, *Mago Arcano*, *Tempestade*, *Bárbaro em Fúria*, *Lich Gélido*, *Espectro Etéreo*, *Aura de Paladino*, *Glitch Cyberpunk*), empilhar camadas de **Movimento + VFX** ou importar retratos/molduras animadas (`.webp`/`.png`/`.gif`) e **Sprite Sheets**.
+4. **Exporte:** arraste o token pronto direto para o VTT/pasta, copie (`Ctrl+C`) ou salve em **WebM (VP8 + Alfa — nativo para Foundry VTT, Fantasy Grounds Unity e Roll20)**, **WebP** (com/sem perdas ou animado), **PNG / APNG**, **GIF**, **JPG**, **Foundry Dynamic Ring**, **`.rptok`**, **Swarm** (`1..N`) ou **PDF 300 DPI** (`Ctrl+Shift+P`).
 
 </details>
 
@@ -57,7 +57,7 @@ Out of the box, TokenTool includes **24 royalty-free procedural frames**, full *
 2. **Frame & Position:** Select a frame from the library, pan/zoom on the canvas (or click **Smart Frame**: `Head` / `Bust` / `Full`), and customize border HSL tint, faction color swatches, inner bevel shadow, tone grading, or numbered badges.
 3. **Cutout & 3D Pop-Out *(Optional)*:** Use **Smart Cutout**, **Auto-BG**, **Magic Wand**, or **Local ONNX AI** to remove backgrounds, then brush or lasso **Pop-Out** regions so weapons, horns, or capes break cleanly in front of the ring.
 4. **Preview & Export:** Check VTT battlemap scale (`1×1` to `6×6` grid presets), then drag the token directly out of the preview (Desktop), copy (`Ctrl+C`), or export to your target format:
-   - **Standard & VTT Formats:** WebP (lossy, lossless, and animated with alpha), PNG, JPG (custom matte), GIF, TIFF, **Foundry VTT Dynamic Ring** subject textures, and **MapTool `.rptok`**.
+   - **Standard & VTT Formats:** WebM (VP8 + Alpha for Foundry VTT, Fantasy Grounds Unity & Roll20), WebP (lossy, lossless, and animated with alpha), PNG / APNG, JPG (custom matte), GIF, TIFF, **Foundry VTT Dynamic Ring** subject textures, and **MapTool `.rptok`**.
    - **Swarm Variants:** One-click numbered (`1..N`) or lettered (`A..Z`) encounter packs with optional faction color cycling.
 
 ### Integrated Workspaces
@@ -69,7 +69,16 @@ Out of the box, TokenTool includes **24 royalty-free procedural frames**, full *
 | **Frames** | `Ctrl+Shift+F` | Browse/manage overlay folders or design custom vector frames in **Procedural Frame Studio** (saves real 2-layer `.psd` frames). |
 | **Batch & PDF** | `Ctrl+Shift+B` | Extract embedded artwork from PDFs and batch-convert entire folders of portraits into a directory or `.zip`. |
 | **Print** | `Ctrl+Shift+P` | Generate **300 DPI** A4, A3, or US Letter PDFs for flat cut-out tokens and **folded paper standees** with cut/fold guides. |
-| **Animate** | `Ctrl+Shift+A` | Render seamless looping **Animated WebP** and **GIF** tokens (*Spin*, *Pulse Aura*, *Shimmer*, *Float*, *Hue Cycle*, or `.gif` portraits). |
+| **Animate** | `Ctrl+Shift+A` | Render seamless looping **WebM (VP8 + Alpha)**, **Animated WebP**, **GIF**, and **APNG** tokens with **stackable Motion + VFX layers** (*Spin*, *Float*, *Breathing*, *Heartbeat/Rage*, *Ghost*, *Mirror Clones* × *Pulse Aura*, *Shimmer*, *Hue Cycle*, *Fire Ring*, *Embers/Snow*, *Lightning*, *Frost*, *Arcane Runes*, *Shockwave*, *Glitch*), **8 1-click RPG presets**, and animated **GIF / WebP / APNG / Sprite Sheet** portraits & animated overlays. |
+
+### Animated Token Export Formats (100% Pure Rust — No FFmpeg Required)
+
+| Format | Codec / Alpha | Best Used For |
+| :--- | :--- | :--- |
+| **WebM (`.webm`)** *(default)* | VP8 + Alpha (`AlphaMode=1`) | **Foundry VTT** (map canvas tokens), **Fantasy Grounds Unity** (requires VP8), **Roll20** |
+| **Animated WebP (`.webp`)** | Lossy or Lossless RGBA | **Foundry VTT** character sheets/portraits, **Alchemy VTT**, web |
+| **Animated GIF (`.gif`)** | 256-color transparent | Universal compatibility, Discord, Roll20 |
+| **APNG (`.png`)** | Lossless 32-bit RGBA | OBS overlays, Discord, high-fidelity web graphics |
 
 ---
 
@@ -90,9 +99,15 @@ tokentool batch --input portraits\ --overlay frame.psd --size 256 --format webp 
 tokentool print --input tokens\ --mode standees --paper a4 --size-mm 25.4 `
   --copies 2 --silhouette-back --out standees.pdf
 
-# Animated looping WebP or GIF token
-tokentool animate --portrait hero.png --overlay frame.psd --effect spin `
-  --frames 24 --fps 16 --size 256 --out hero_spin.webp
+# Animated looping WebM (VP8 + Alpha), WebP, GIF, or APNG token (presets, stacked Motion + VFX, or animated media)
+tokentool animate --portrait hero.png --overlay frame.psd --preset blazing-boss `
+  --frames 16 --fps 16 --size 280 --out hero_boss.webm
+tokentool animate --portrait hero.png --overlay frame.psd --motion breathing `
+  --vfx lightning --frames 16 --fps 16 --size 280 --out hero_storm.webm
+tokentool animate --portrait hero.png --animated-overlay fire_border.webp `
+  --size 280 --out hero_anim_frame.webm
+tokentool animate --sprite-sheet hero_walk.png --sprite-grid 4x2 --overlay frame.psd `
+  --fps 12 --size 280 --out hero_walk.webm
 ```
 
 ---
@@ -129,7 +144,7 @@ Static web builds in `dist-web/` use relative `./` paths and include security/ca
 
 | Crate | Role |
 | :--- | :--- |
-| `tokentool-core` | PSD/raster overlays, procedural frames, compositor, Pop-Out & AI cutout, auto-framing, batch/animation engines, and VTT encoders (`.webp`, `.png`, `.jpg`, `.gif`, `.tif`, `.rptok`). |
+| `tokentool-core` | PSD/raster overlays, procedural frames, compositor, Pop-Out & AI cutout, auto-framing, batch/animation engines, and VTT encoders (`.webm`, `.webp`, `.png`/APNG, `.jpg`, `.gif`, `.tif`, `.rptok`). |
 | `tokentool-pdf` | Bounded PDF artwork extractor (`SMask` alpha + deduplication), optional `pdfium` page preview, and 300 DPI printable sheet/standee generator. |
 | `tokentool-platform` | Win32 drag-and-drop, alpha-preserving clipboard, HiDPI screen region capture, verified downloads, and Browser IndexedDB / Web Worker bridges. |
 | `tokentool-assets` | Built-in procedural frame packs, English & `pt_BR` localization bundles, and legacy TokenTool JImage asset discovery. |
