@@ -66,8 +66,8 @@ pub fn compose_token_with_masks(
         alpha_blend_over(&mut bg_layer, &rendered_bg, 0, 0, 1.0);
     }
 
-    // 2. Portrait layer (erase mask -> tone grading + Glow + GaussianBlur -> transform + opacity)
-    let mut processed_portrait: Option<RgbaImage> = None;
+    // 2. Portrait layer (erase mask -> tone grading -> transform + opacity -> post-transform Glow/Blur)
+    let mut toned_portrait: Option<RgbaImage> = None;
     let mut portrait_layer = RgbaImage::from_pixel(canvas_w, canvas_h, Rgba([0, 0, 0, 0]));
     if let Some(port_img) = portrait {
         let erased = if let Some(em) = masks.and_then(|m| m.erase_mask.as_ref()) {
@@ -75,15 +75,19 @@ pub fn compose_token_with_masks(
         } else {
             port_img.clone()
         };
-        let processed = apply_portrait_effects(&erased, &comp.portrait_effects);
+        let mut toned = erased;
+        if comp.portrait_effects.has_tone_adjustments() {
+            apply_portrait_tone_in_place(&mut toned, &comp.portrait_effects);
+        }
         portrait_layer = render_transformed_layer(
-            &processed,
+            &toned,
             &comp.portrait_transform,
             canvas_w,
             canvas_h,
             comp.portrait_effects.opacity,
         );
-        processed_portrait = Some(processed);
+        apply_portrait_glow_blur_in_place(&mut portrait_layer, &comp.portrait_effects);
+        toned_portrait = Some(toned);
     }
 
     // 3. Scaled & tinted Overlay + Mask (respecting aspect lock / fit dimensions)
@@ -183,19 +187,20 @@ pub fn compose_token_with_masks(
     // 6. Pop-Out ("3D Frame Break") layer: renders painted portrait regions ABOVE the overlay
     //    with gentle edge feathering AND a realistic 3D contact shadow cast onto the border ring!
     if has_popout {
-        if let (Some(ref proc_port), Some(pop_mask)) =
-            (&processed_portrait, masks.and_then(|m| m.popout_mask.as_ref()))
+        if let (Some(ref toned_port), Some(pop_mask)) =
+            (&toned_portrait, masks.and_then(|m| m.popout_mask.as_ref()))
         {
             let mut smooth_pop = pop_mask.clone();
             crate::bg_remove::feather_mask_in_place(&mut smooth_pop, 1.5);
-            let pop_src = mask_portrait_keep_where(proc_port, &smooth_pop);
-            let pop_layer = render_transformed_layer(
+            let pop_src = mask_portrait_keep_where(toned_port, &smooth_pop);
+            let mut pop_layer = render_transformed_layer(
                 &pop_src,
                 &comp.portrait_transform,
                 canvas_w,
                 canvas_h,
                 comp.portrait_effects.opacity,
             );
+            apply_portrait_glow_blur_in_place(&mut pop_layer, &comp.portrait_effects);
 
             // 3D Contact Drop Shadow cast by the protruding subject onto the border ring beneath it
             let shadow_sigma = ((out_w.min(out_h) as f32) * 0.022).clamp(2.0, 14.0);
@@ -293,6 +298,42 @@ pub fn compose_token_for_export_with_masks(
     masks: Option<&PortraitMasks>,
     unclipped_canvas_size: (u32, u32),
 ) -> RgbaImage {
+    let has_popout = masks.map(PortraitMasks::has_popout).unwrap_or(false);
+    if comp.clip_portrait && comp.auto_crop_export && comp.center_popout_in_grid && has_popout {
+        let mut uncropped_comp = comp.clone();
+        uncropped_comp.auto_crop_export = false;
+        let composed = compose_token_with_masks(
+            &uncropped_comp,
+            overlay,
+            background,
+            portrait,
+            masks,
+            unclipped_canvas_size,
+        );
+        // Ring center sits at exact center of the uncropped composed canvas.
+        let (cw, ch) = composed.dimensions();
+        let half_out_w = comp.overlay_width.max(1) as f32 * 0.5;
+        let half_out_h = comp.overlay_height.max(1) as f32 * 0.5;
+        let cx = cw as f32 * 0.5;
+        let cy = ch as f32 * 0.5;
+        let (half_w, half_h) = if let Some((min_x, min_y, max_x, max_y)) = non_transparent_bounds(&composed) {
+            let hw = (cx - min_x as f32)
+                .max((max_x + 1) as f32 - cx)
+                .max(half_out_w)
+                .ceil() as u32;
+            let hh = (cy - min_y as f32)
+                .max((max_y + 1) as f32 - cy)
+                .max(half_out_h)
+                .ceil() as u32;
+            (hw, hh)
+        } else {
+            (half_out_w.ceil() as u32, half_out_h.ceil() as u32)
+        };
+        let target_w = half_w.saturating_mul(2).max(comp.overlay_width.max(1));
+        let target_h = half_h.saturating_mul(2).max(comp.overlay_height.max(1));
+        return center_on_canvas(&composed, target_w, target_h);
+    }
+
     let composed = compose_token_with_masks(
         comp,
         overlay,
@@ -329,40 +370,65 @@ pub fn compose_foundry_dynamic_subject(
     };
     let processed = apply_portrait_effects(&erased, &comp.portrait_effects);
 
-    let sf = subject_scale_factor.clamp(0.45, 0.96);
+    let sf = if subject_scale_factor.is_finite() {
+        subject_scale_factor.clamp(0.45, 0.96)
+    } else {
+        0.78
+    };
     let center = sz as f32 * 0.5;
     let r_ring = center * sf as f32;
 
-    // Detect if the portrait ITSELF has a transparent cutout around its upper corners/perimeter
-    // (NOT empty canvas padding outside an opaque rectangular image!).
+    // Detect if the portrait ITSELF has a transparent cutout around the border edge/corners
+    // that map to the upper half of the Foundry canvas after `portrait_transform` (flip/rotation)
+    // — NOT empty canvas padding outside an opaque rectangular image!
     // Full-bleed painted rectangles with opaque upper borders clip strictly to Foundry's circle.
     let (pw, ph) = processed.dimensions();
     let has_clean_upper_cutout = if pw >= 8 && ph >= 8 {
+        let fx = if comp.portrait_transform.flip_x { -1.0f32 } else { 1.0 };
+        let fy = if comp.portrait_transform.flip_y { -1.0f32 } else { 1.0 };
+        let rad = (comp.portrait_transform.rotation_deg as f32).to_radians();
+        let (sin_r, cos_r) = rad.sin_cos();
+        let cx_p = (pw - 1) as f32 * 0.5;
+        let cy_p = (ph - 1) as f32 * 0.5;
+        let maps_to_upper = |x: u32, y: u32| -> bool {
+            let dx = (x as f32 - cx_p) * fx;
+            let dy = (y as f32 - cy_p) * fy;
+            dx * sin_r + dy * cos_r <= 0.0
+        };
+
         let mut upper_perim_total = 0u32;
         let mut upper_perim_trans = 0u32;
         for x in 0..pw {
-            upper_perim_total += 1;
-            if processed.get_pixel(x, 0)[3] < 30 {
-                upper_perim_trans += 1;
+            for y in [0, ph - 1] {
+                if maps_to_upper(x, y) {
+                    upper_perim_total += 1;
+                    if processed.get_pixel(x, y)[3] < 30 {
+                        upper_perim_trans += 1;
+                    }
+                }
             }
         }
-        for y in 0..(ph / 2) {
-            upper_perim_total += 2;
-            if processed.get_pixel(0, y)[3] < 30 {
-                upper_perim_trans += 1;
-            }
-            if processed.get_pixel(pw - 1, y)[3] < 30 {
-                upper_perim_trans += 1;
+        for y in 1..(ph - 1) {
+            for x in [0, pw - 1] {
+                if maps_to_upper(x, y) {
+                    upper_perim_total += 1;
+                    if processed.get_pixel(x, y)[3] < 30 {
+                        upper_perim_trans += 1;
+                    }
+                }
             }
         }
-        let corners_trans = processed.get_pixel(1, 1)[3] < 30
-            && processed.get_pixel(pw - 2, 1)[3] < 30;
+        let corners = [(1, 1), (pw - 2, 1), (1, ph - 2), (pw - 2, ph - 2)];
+        let corners_trans = corners
+            .into_iter()
+            .filter(|&(x, y)| maps_to_upper(x, y))
+            .all(|(x, y)| processed.get_pixel(x, y)[3] < 30);
         corners_trans && upper_perim_total > 0 && (upper_perim_trans * 100 / upper_perim_total) >= 55
     } else {
         false
     };
 
-    let scale_ratio = (sz as f64 / comp.overlay_width.max(1) as f64) * sf;
+    let scale_ratio = (sz as f64 / comp.overlay_width.max(comp.overlay_height).max(1) as f64) * sf;
     let mut tf = comp.portrait_transform;
     tf.translate_x *= scale_ratio;
     tf.translate_y *= scale_ratio;
@@ -385,15 +451,22 @@ pub fn compose_foundry_dynamic_subject(
 
     let mut rendered = render_transformed_layer(&processed, &tf, sz, sz, comp.portrait_effects.opacity);
 
-    // Optional explicit pop-out mask projected to Foundry subject canvas
+    // Optional explicit pop-out mask projected to Foundry subject canvas (raw mask alpha at
+    // opacity 1.0 so pop_cov is linear 0..1 without squaring portrait alpha).
     let explicit_pop: Option<RgbaImage> = masks
         .and_then(|m| m.popout_mask.as_ref())
-        .filter(|_| masks.map(PortraitMasks::has_popout).unwrap_or(false))
+        .filter(|pm| {
+            masks.map(PortraitMasks::has_popout).unwrap_or(false)
+                && pm.dimensions() == (pw, ph)
+        })
         .map(|pm| {
             let mut smooth = pm.clone();
             crate::bg_remove::feather_mask_in_place(&mut smooth, 1.5);
-            let pop_src = mask_portrait_keep_where(&processed, &smooth);
-            render_transformed_layer(&pop_src, &tf, sz, sz, comp.portrait_effects.opacity)
+            let mut mask_rgba = RgbaImage::from_pixel(pw, ph, Rgba([255, 255, 255, 0]));
+            for (dst, &m) in mask_rgba.pixels_mut().zip(smooth.as_raw().iter()) {
+                dst[3] = m;
+            }
+            render_transformed_layer(&mask_rgba, &tf, sz, sz, 1.0)
         });
 
     // Apply anti-aliased Foundry circular ring clip:
@@ -463,7 +536,14 @@ pub fn canvas_offset_to_portrait_pixel(
     portrait_h: u32,
     tf: &LayerTransform,
 ) -> Option<(f32, f32)> {
-    if portrait_w == 0 || portrait_h == 0 || tf.scale <= 1e-6 {
+    if portrait_w == 0
+        || portrait_h == 0
+        || !tf.scale.is_finite()
+        || tf.scale <= 1e-6
+        || !tf.translate_x.is_finite()
+        || !tf.translate_y.is_finite()
+        || !tf.rotation_deg.is_finite()
+    {
         return None;
     }
     let vx = dx - tf.translate_x;
@@ -611,7 +691,11 @@ fn mask_portrait_keep_where(portrait: &RgbaImage, mask: &GrayImage) -> RgbaImage
 
 fn build_alpha_shadow(src: &RgbaImage, blur_radius: f32, opacity: f32) -> RgbaImage {
     let (w, h) = src.dimensions();
-    let op = opacity.clamp(0.0, 1.0);
+    let op = if opacity.is_finite() {
+        opacity.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let mut sh = RgbaImage::from_pixel(w, h, Rgba([0, 0, 0, 0]));
     for (x, y, p) in src.enumerate_pixels() {
         if p[3] > 0 {
@@ -619,7 +703,7 @@ fn build_alpha_shadow(src: &RgbaImage, blur_radius: f32, opacity: f32) -> RgbaIm
             sh.put_pixel(x, y, Rgba([0, 0, 0, a]));
         }
     }
-    if blur_radius > 0.1 {
+    if blur_radius.is_finite() && blur_radius > 0.1 {
         gaussian_blur_rgba(&sh, blur_radius.clamp(0.0, 24.0))
     } else {
         sh
@@ -627,7 +711,12 @@ fn build_alpha_shadow(src: &RgbaImage, blur_radius: f32, opacity: f32) -> RgbaIm
 }
 
 fn apply_outer_drop_shadow(src: &RgbaImage, blur_radius: f32, opacity: f32) -> RgbaImage {
-    let pad = (blur_radius.ceil() as u32 + 4).min(28);
+    let br = if blur_radius.is_finite() {
+        blur_radius.clamp(0.0, 24.0)
+    } else {
+        0.0
+    };
+    let pad = (br.ceil() as u32 + 4).min(28);
     let (w, h) = src.dimensions();
     let mut padded = RgbaImage::from_pixel(w + pad * 2, h + pad * 2, Rgba([0, 0, 0, 0]));
     alpha_blend_over(&mut padded, src, pad as i32, pad as i32, 1.0);
@@ -706,6 +795,45 @@ fn clip_region_with_mask(src: &RgbaImage, mask: &GrayImage, ox: i32, oy: i32) ->
     out
 }
 
+fn downscale_2x_premul(src: &RgbaImage) -> RgbaImage {
+    let nw = (src.width() / 2).max(1);
+    let nh = (src.height() / 2).max(1);
+    let mut out = RgbaImage::new(nw, nh);
+    for y in 0..nh {
+        let sy = y * 2;
+        for x in 0..nw {
+            let sx = x * 2;
+            let mut sum = [0.0f32; 4];
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let p = src.get_pixel(sx + dx, sy + dy).0;
+                    let a = p[3] as f32 / 255.0;
+                    sum[0] += p[0] as f32 * a;
+                    sum[1] += p[1] as f32 * a;
+                    sum[2] += p[2] as f32 * a;
+                    sum[3] += a;
+                }
+            }
+            let a = sum[3] * 0.25;
+            if a <= 1e-5 {
+                out.put_pixel(x, y, Rgba([0, 0, 0, 0]));
+            } else {
+                out.put_pixel(
+                    x,
+                    y,
+                    Rgba([
+                        (sum[0] / sum[3]).round().clamp(0.0, 255.0) as u8,
+                        (sum[1] / sum[3]).round().clamp(0.0, 255.0) as u8,
+                        (sum[2] / sum[3]).round().clamp(0.0, 255.0) as u8,
+                        (a * 255.0).round().clamp(0.0, 255.0) as u8,
+                    ]),
+                );
+            }
+        }
+    }
+    out
+}
+
 /// Render an image centered inside `(dst_w, dst_h)` with `(translate_x, translate_y, scale, rotation_deg, flip_x, flip_y)`.
 pub fn render_transformed_layer(
     src: &RgbaImage,
@@ -715,10 +843,33 @@ pub fn render_transformed_layer(
     opacity: f32,
 ) -> RgbaImage {
     let mut dst = RgbaImage::from_pixel(dst_w, dst_h, Rgba([0, 0, 0, 0]));
-    let (sw, sh) = src.dimensions();
-    if sw == 0 || sh == 0 || tf.scale <= 1e-6 || opacity <= 0.0 {
+    if src.width() == 0
+        || src.height() == 0
+        || !tf.scale.is_finite()
+        || tf.scale <= 1e-6
+        || !tf.translate_x.is_finite()
+        || !tf.translate_y.is_finite()
+        || !tf.rotation_deg.is_finite()
+        || !opacity.is_finite()
+        || opacity <= 0.0
+    {
         return dst;
     }
+
+    // Premultiplied 2x box-filter mipmap pre-downscale to prevent aliasing shimmer when shrinking < 0.5x.
+    let mut mip_owned: Option<RgbaImage> = None;
+    let mut eff_scale = tf.scale;
+    while eff_scale < 0.5 {
+        let cur = mip_owned.as_ref().unwrap_or(src);
+        if cur.width() < 4 || cur.height() < 4 {
+            break;
+        }
+        let next = downscale_2x_premul(cur);
+        eff_scale *= 2.0;
+        mip_owned = Some(next);
+    }
+    let sample_src = mip_owned.as_ref().unwrap_or(src);
+    let (sw, sh) = sample_src.dimensions();
 
     let dcx = dst_w as f64 * 0.5 + tf.translate_x;
     let dcy = dst_h as f64 * 0.5 + tf.translate_y;
@@ -728,7 +879,7 @@ pub fn render_transformed_layer(
     let rad = (-tf.rotation_deg).to_radians();
     let cos_r = rad.cos();
     let sin_r = rad.sin();
-    let inv_scale = 1.0 / tf.scale;
+    let inv_scale = 1.0 / eff_scale;
     let op = opacity.clamp(0.0, 1.0);
     let sign_x = if tf.flip_x { -1.0 } else { 1.0 };
     let sign_y = if tf.flip_y { -1.0 } else { 1.0 };
@@ -744,7 +895,7 @@ pub fn render_transformed_layer(
                 continue;
             }
 
-            let mut px = sample_bilinear(src, sx, sy);
+            let mut px = sample_bilinear(sample_src, sx, sy);
             if op < 1.0 {
                 px[3] = ((px[3] as f32) * op).round().clamp(0.0, 255.0) as u8;
             }
@@ -800,18 +951,22 @@ fn sample_bilinear(img: &RgbaImage, sx: f64, sy: f64) -> Rgba<u8> {
     ])
 }
 
+fn apply_portrait_glow_blur_in_place(img: &mut RgbaImage, effects: &PortraitEffects) {
+    if effects.glow_level.is_finite() && effects.glow_level > 0.001 {
+        apply_glow_in_place(img, effects.glow_level.clamp(0.0, 1.0));
+    }
+    if effects.blur_radius.is_finite() && effects.blur_radius > 0.05 {
+        *img = gaussian_blur_rgba(img, effects.blur_radius.clamp(0.0, 63.0));
+    }
+}
+
 /// Apply portrait color/tone grading followed by `Glow(level)` and `GaussianBlur(radius)`.
 pub fn apply_portrait_effects(src: &RgbaImage, effects: &PortraitEffects) -> RgbaImage {
     let mut img = src.clone();
     if effects.has_tone_adjustments() {
         apply_portrait_tone_in_place(&mut img, effects);
     }
-    if effects.glow_level > 0.001 {
-        apply_glow_in_place(&mut img, effects.glow_level.clamp(0.0, 1.0));
-    }
-    if effects.blur_radius > 0.05 {
-        img = gaussian_blur_rgba(&img, effects.blur_radius.clamp(0.0, 63.0));
-    }
+    apply_portrait_glow_blur_in_place(&mut img, effects);
     img
 }
 
@@ -988,6 +1143,10 @@ fn apply_glow_in_place(img: &mut RgbaImage, level: f32) {
 
 /// Fast separable premultiplied-alpha Gaussian blur (`radius` in `0..=63`, `sigma = radius / 3.0`).
 pub fn gaussian_blur_rgba(src: &RgbaImage, radius: f32) -> RgbaImage {
+    if !radius.is_finite() || radius <= 0.0 {
+        return src.clone();
+    }
+    let radius = radius.clamp(0.0, 63.0);
     let r = radius.ceil() as i32;
     if r <= 0 {
         return src.clone();

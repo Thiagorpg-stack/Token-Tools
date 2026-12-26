@@ -1,5 +1,5 @@
 use crate::icons::{AppIcon, IconAtlas};
-use crate::state::rgba_to_texture;
+use crate::texture_util::rgba_to_texture;
 use crate::theme;
 use crate::widgets;
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, Ui, Vec2};
@@ -22,13 +22,13 @@ pub enum FrameStudioAction {
     SavedOverlay {
         path: PathBuf,
         overlay: LoadedOverlay,
+        psd_bytes: Option<Vec<u8>>,
     },
 }
 
 pub struct FrameStudioState {
     pub spec: ProceduralFrameSpec,
     pub preview_with_portrait: bool,
-    cached_overlay: Option<LoadedOverlay>,
     preview_tex: Option<TextureHandle>,
     composite_tex: Option<TextureHandle>,
     mask_tex: Option<TextureHandle>,
@@ -42,7 +42,6 @@ impl FrameStudioState {
         Self {
             spec: ProceduralFrameSpec::default(),
             preview_with_portrait: true,
-            cached_overlay: None,
             preview_tex: None,
             composite_tex: None,
             mask_tex: None,
@@ -164,31 +163,33 @@ impl FrameStudioState {
             }
             self.mask_tex = Some(rgba_to_texture(&ctx, "frame_studio_mask", &mask_rgba));
 
-            // Portrait-aware composite preview using the user's active portrait
-            // Reset overlay tint & opacity so the procedural frame's true colors are previewed.
+            // Portrait-aware composite preview preserving non-square aspect and scaled blurs
             let mut pcomp = comp.clone();
             pcomp.overlay_tint = tokentool_core::OverlayTint::default();
-            pcomp.overlay_opacity = 1.0;
-            let scale = 256.0 / comp.overlay_width.max(comp.overlay_height).max(1) as f64;
-            pcomp.overlay_width = 256;
-            pcomp.overlay_height = 256;
+            pcomp.overlay_opacity = comp.overlay_opacity;
+            let max_dim = comp.overlay_width.max(comp.overlay_height).max(1) as f64;
+            let scale = 256.0 / max_dim;
+            pcomp.overlay_width = ((comp.overlay_width as f64) * scale).round().max(16.0) as u32;
+            pcomp.overlay_height = ((comp.overlay_height as f64) * scale).round().max(16.0) as u32;
             pcomp.portrait_transform.scale *= scale;
             pcomp.portrait_transform.translate_x *= scale;
             pcomp.portrait_transform.translate_y *= scale;
             pcomp.background_transform.scale *= scale;
             pcomp.background_transform.translate_x *= scale;
             pcomp.background_transform.translate_y *= scale;
+            pcomp.portrait_effects.blur_radius *= scale as f32;
+            pcomp.portrait_effects.outer_shadow_blur *= scale as f32;
+            pcomp.overlay_tint.inner_shadow_blur *= scale as f32;
             let comp_img = compose_token_with_masks(
                 &pcomp,
                 Some(&ov),
                 background,
                 portrait,
                 masks,
-                (256, 256),
+                (pcomp.overlay_width, pcomp.overlay_height),
             );
             self.composite_tex = Some(rgba_to_texture(&ctx, "frame_studio_composite", &comp_img));
 
-            self.cached_overlay = Some(ov);
             self.dirty = false;
         }
 
@@ -420,38 +421,58 @@ impl FrameStudioState {
                                 .clicked()
                                 {
                                     let full_ov = generate_procedural_overlay(&self.spec);
-                                    let stem = if self.spec.name.trim().is_empty() {
+                                    let cleaned = clean_file_name(&self.spec.name);
+                                    let stem = if cleaned.is_empty() {
                                         "Custom_Frame".to_string()
                                     } else {
-                                        clean_file_name(&self.spec.name)
+                                        cleaned
                                     };
-                                    let path = custom_overlays_dir.join(format!("{stem}.psd"));
+                                    let path = tokentool_core::unique_file_path(
+                                        custom_overlays_dir,
+                                        &stem,
+                                        "psd",
+                                    );
+                                    let saved_stem = path
+                                        .file_stem()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or(&stem)
+                                        .to_string();
                                     #[cfg(target_arch = "wasm32")]
                                     {
                                         let psd_bytes = encode_tokentool_psd_bytes(&full_ov);
-                                        let fname = format!("{stem}.psd");
-                                        let _ = tokentool_platform::download_bytes(
+                                        let fname = format!("{saved_stem}.psd");
+                                        match tokentool_platform::download_bytes(
                                             &fname,
                                             "application/octet-stream",
                                             &psd_bytes,
-                                        );
-                                        self.status = Some(format!(
-                                            "Added '{stem}' to Custom library & downloaded {fname}"
-                                        ));
+                                        ) {
+                                            Ok(()) => {
+                                                self.status = Some(format!(
+                                                    "Added '{saved_stem}' to Custom library & downloaded {fname}"
+                                                ));
+                                            }
+                                            Err(e) => {
+                                                self.status = Some(format!(
+                                                    "Added '{saved_stem}' (download failed: {e})"
+                                                ));
+                                            }
+                                        }
                                         action = Some(FrameStudioAction::SavedOverlay {
                                             path,
                                             overlay: full_ov,
+                                            psd_bytes: Some(psd_bytes),
                                         });
                                     }
                                     #[cfg(not(target_arch = "wasm32"))]
                                     match write_tokentool_psd(&full_ov, &path) {
                                         Ok(()) => {
                                             self.status = Some(format!(
-                                                "Saved 2-layer PSD: Custom/{stem}.psd"
+                                                "Saved 2-layer PSD: Custom/{saved_stem}.psd"
                                             ));
                                             action = Some(FrameStudioAction::SavedOverlay {
                                                 path,
                                                 overlay: full_ov,
+                                                psd_bytes: None,
                                             });
                                         }
                                         Err(e) => {

@@ -44,11 +44,21 @@ pub const DEFAULT_PORTRAIT_SUFFIX: &str = " [Portrait]";
 pub const RPTOOLS_URL: &str = "https://www.rptools.net";
 
 /// Returns `true` if `path` is a Windows UNC / SMB network share or device path (`\\server\share`,
-/// `//server/share`, `\\?\UNC\...`, `\\.\...`), which could trigger unsolicited outbound SMB/NTLM
-/// authentication when probed on Windows.
+/// `//server/share`, `/\server\share`, `\/server/share`, `\\?\UNC\...`, `\??\...`, `\\.\...`),
+/// which could trigger unsolicited outbound SMB/NTLM authentication when probed on Windows.
 pub fn is_unsafe_unc_path(path: &Path) -> bool {
-    let s = path.to_string_lossy();
-    s.starts_with(r"\\") || s.starts_with("//")
+    let raw = path.to_string_lossy();
+    let s = raw.trim_start();
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 {
+        let b0 = bytes[0];
+        let b1 = bytes[1];
+        let is_sep = |b: u8| b == b'\\' || b == b'/';
+        if is_sep(b0) && is_sep(b1) {
+            return true;
+        }
+    }
+    s.starts_with(r"\??\")
 }
 
 #[inline]
@@ -88,20 +98,15 @@ pub fn step_overlay_size(current: u32, increase: bool) -> u32 {
 }
 
 /// Supported image output formats matching TokenTool's `VALID_IMAGE_EXTENSIONS`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OutputImageFormat {
+    #[default]
     Webp,
     Png,
     Jpg,
     Gif,
     Tif,
-}
-
-impl Default for OutputImageFormat {
-    fn default() -> Self {
-        Self::Webp
-    }
 }
 
 impl OutputImageFormat {
@@ -149,16 +154,11 @@ impl OutputImageFormat {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ActiveLayer {
+    #[default]
     Portrait,
     Background,
-}
-
-impl Default for ActiveLayer {
-    fn default() -> Self {
-        Self::Portrait
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -406,19 +406,14 @@ impl PortraitEffects {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BadgeCorner {
     TopLeft,
     TopRight,
     BottomLeft,
+    #[default]
     BottomRight,
     BottomCenter,
-}
-
-impl Default for BadgeCorner {
-    fn default() -> Self {
-        Self::BottomRight
-    }
 }
 
 impl BadgeCorner {
@@ -584,6 +579,10 @@ pub struct TokenComposition {
     /// Encoder quality for lossy formats (1..=100, default 90).
     #[serde(default = "default_export_quality")]
     pub export_quality: u8,
+    /// When `true`, pop-out and outer-shadow export padding is symmetric so the ring stays
+    /// centered inside the VTT grid cell.
+    #[serde(default = "default_true")]
+    pub center_popout_in_grid: bool,
 }
 
 impl Default for TokenComposition {
@@ -604,6 +603,7 @@ impl Default for TokenComposition {
             badge: TokenBadge::default(),
             auto_crop_export: true,
             export_quality: default_export_quality(),
+            center_popout_in_grid: true,
         }
     }
 }
@@ -737,17 +737,12 @@ impl StylePreset {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MapPreviewStyle {
+    #[default]
     DungeonStone,
     Grass,
     Parchment,
-}
-
-impl Default for MapPreviewStyle {
-    fn default() -> Self {
-        Self::DungeonStone
-    }
 }
 
 impl MapPreviewStyle {
@@ -801,6 +796,13 @@ pub struct SaveOptions {
     pub use_background_on_drag: bool,
     /// Optional revived MapTool .rptok drag/export option.
     pub export_rptok: bool,
+    /// Matte background RGB used when flattening transparent tokens to JPG.
+    #[serde(default = "default_jpg_matte_rgb")]
+    pub jpg_matte_rgb: [u8; 3],
+}
+
+fn default_jpg_matte_rgb() -> [u8; 3] {
+    [255, 255, 255]
 }
 
 impl Default for SaveOptions {
@@ -817,11 +819,26 @@ impl Default for SaveOptions {
             save_portrait_on_drag: false,
             use_background_on_drag: false,
             export_rptok: false,
+            jpg_matte_rgb: default_jpg_matte_rgb(),
         }
     }
 }
 
 impl SaveOptions {
+    pub fn sanitize(&mut self) {
+        let digits: String = self
+            .file_name_suffix
+            .chars()
+            .filter(|c| c.is_ascii_digit())
+            .take(8)
+            .collect();
+        self.file_name_suffix = if digits.is_empty() {
+            DEFAULT_FILE_SUFFIX.to_string()
+        } else {
+            digits
+        };
+    }
+
     pub fn effective_portrait_name(&self) -> String {
         if self.use_token_name_for_portrait {
             format!("{}{}", self.token_name, self.portrait_name_suffix)
@@ -871,17 +888,12 @@ impl Default for PdfPreferences {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UiExperienceMode {
+    #[default]
     Simple,
     Pro,
-}
-
-impl Default for UiExperienceMode {
-    fn default() -> Self {
-        Self::Simple
-    }
 }
 
 /// One-click atmospheric portrait & border mood presets.
@@ -1135,27 +1147,49 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn sanitize(&mut self) {
+        fn sanitize_opt_path(opt: &mut Option<PathBuf>) {
+            if opt.as_deref().map(is_unsafe_unc_path).unwrap_or(false) {
+                *opt = None;
+            }
+        }
+        fn sanitize_win(g: &mut WindowGeometry, min_w: f32, min_h: f32) {
+            g.width = clean_f32(g.width, DEFAULT_WINDOW_WIDTH, min_w, 8192.0);
+            g.height = clean_f32(g.height, DEFAULT_WINDOW_HEIGHT, min_h, 8192.0);
+            if !g.x.is_finite() {
+                g.x = 100.0;
+            }
+            if !g.y.is_finite() {
+                g.y = 100.0;
+            }
+        }
+
         self.composition.sanitize();
+        self.save_options.sanitize();
         self.grid_base_px = self.grid_base_px.clamp(32, 1024);
+        self.pdf.min_export_dimension = self.pdf.min_export_dimension.clamp(16, 4096);
         self.recent_overlays.retain(|p| !is_unsafe_unc_path(p));
+        self.recent_overlays.truncate(MAX_RECENT_OVERLAYS);
         self.favorite_overlays.retain(|p| !is_unsafe_unc_path(p));
         for p in &mut self.style_presets {
             p.sanitize();
         }
-        self.window_main.width = clean_f32(self.window_main.width, DEFAULT_WINDOW_WIDTH, 920.0, 8192.0);
-        self.window_main.height = clean_f32(self.window_main.height, DEFAULT_WINDOW_HEIGHT, 600.0, 8192.0);
-        if !self.window_main.x.is_finite() {
-            self.window_main.x = 100.0;
+        sanitize_win(&mut self.window_main, 920.0, 600.0);
+        if let Some(ref mut g) = self.window_manage_overlays {
+            sanitize_win(g, 320.0, 240.0);
         }
-        if !self.window_main.y.is_finite() {
-            self.window_main.y = 100.0;
+        if let Some(ref mut g) = self.window_pdf {
+            sanitize_win(g, 320.0, 240.0);
         }
-        if self
-            .custom_overlay_dir
-            .as_deref()
-            .map(is_unsafe_unc_path)
-            .unwrap_or(false)
-        {
+        if let Some(ref mut g) = self.window_region_selector {
+            sanitize_win(g, 240.0, 200.0);
+        }
+        sanitize_opt_path(&mut self.last_save_file);
+        sanitize_opt_path(&mut self.last_portrait_dir);
+        sanitize_opt_path(&mut self.last_background_dir);
+        sanitize_opt_path(&mut self.pdf.last_pdf_dir);
+        sanitize_opt_path(&mut self.pdf.last_export_dir);
+        sanitize_opt_path(&mut self.custom_overlay_dir);
+        if self.custom_overlay_dir.as_ref().map(|p| p.as_os_str().is_empty()).unwrap_or(false) {
             self.custom_overlay_dir = None;
         }
     }

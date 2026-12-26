@@ -1,6 +1,7 @@
 use crate::icons::AppIcon;
+use crate::overlay_tree::OverlayDirNode;
 use crate::sidebar::rgba_swatch_picker;
-use crate::state::{FramesSubTab, OverlayDirNode, TokenToolApp, WorkspaceMode};
+use crate::state::{FramesSubTab, TokenToolApp, WorkspaceMode};
 use crate::theme;
 use crate::widgets;
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
@@ -10,7 +11,7 @@ use tokentool_core::OverlayTint;
 /// Left 254px docked Frame Library + bottom Border Tint & Shadow controls for `Create` workspace.
 pub fn draw_frame_library_panel(app: &mut TokenToolApp, ui: &mut Ui) {
     let i18n = app.i18n.clone();
-    let total_count = app.collect_all_overlay_files().len();
+    let total_count = app.cached_overlay_file_count();
 
     widgets::panel_header(ui, i18n.t("FRAMES"), |ui| {
         if widgets::icon_button(

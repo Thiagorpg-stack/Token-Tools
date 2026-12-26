@@ -1,4 +1,4 @@
-use crate::state::{CanvasTool, TokenToolApp};
+use crate::state::{CanvasTool, MaskInputMode, TokenToolApp};
 use crate::theme;
 use crate::widgets;
 use egui::{
@@ -7,8 +7,8 @@ use egui::{
 };
 use tokentool_core::compositor::compute_fit_size;
 use tokentool_core::{
-    canvas_offset_to_portrait_pixel, fill_mask_polygon, magic_wand_mask, paint_mask_stroke,
-    ActiveLayer, LayerTransform,
+    canvas_offset_to_portrait_pixel, fill_mask_polygon_feathered, magic_wand_mask_ex,
+    paint_mask_stroke_shaped, ActiveLayer, BrushShape, LayerTransform,
 };
 
 const RULER_SIZE: f32 = 18.0;
@@ -90,7 +90,7 @@ pub fn draw_composite_canvas(app: &mut TokenToolApp, ui: &mut Ui) {
         painter.rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(br, bg, bb, ba));
     }
 
-    let center = rect.center();
+    let center = rect.center() + app.view_pan;
 
     // Compute overlay bounds for guides and ticks (scaled by viewport zoom `vz`)
     let overlay_rect = app.current_overlay.as_ref().map(|ov| {
@@ -191,8 +191,51 @@ pub fn draw_composite_canvas(app: &mut TokenToolApp, ui: &mut Ui) {
         }
     }
 
-    // 5. Crisp #00A8FF crop-frame corner ticks & subtle artboard caption above frame
+    // 5. Crisp #00A8FF crop-frame corner ticks, unclipped export bounds, & subtle artboard caption
     if let Some(ov_rect) = overlay_rect {
+        if !app.config.composition.clip_portrait && !app.compare_original {
+            let (ew, eh) = app.unclipped_export_canvas_size();
+            let exp_rect =
+                Rect::from_center_size(center, Vec2::new(ew as f32 * vz, eh as f32 * vz));
+            draw_dashed_rect(
+                &painter,
+                exp_rect,
+                Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(0xF5, 0xA6, 0x23, 185)),
+                7.0,
+                5.0,
+            );
+            let exp_label = format!("{}  ({ew}x{eh} px)", app.i18n.t("Export Area"));
+            painter.text(
+                Pos2::new(exp_rect.left() + 4.0, (exp_rect.top() - 4.0).max(rect.top() + 14.0)),
+                Align2::LEFT_BOTTOM,
+                exp_label,
+                FontId::monospace(9.5),
+                Color32::from_rgba_unmultiplied(0xF5, 0xB8, 0x4C, 215),
+            );
+
+            // Prominent top-left pill badge so the user never forgets Clip Portrait is off
+            let badge_txt = app.i18n.t("POP-OUT / UNCLIPPED");
+            let pill_w = (badge_txt.len() as f32 * 6.5 + 18.0).clamp(124.0, 210.0);
+            let pill = Rect::from_min_size(
+                Pos2::new(rect.left() + 12.0, rect.top() + 10.0),
+                Vec2::new(pill_w, 20.0),
+            );
+            painter.rect(
+                pill,
+                theme::RADIUS_SM,
+                Color32::from_rgba_unmultiplied(0x3B, 0x28, 0x0C, 220),
+                Stroke::new(1.0_f32, Color32::from_rgb(0xF5, 0xA6, 0x23)),
+                StrokeKind::Inside,
+            );
+            painter.text(
+                pill.center(),
+                Align2::CENTER_CENTER,
+                badge_txt,
+                FontId::monospace(10.0),
+                Color32::from_rgb(0xFF, 0xD2, 0x7A),
+            );
+        }
+
         painter.rect_stroke(
             ov_rect,
             0.0,
@@ -306,20 +349,34 @@ pub fn draw_composite_canvas(app: &mut TokenToolApp, ui: &mut Ui) {
         }
     }
 
-    // 7. Interactive Tool Handling (Move / Brushes / Lasso / Magic Wand)
-    // Blocked while Compare Original is active so users cannot invisibly mutate layers underneath.
+    // 7a. Viewport Panning: Right-click drag (or Middle-click drag) pans the canvas in any tool
+    let is_panning = response.dragged_by(egui::PointerButton::Secondary)
+        || response.dragged_by(egui::PointerButton::Middle);
+    if is_panning {
+        let delta = response.drag_delta();
+        if delta != Vec2::ZERO {
+            let max_pan_x = (rect.width() * 0.75 + 600.0 * vz).max(400.0);
+            let max_pan_y = (rect.height() * 0.75 + 600.0 * vz).max(400.0);
+            app.view_pan.x = (app.view_pan.x + delta.x).clamp(-max_pan_x, max_pan_x);
+            app.view_pan.y = (app.view_pan.y + delta.y).clamp(-max_pan_y, max_pan_y);
+        }
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    }
+
+    // 7b. Interactive Tool Handling (Move / Brushes / Lasso / Magic Wand)
+    // Blocked while Compare Original or viewport panning is active.
     let active_tool = if show_tool_strip {
         app.active_tool
     } else {
         CanvasTool::Move
     };
-    if !app.compare_original {
+    if !app.compare_original && !is_panning {
     match active_tool {
         CanvasTool::Move => {
-            if response.drag_started() {
+            if response.drag_started_by(egui::PointerButton::Primary) {
                 app.push_undo_snapshot();
             }
-            if response.dragged() {
+            if response.dragged_by(egui::PointerButton::Primary) {
                 let delta = response.drag_delta();
                 if delta != Vec2::ZERO {
                     app.active_transform_mut()
@@ -335,76 +392,236 @@ pub fn draw_composite_canvas(app: &mut TokenToolApp, ui: &mut Ui) {
         | CanvasTool::ClipBrush
         | CanvasTool::EraserBrush
         | CanvasTool::RestoreBrush) => {
-            if let Some(pos) = pointer_pos {
-                if rect.contains(pos) {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
-                    let ring_color = match tool {
-                        CanvasTool::PopOutBrush => Color32::from_rgb(70, 235, 110),
-                        CanvasTool::ClipBrush => Color32::from_rgb(240, 175, 50),
-                        CanvasTool::EraserBrush => Color32::from_rgb(235, 75, 75),
-                        CanvasTool::RestoreBrush => Color32::from_rgb(75, 180, 250),
-                        _ => Color32::WHITE,
-                    };
-                    painter.circle_stroke(pos, app.brush_radius * vz, Stroke::new(1.5_f32, ring_color));
-                }
-            }
+            let tool_color = match tool {
+                CanvasTool::PopOutBrush => Color32::from_rgb(70, 235, 110),
+                CanvasTool::ClipBrush => Color32::from_rgb(240, 175, 50),
+                CanvasTool::EraserBrush => Color32::from_rgb(235, 75, 75),
+                CanvasTool::RestoreBrush => Color32::from_rgb(75, 180, 250),
+                _ => Color32::WHITE,
+            };
 
-            let pressed = response.dragged_by(egui::PointerButton::Primary)
-                || response.clicked_by(egui::PointerButton::Primary);
-            if pressed {
-                if let (Some(pos), Some((pw, ph))) = (
-                    pointer_pos,
-                    app.portrait_image.as_ref().map(|i| i.dimensions()),
-                ) {
-                    let tf = app.config.composition.portrait_transform;
-                    if let Some(pt) = canvas_offset_to_portrait_pixel(
-                        (pos.x - center.x) as f64 / vz as f64,
-                        (pos.y - center.y) as f64 / vz as f64,
-                        pw,
-                        ph,
-                        &tf,
-                    ) {
-                        if !app.stroke_undo_pushed {
-                            app.push_undo_snapshot();
-                            app.stroke_undo_pushed = true;
+            match app.mask_input_mode {
+                MaskInputMode::Brush => {
+                    if let Some(pos) = pointer_pos {
+                        if rect.contains(pos) {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+                            draw_brush_cursor(
+                                &painter,
+                                pos,
+                                app.brush_radius * vz,
+                                app.brush_hardness,
+                                app.brush_shape,
+                                app.config.composition.portrait_transform.rotation_deg as f32,
+                                tool_color,
+                            );
                         }
-                        let prev = app.last_brush_pt.unwrap_or(pt);
-                        let portrait_radius =
-                            (app.brush_radius as f64 / tf.scale.max(0.05)) as f32;
-                        let hardness = app.brush_hardness;
-                        match tool {
-                            CanvasTool::PopOutBrush => {
-                                let m = app.portrait_masks.ensure_popout_mask(pw, ph);
-                                paint_mask_stroke(m, prev, pt, portrait_radius, hardness, 255);
+                    }
+
+                    // Immediate paint on primary press (fixes missed initial tap / jumpy drag start!)
+                    let primary_down = ui.ctx().input(|i| i.pointer.primary_down());
+                    let pressed = (response.is_pointer_button_down_on() && primary_down)
+                        || response.dragged_by(egui::PointerButton::Primary)
+                        || response.clicked_by(egui::PointerButton::Primary);
+                    if pressed {
+                        if let (Some(pos), Some((pw, ph))) = (
+                            pointer_pos,
+                            app.portrait_image.as_ref().map(|i| i.dimensions()),
+                        ) {
+                            let tf = app.config.composition.portrait_transform;
+                            if let Some(pt) = canvas_offset_to_portrait_pixel(
+                                (pos.x - center.x) as f64 / vz as f64,
+                                (pos.y - center.y) as f64 / vz as f64,
+                                pw,
+                                ph,
+                                &tf,
+                            ) {
+                                let in_bounds = pt.0 >= -app.brush_radius
+                                    && pt.1 >= -app.brush_radius
+                                    && pt.0 < pw as f32 + app.brush_radius
+                                    && pt.1 < ph as f32 + app.brush_radius;
+                                if !in_bounds {
+                                    app.last_brush_pt = None;
+                                } else {
+                                if !app.stroke_undo_pushed {
+                                    app.push_undo_snapshot();
+                                    app.stroke_undo_pushed = true;
+                                }
+                                let prev = app.last_brush_pt.unwrap_or(pt);
+                                let portrait_radius =
+                                    (app.brush_radius as f64 / tf.scale.max(0.02)) as f32;
+                                let hardness = app.brush_hardness;
+                                let shape = app.brush_shape;
+                                match tool {
+                                    CanvasTool::PopOutBrush => {
+                                        let m = app.portrait_masks.ensure_popout_mask(pw, ph);
+                                        paint_mask_stroke_shaped(
+                                            m,
+                                            prev,
+                                            pt,
+                                            portrait_radius,
+                                            hardness,
+                                            255,
+                                            shape,
+                                        );
+                                        app.mark_popout_mask_dirty();
+                                    }
+                                    CanvasTool::ClipBrush => {
+                                        let m = app.portrait_masks.ensure_popout_mask(pw, ph);
+                                        paint_mask_stroke_shaped(
+                                            m,
+                                            prev,
+                                            pt,
+                                            portrait_radius,
+                                            hardness,
+                                            0,
+                                            shape,
+                                        );
+                                        app.mark_popout_mask_dirty();
+                                    }
+                                    CanvasTool::EraserBrush => {
+                                        let m = app.portrait_masks.ensure_erase_mask(pw, ph);
+                                        paint_mask_stroke_shaped(
+                                            m,
+                                            prev,
+                                            pt,
+                                            portrait_radius,
+                                            hardness,
+                                            255,
+                                            shape,
+                                        );
+                                        app.mark_erase_mask_dirty();
+                                    }
+                                    CanvasTool::RestoreBrush => {
+                                        let m = app.portrait_masks.ensure_erase_mask(pw, ph);
+                                        paint_mask_stroke_shaped(
+                                            m,
+                                            prev,
+                                            pt,
+                                            portrait_radius,
+                                            hardness,
+                                            0,
+                                            shape,
+                                        );
+                                        app.mark_erase_mask_dirty();
+                                    }
+                                    _ => {}
+                                }
+                                app.last_brush_pt = Some(pt);
+                                app.portrait_display_dirty = true;
+                                app.preview_dirty = true;
+                                }
                             }
-                            CanvasTool::ClipBrush => {
-                                let m = app.portrait_masks.ensure_popout_mask(pw, ph);
-                                paint_mask_stroke(m, prev, pt, portrait_radius, hardness, 0);
-                            }
-                            CanvasTool::EraserBrush => {
-                                let m = app.portrait_masks.ensure_erase_mask(pw, ph);
-                                paint_mask_stroke(m, prev, pt, portrait_radius, hardness, 255);
-                            }
-                            CanvasTool::RestoreBrush => {
-                                let m = app.portrait_masks.ensure_erase_mask(pw, ph);
-                                paint_mask_stroke(m, prev, pt, portrait_radius, hardness, 0);
-                            }
-                            _ => {}
                         }
-                        app.last_brush_pt = Some(pt);
-                        app.portrait_display_dirty = true;
-                        app.preview_dirty = true;
+                    } else {
+                        app.last_brush_pt = None;
+                        app.stroke_undo_pushed = false;
                     }
                 }
-            } else {
-                app.last_brush_pt = None;
-                app.stroke_undo_pushed = false;
+                MaskInputMode::PolygonLasso => {
+                    if response.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+                    }
+                    if response.clicked_by(egui::PointerButton::Primary) {
+                        if let (Some(pos), Some((pw, ph))) = (
+                            pointer_pos,
+                            app.portrait_image.as_ref().map(|i| i.dimensions()),
+                        ) {
+                            let tf = app.config.composition.portrait_transform;
+                            if let Some(pt) = canvas_offset_to_portrait_pixel(
+                                (pos.x - center.x) as f64 / vz as f64,
+                                (pos.y - center.y) as f64 / vz as f64,
+                                pw,
+                                ph,
+                                &tf,
+                            ) {
+                                app.lasso_points.push(pt);
+                            }
+                        }
+                    }
+                    let commit_lasso = response.secondary_clicked()
+                        || (!ui.ctx().wants_keyboard_input()
+                            && ui.ctx().input(|i| i.key_pressed(Key::Enter)));
+                    if commit_lasso && app.lasso_points.len() >= 3 {
+                        apply_mask_polygon_for_tool(app, ui.ctx(), tool);
+                    }
+                    if !ui.ctx().wants_keyboard_input()
+                        && ui.ctx().input(|i| i.key_pressed(Key::Escape))
+                    {
+                        app.lasso_points.clear();
+                    }
+                    draw_lasso_overlay(
+                        app,
+                        &painter,
+                        rect,
+                        center,
+                        vz,
+                        pointer_pos,
+                        tool_color,
+                        true,
+                    );
+                }
+                MaskInputMode::FreehandLasso => {
+                    if response.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+                    }
+                    let primary_down = ui.ctx().input(|i| i.pointer.primary_down());
+                    let drawing = (response.is_pointer_button_down_on() && primary_down)
+                        || response.dragged_by(egui::PointerButton::Primary);
+                    if drawing {
+                        if let (Some(pos), Some((pw, ph))) = (
+                            pointer_pos,
+                            app.portrait_image.as_ref().map(|i| i.dimensions()),
+                        ) {
+                            let tf = app.config.composition.portrait_transform;
+                            if let Some(pt) = canvas_offset_to_portrait_pixel(
+                                (pos.x - center.x) as f64 / vz as f64,
+                                (pos.y - center.y) as f64 / vz as f64,
+                                pw,
+                                ph,
+                                &tf,
+                            ) {
+                                let far_enough = app
+                                    .lasso_points
+                                    .last()
+                                    .map(|&(lx, ly)| {
+                                        let dx = pt.0 - lx;
+                                        let dy = pt.1 - ly;
+                                        dx * dx + dy * dy >= 9.0
+                                    })
+                                    .unwrap_or(true);
+                                if far_enough {
+                                    app.lasso_points.push(pt);
+                                }
+                            }
+                        }
+                    } else if app.lasso_points.len() >= 3 {
+                        apply_mask_polygon_for_tool(app, ui.ctx(), tool);
+                    } else if !app.lasso_points.is_empty() && !primary_down {
+                        app.lasso_points.clear();
+                    }
+                    draw_lasso_overlay(
+                        app,
+                        &painter,
+                        rect,
+                        center,
+                        vz,
+                        None,
+                        tool_color,
+                        false,
+                    );
+                }
             }
         }
         CanvasTool::PopOutLasso => {
             if response.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
             }
+            let send_behind = app.popout_lasso_send_behind || shift_down;
+            let lasso_col = if send_behind {
+                Color32::from_rgb(240, 175, 50)
+            } else {
+                Color32::from_rgb(70, 240, 120)
+            };
             if response.clicked_by(egui::PointerButton::Primary) {
                 if let (Some(pos), Some((pw, ph))) = (
                     pointer_pos,
@@ -426,92 +643,152 @@ pub fn draw_composite_canvas(app: &mut TokenToolApp, ui: &mut Ui) {
                 || (!ui.ctx().wants_keyboard_input()
                     && ui.ctx().input(|i| i.key_pressed(Key::Enter)));
             if commit_lasso && app.lasso_points.len() >= 3 {
-                if let Some((pw, ph)) = app.portrait_image.as_ref().map(|i| i.dimensions()) {
-                    app.push_undo_snapshot();
-                    let pts = std::mem::take(&mut app.lasso_points);
-                    let m = app.portrait_masks.ensure_popout_mask(pw, ph);
-                    fill_mask_polygon(m, &pts, 255);
-                    app.portrait_display_dirty = true;
-                    app.preview_dirty = true;
-                    app.set_status(ui.ctx(), "Applied Pop-Out polygon (Ctrl+Z to undo)");
-                }
+                let effective_tool = if send_behind {
+                    CanvasTool::ClipBrush
+                } else {
+                    CanvasTool::PopOutBrush
+                };
+                apply_mask_polygon_for_tool(app, ui.ctx(), effective_tool);
             }
             if !ui.ctx().wants_keyboard_input() && ui.ctx().input(|i| i.key_pressed(Key::Escape)) {
                 app.lasso_points.clear();
             }
-            if !app.lasso_points.is_empty() {
-                if let Some((pw, ph)) = app.portrait_image.as_ref().map(|i| i.dimensions()) {
-                    let tf = app.config.composition.portrait_transform;
-                    let screen_pts: Vec<Pos2> = app
-                        .lasso_points
-                        .iter()
-                        .map(|&(px, py)| {
-                            portrait_pixel_to_canvas_pos(px, py, pw, ph, &tf, center, vz)
-                        })
-                        .collect();
-                    let stroke = Stroke::new(2.0_f32, Color32::from_rgb(70, 240, 120));
-                    for pair in screen_pts.windows(2) {
-                        painter.line_segment([pair[0], pair[1]], stroke);
-                    }
-                    if let (Some(&last), Some(cur)) = (screen_pts.last(), pointer_pos) {
-                        if rect.contains(cur) {
-                            painter.line_segment(
-                                [last, cur],
-                                Stroke::new(
-                                    1.5_f32,
-                                    Color32::from_rgba_unmultiplied(70, 240, 120, 160),
-                                ),
-                            );
-                        }
-                    }
-                    for &sp in &screen_pts {
-                        painter.circle_filled(sp, 3.5, Color32::from_rgb(255, 255, 100));
-                    }
-                }
-            }
+            draw_lasso_overlay(
+                app,
+                &painter,
+                rect,
+                center,
+                vz,
+                pointer_pos,
+                lasso_col,
+                true,
+            );
         }
         CanvasTool::MagicWand => {
             if response.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
             }
-            if response.clicked_by(egui::PointerButton::Primary) {
-                if let (Some(pos), Some(port)) = (pointer_pos, app.portrait_image.clone()) {
-                    let (pw, ph) = port.dimensions();
-                    let tf = app.config.composition.portrait_transform;
-                    if let Some((px, py)) = canvas_offset_to_portrait_pixel(
-                        (pos.x - center.x) as f64 / vz as f64,
-                        (pos.y - center.y) as f64 / vz as f64,
-                        pw,
-                        ph,
-                        &tf,
+            let wand_fence_col = Color32::from_rgb(0x00, 0xC8, 0xFF);
+
+            if app.wand_lasso_mode && app.wand_clip_polygon.is_empty() {
+                // Step 1 of Lasso-Restricted Wand: draw protective fence polygon
+                if response.clicked_by(egui::PointerButton::Primary) {
+                    if let (Some(pos), Some((pw, ph))) = (
+                        pointer_pos,
+                        app.portrait_image.as_ref().map(|i| i.dimensions()),
                     ) {
-                        if px >= 0.0 && py >= 0.0 && px < pw as f32 && py < ph as f32 {
-                            app.push_undo_snapshot();
-                            let erase = !shift_down;
-                            let tol = app.wand_tolerance;
-                            let contig = app.wand_contiguous;
-                            let feather = app.wand_feather;
-                            let m = app.portrait_masks.ensure_erase_mask(pw, ph);
-                            magic_wand_mask(
-                                &port,
-                                m,
-                                px as u32,
-                                py as u32,
-                                tol,
-                                contig,
-                                erase,
-                                feather,
-                            );
-                            app.portrait_display_dirty = true;
-                            app.preview_dirty = true;
-                            app.set_status(
-                                ui.ctx(),
-                                if erase {
-                                    "Magic Wand erased region (Shift+Click restores)"
+                        let tf = app.config.composition.portrait_transform;
+                        if let Some(pt) = canvas_offset_to_portrait_pixel(
+                            (pos.x - center.x) as f64 / vz as f64,
+                            (pos.y - center.y) as f64 / vz as f64,
+                            pw,
+                            ph,
+                            &tf,
+                        ) {
+                            app.lasso_points.push(pt);
+                        }
+                    }
+                }
+                let lock_fence = response.secondary_clicked()
+                    || (!ui.ctx().wants_keyboard_input()
+                        && ui.ctx().input(|i| i.key_pressed(Key::Enter)));
+                if lock_fence && app.lasso_points.len() >= 3 {
+                    app.wand_clip_polygon = std::mem::take(&mut app.lasso_points);
+                    app.set_status(
+                        ui.ctx(),
+                        "Wand Lasso region locked — click inside to erase/restore (Esc to clear)",
+                    );
+                }
+                if !ui.ctx().wants_keyboard_input()
+                    && ui.ctx().input(|i| i.key_pressed(Key::Escape))
+                {
+                    app.lasso_points.clear();
+                }
+                draw_lasso_overlay(
+                    app,
+                    &painter,
+                    rect,
+                    center,
+                    vz,
+                    pointer_pos,
+                    wand_fence_col,
+                    true,
+                );
+            } else {
+                // Draw locked cyan fence if present
+                if app.wand_clip_polygon.len() >= 3 {
+                    if let Some((pw, ph)) = app.portrait_image.as_ref().map(|i| i.dimensions()) {
+                        let tf = app.config.composition.portrait_transform;
+                        let screen_pts: Vec<Pos2> = app
+                            .wand_clip_polygon
+                            .iter()
+                            .map(|&(px, py)| {
+                                portrait_pixel_to_canvas_pos(px, py, pw, ph, &tf, center, vz)
+                            })
+                            .collect();
+                        let stroke = Stroke::new(1.8_f32, wand_fence_col);
+                        for i in 0..screen_pts.len() {
+                            let a = screen_pts[i];
+                            let b = screen_pts[(i + 1) % screen_pts.len()];
+                            painter.line_segment([a, b], stroke);
+                        }
+                    }
+                    if !ui.ctx().wants_keyboard_input()
+                        && ui.ctx().input(|i| i.key_pressed(Key::Escape))
+                    {
+                        app.wand_clip_polygon.clear();
+                        app.set_status(ui.ctx(), "Cleared Magic Wand Lasso fence");
+                    }
+                }
+
+                if response.clicked_by(egui::PointerButton::Primary) {
+                    if let (Some(pos), Some(port)) = (pointer_pos, app.portrait_image.clone()) {
+                        let (pw, ph) = port.dimensions();
+                        let tf = app.config.composition.portrait_transform;
+                        if let Some((px, py)) = canvas_offset_to_portrait_pixel(
+                            (pos.x - center.x) as f64 / vz as f64,
+                            (pos.y - center.y) as f64 / vz as f64,
+                            pw,
+                            ph,
+                            &tf,
+                        ) {
+                            if px >= 0.0 && py >= 0.0 && px < pw as f32 && py < ph as f32 {
+                                app.push_undo_snapshot();
+                                let erase = !shift_down;
+                                let tol = app.wand_tolerance;
+                                let contig = app.wand_contiguous;
+                                let feather = app.wand_feather;
+                                let edge_aware = app.wand_edge_aware;
+                                let clip_poly = if app.wand_clip_polygon.len() >= 3 {
+                                    Some(app.wand_clip_polygon.as_slice())
                                 } else {
-                                    "Magic Wand restored region"
-                                },
-                            );
+                                    None
+                                };
+                                let m = app.portrait_masks.ensure_erase_mask(pw, ph);
+                                magic_wand_mask_ex(
+                                    &port,
+                                    m,
+                                    px as u32,
+                                    py as u32,
+                                    tol,
+                                    contig,
+                                    erase,
+                                    feather,
+                                    edge_aware,
+                                    clip_poly,
+                                );
+                                app.mark_erase_mask_dirty();
+                                app.portrait_display_dirty = true;
+                                app.preview_dirty = true;
+                                app.set_status(
+                                    ui.ctx(),
+                                    if erase {
+                                        "Magic Wand erased region (Shift+Click restores)"
+                                    } else {
+                                        "Magic Wand restored region"
+                                    },
+                                );
+                            }
                         }
                     }
                 }
@@ -520,8 +797,14 @@ pub fn draw_composite_canvas(app: &mut TokenToolApp, ui: &mut Ui) {
     }
     } // !app.compare_original
 
-    if response.clicked() {
-        response.request_focus();
+    // Clicking or dragging on the canvas must SURRENDER focus from any active TextEdit
+    // (NOT call `response.request_focus()`! Giving the canvas egui focus makes
+    // `ctx.wants_keyboard_input()` return `true`, which activates eframe-web's hidden
+    // `<input>` text agent and blocks 1-7 tool hotkeys, Ctrl+Z, [, ], and arrow nudging!)
+    if response.clicked() || response.drag_started() || response.is_pointer_button_down_on() {
+        if let Some(focused) = ui.ctx().memory(|m| m.focused()) {
+            ui.ctx().memory_mut(|m| m.surrender_focus(focused));
+        }
     }
 
     // 8. Scroll wheel: Ctrl+Scroll / Pinch = Viewport Zoom (frame + portrait together),
@@ -559,11 +842,16 @@ pub fn draw_composite_canvas(app: &mut TokenToolApp, ui: &mut Ui) {
         }
     }
 
-    // 9. 8-direction 1px keyboard nudging
-    if !app.compare_original && !ui.ctx().wants_keyboard_input() {
+    // 9. 8-direction 1px keyboard nudging (suppressed when modals or Ctrl/Alt/Cmd are active)
+    let modal_open = app.show_credits || app.show_reset_confirm || app.show_export_hub;
+    if !app.compare_original && !modal_open && !ui.ctx().wants_keyboard_input() {
         let (dx, dy) = ui.ctx().input(|i| {
             let mut dx = 0.0;
             let mut dy = 0.0;
+            let plain = !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command;
+            if !plain {
+                return (0.0, 0.0);
+            }
             if i.key_pressed(Key::ArrowLeft) {
                 dx -= 1.0;
             }
@@ -641,9 +929,13 @@ fn draw_left_tool_strip(app: &mut TokenToolApp, ui: &mut Ui, strip_rect: Rect) {
             )
             .clicked()
             {
-                app.active_tool = tool;
-                if tool != CanvasTool::PopOutLasso {
+                if app.active_tool != tool {
                     app.lasso_points.clear();
+                    app.wand_clip_polygon.clear();
+                }
+                app.active_tool = tool;
+                if let Some(focused) = ui.ctx().memory(|m| m.focused()) {
+                    ui.ctx().memory_mut(|m| m.surrender_focus(focused));
                 }
             }
         }
@@ -742,6 +1034,28 @@ fn draw_pixel_rulers(ui: &mut Ui, viewport_rect: Rect, canvas_rect: Rect, center
     }
 }
 
+fn draw_dashed_rect(painter: &egui::Painter, r: Rect, stroke: Stroke, dash: f32, gap: f32) {
+    let step = (dash + gap).max(2.0);
+    let draw_edge = |a: Pos2, b: Pos2| {
+        let delta = b - a;
+        let len = delta.length();
+        if len < 1.0 {
+            return;
+        }
+        let dir = delta / len;
+        let mut d = 0.0_f32;
+        while d < len {
+            let end = (d + dash).min(len);
+            painter.line_segment([a + dir * d, a + dir * end], stroke);
+            d += step;
+        }
+    };
+    draw_edge(r.left_top(), r.right_top());
+    draw_edge(r.right_top(), r.right_bottom());
+    draw_edge(r.right_bottom(), r.left_bottom());
+    draw_edge(r.left_bottom(), r.left_top());
+}
+
 fn draw_crop_ticks(painter: &egui::Painter, r: Rect, col: Color32) {
     let s = Stroke::new(1.2_f32, col);
     let len = 9.0;
@@ -813,18 +1127,23 @@ fn draw_viewport_footer(
             app.step_view_zoom(1.25);
         }
 
-        if widgets::desktop_button(ui, i18n.t("Auto"), app.view_zoom_auto)
+        let is_auto_centered = app.view_zoom_auto && app.view_pan.length_sq() < 1.0;
+        if widgets::desktop_button(ui, i18n.t("Auto"), is_auto_centered)
             .on_hover_text(i18n.t("Auto-fit frame comfortably to screen (Ctrl+0)"))
             .clicked()
         {
-            app.view_zoom_auto = true;
+            app.reset_view_auto();
         }
 
-        if widgets::desktop_button(ui, "1:1", !app.view_zoom_auto && (vz - 1.0).abs() < 0.01)
-            .on_hover_text(i18n.t("Actual output pixels 100% (Ctrl+1)"))
-            .clicked()
+        if widgets::desktop_button(
+            ui,
+            "1:1",
+            !app.view_zoom_auto && (vz - 1.0).abs() < 0.01 && app.view_pan.length_sq() < 1.0,
+        )
+        .on_hover_text(i18n.t("Actual output pixels 100% (Ctrl+1)"))
+        .clicked()
         {
-            app.set_manual_view_zoom(1.0);
+            app.reset_view_one_to_one();
         }
 
         widgets::toolbar_separator(ui);
@@ -865,13 +1184,24 @@ fn draw_viewport_footer(
         if ui.available_width() > 200.0 {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let hint_en = match active_tool {
-                    CanvasTool::Move => "Ctrl+Wheel view zoom  •  Wheel layer  •  Shift+Wheel rotate",
-                    CanvasTool::PopOutBrush => "Paint over border to 3D Pop-Out  •  Alt+Wheel brush size",
-                    CanvasTool::ClipBrush => "Paint to push subject behind border  •  Alt+Wheel size",
-                    CanvasTool::PopOutLasso => "Click polygon vertices  •  Right-Click or Enter to apply",
-                    CanvasTool::MagicWand => "Click background color to erase  •  Shift+Click restores",
-                    CanvasTool::EraserBrush => "Paint to erase portrait background  •  Alt+Wheel size",
-                    CanvasTool::RestoreBrush => "Paint to restore erased portrait  •  Alt+Wheel size",
+                    CanvasTool::Move => "Right-Drag pan view  •  Ctrl+Wheel zoom  •  Wheel layer  •  Shift+Wheel rotate",
+                    CanvasTool::PopOutBrush | CanvasTool::ClipBrush | CanvasTool::EraserBrush | CanvasTool::RestoreBrush => {
+                        match app.mask_input_mode {
+                            MaskInputMode::Brush => "Paint mask  •  Alt+Wheel or [ / ] size  •  Inner ring = 100% core",
+                            MaskInputMode::PolygonLasso => "Click polygon vertices  •  Right-Click or Enter to fill  •  Esc cancels",
+                            MaskInputMode::FreehandLasso => "Hold Left-Click & trace loop  •  Release to apply",
+                        }
+                    }
+                    CanvasTool::PopOutLasso => "Click vertices  •  Right-Click/Enter = Pop-Out (Shift = Send Behind)",
+                    CanvasTool::MagicWand => {
+                        if app.wand_lasso_mode && app.wand_clip_polygon.is_empty() {
+                            "Draw Lasso fence around target area  •  Right-Click/Enter locks fence"
+                        } else if !app.wand_clip_polygon.is_empty() {
+                            "Click inside cyan fence to Wand-erase (Shift+Click restores, Esc clears fence)"
+                        } else {
+                            "Click background color to erase  •  Shift+Click restores"
+                        }
+                    }
                 };
                 ui.add(
                     egui::Label::new(RichText::new(i18n.t(hint_en)).size(10.0).color(theme::TEXT_MUTED))
@@ -880,6 +1210,149 @@ fn draw_viewport_footer(
             });
         }
     });
+}
+
+fn apply_mask_polygon_for_tool(app: &mut TokenToolApp, ctx: &egui::Context, tool: CanvasTool) {
+    let Some((pw, ph)) = app.portrait_image.as_ref().map(|i| i.dimensions()) else {
+        app.lasso_points.clear();
+        return;
+    };
+    app.push_undo_snapshot();
+    let pts = std::mem::take(&mut app.lasso_points);
+    let feather = app.lasso_feather;
+    let status = match tool {
+        CanvasTool::PopOutBrush => {
+            let m = app.portrait_masks.ensure_popout_mask(pw, ph);
+            fill_mask_polygon_feathered(m, &pts, 255, feather);
+            app.mark_popout_mask_dirty();
+            "Applied Pop-Out Lasso (Ctrl+Z to undo)"
+        }
+        CanvasTool::ClipBrush => {
+            let m = app.portrait_masks.ensure_popout_mask(pw, ph);
+            fill_mask_polygon_feathered(m, &pts, 0, feather);
+            app.mark_popout_mask_dirty();
+            "Sent Lasso region behind frame (Ctrl+Z to undo)"
+        }
+        CanvasTool::EraserBrush => {
+            let m = app.portrait_masks.ensure_erase_mask(pw, ph);
+            fill_mask_polygon_feathered(m, &pts, 255, feather);
+            app.mark_erase_mask_dirty();
+            "Erased Lasso region (Ctrl+Z to undo)"
+        }
+        CanvasTool::RestoreBrush => {
+            let m = app.portrait_masks.ensure_erase_mask(pw, ph);
+            fill_mask_polygon_feathered(m, &pts, 0, feather);
+            app.mark_erase_mask_dirty();
+            "Restored Lasso region (Ctrl+Z to undo)"
+        }
+        _ => return,
+    };
+    app.portrait_display_dirty = true;
+    app.preview_dirty = true;
+    app.set_status(ctx, status);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_lasso_overlay(
+    app: &TokenToolApp,
+    painter: &egui::Painter,
+    rect: Rect,
+    center: Pos2,
+    vz: f32,
+    pointer_pos: Option<Pos2>,
+    color: Color32,
+    show_vertices: bool,
+) {
+    if app.lasso_points.is_empty() {
+        return;
+    }
+    let Some((pw, ph)) = app.portrait_image.as_ref().map(|i| i.dimensions()) else {
+        return;
+    };
+    let tf = app.config.composition.portrait_transform;
+    let screen_pts: Vec<Pos2> = app
+        .lasso_points
+        .iter()
+        .map(|&(px, py)| portrait_pixel_to_canvas_pos(px, py, pw, ph, &tf, center, vz))
+        .collect();
+    let stroke = Stroke::new(2.0_f32, color);
+    for pair in screen_pts.windows(2) {
+        painter.line_segment([pair[0], pair[1]], stroke);
+    }
+    if let (Some(&last), Some(cur)) = (screen_pts.last(), pointer_pos) {
+        if rect.contains(cur) {
+            painter.line_segment(
+                [last, cur],
+                Stroke::new(
+                    1.4_f32,
+                    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 155),
+                ),
+            );
+        }
+    }
+    if show_vertices {
+        for &sp in &screen_pts {
+            painter.circle_filled(sp, 3.3, Color32::from_rgb(255, 255, 110));
+        }
+    }
+}
+
+/// Draw a precise dual-outline brush cursor showing BOTH:
+/// - outer boundary (`radius_px`, subtle translucent stroke = full feather reach)
+/// - inner core (`radius_px * hardness`, solid crisp stroke = 100% strength zone)
+/// - exact center dot (`1.5px`)
+fn draw_brush_cursor(
+    painter: &egui::Painter,
+    pos: Pos2,
+    radius_px: f32,
+    hardness: f32,
+    shape: BrushShape,
+    rotation_deg: f32,
+    color: Color32,
+) {
+    let r = radius_px.max(2.0);
+    let inner_r = (r * hardness.clamp(0.0, 1.0)).max(1.5);
+    let outer_col = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 125);
+    let outer_stroke = Stroke::new(1.1_f32, outer_col);
+    let inner_stroke = Stroke::new(1.6_f32, color);
+    let (sin_r, cos_r) = rotation_deg.to_radians().sin_cos();
+    let rot_pt = |dx: f32, dy: f32| -> Pos2 {
+        Pos2::new(pos.x + dx * cos_r - dy * sin_r, pos.y + dx * sin_r + dy * cos_r)
+    };
+
+    let draw_shape = |rad: f32, stroke: Stroke| match shape {
+        BrushShape::Circle => {
+            painter.circle_stroke(pos, rad, stroke);
+        }
+        BrushShape::Square => {
+            let pts = [
+                rot_pt(-rad, -rad),
+                rot_pt(rad, -rad),
+                rot_pt(rad, rad),
+                rot_pt(-rad, rad),
+            ];
+            for i in 0..4 {
+                painter.line_segment([pts[i], pts[(i + 1) % 4]], stroke);
+            }
+        }
+        BrushShape::Diamond => {
+            let pts = [
+                rot_pt(0.0, -rad),
+                rot_pt(rad, 0.0),
+                rot_pt(0.0, rad),
+                rot_pt(-rad, 0.0),
+            ];
+            for i in 0..4 {
+                painter.line_segment([pts[i], pts[(i + 1) % 4]], stroke);
+            }
+        }
+    };
+
+    if hardness < 0.96 {
+        draw_shape(r, outer_stroke);
+    }
+    draw_shape(inner_r, inner_stroke);
+    painter.circle_filled(pos, 1.5, color);
 }
 
 fn portrait_pixel_to_canvas_pos(

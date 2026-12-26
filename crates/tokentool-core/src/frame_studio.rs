@@ -227,6 +227,58 @@ impl ProceduralFrameSpec {
             ("Holo Octagon", Self::preset_scifi_octagon()),
         ]
     }
+
+    /// Sanitize all numeric fields against NaN/Infinity/out-of-range values.
+    pub fn sanitize(&mut self) {
+        self.size = self.size.clamp(64, 2048);
+        self.ring_thickness = if self.ring_thickness.is_finite() {
+            self.ring_thickness.clamp(0.03, 0.35)
+        } else {
+            0.12
+        };
+        self.corner_radius = if self.corner_radius.is_finite() {
+            self.corner_radius.clamp(0.02, 0.48)
+        } else {
+            0.22
+        };
+        self.gradient_angle_deg = if self.gradient_angle_deg.is_finite() {
+            self.gradient_angle_deg.rem_euclid(360.0)
+        } else {
+            35.0
+        };
+        self.outer_stroke_px = if self.outer_stroke_px.is_finite() {
+            self.outer_stroke_px.clamp(0.0, 48.0)
+        } else {
+            2.0
+        };
+        self.inner_stroke_px = if self.inner_stroke_px.is_finite() {
+            self.inner_stroke_px.clamp(0.0, 48.0)
+        } else {
+            2.0
+        };
+    }
+}
+
+fn polygon_normals_6() -> &'static [(f32, f32); 6] {
+    static N: std::sync::OnceLock<[(f32, f32); 6]> = std::sync::OnceLock::new();
+    N.get_or_init(|| {
+        let step = std::f32::consts::TAU / 6.0;
+        std::array::from_fn(|i| {
+            let a = i as f32 * step;
+            (a.cos(), a.sin())
+        })
+    })
+}
+
+fn polygon_normals_8() -> &'static [(f32, f32); 8] {
+    static N: std::sync::OnceLock<[(f32, f32); 8]> = std::sync::OnceLock::new();
+    N.get_or_init(|| {
+        let step = std::f32::consts::TAU / 8.0;
+        std::array::from_fn(|i| {
+            let a = std::f32::consts::FRAC_PI_8 + i as f32 * step;
+            (a.cos(), a.sin())
+        })
+    })
 }
 
 /// Signed distance to unit-scale shape (`0` on boundary, `< 0` inside, `> 0` outside),
@@ -245,17 +297,27 @@ fn shape_sdf(shape: FrameShape, px: f32, py: f32, radius: f32, corner_radius: f3
         }
         FrameShape::Hexagon => {
             // Regular 6-gon inradius = circumradius * cos(pi/6) so all 6 tips stay cleanly inside `radius`.
-            regular_polygon_sdf(px, py, radius * std::f32::consts::FRAC_PI_6.cos(), 6, 0.0)
+            let inradius = radius * std::f32::consts::FRAC_PI_6.cos();
+            let mut max_d = f32::NEG_INFINITY;
+            for &(nx, ny) in polygon_normals_6() {
+                let d = px * nx + py * ny - inradius;
+                if d > max_d {
+                    max_d = d;
+                }
+            }
+            max_d
         }
         FrameShape::Octagon => {
             // Regular 8-gon inradius = circumradius * cos(pi/8) so all 8 vertices stay cleanly inside `radius`.
-            regular_polygon_sdf(
-                px,
-                py,
-                radius * std::f32::consts::FRAC_PI_8.cos(),
-                8,
-                std::f32::consts::FRAC_PI_8,
-            )
+            let inradius = radius * std::f32::consts::FRAC_PI_8.cos();
+            let mut max_d = f32::NEG_INFINITY;
+            for &(nx, ny) in polygon_normals_8() {
+                let d = px * nx + py * ny - inradius;
+                if d > max_d {
+                    max_d = d;
+                }
+            }
+            max_d
         }
         FrameShape::Diamond => {
             // Exact L1 rotated square SDF with vertices at (±radius, 0) and (0, ±radius).
@@ -264,23 +326,6 @@ fn shape_sdf(shape: FrameShape, px: f32, py: f32, radius: f32, corner_radius: f3
         }
         FrameShape::Shield => shield_sdf(px, py, radius),
     }
-}
-
-/// Exact SDF for a regular N-gon circumscribed by inradius `r`.
-fn regular_polygon_sdf(px: f32, py: f32, inradius: f32, n: u32, rot: f32) -> f32 {
-    let mut max_d = f32::NEG_INFINITY;
-    let step = std::f32::consts::TAU / n as f32;
-    for i in 0..n {
-        let a = rot + i as f32 * step;
-        let nx = a.cos();
-        let ny = a.sin();
-        let d = px * nx + py * ny - inradius;
-        if d > max_d {
-            max_d = d;
-        }
-    }
-    // Slight smooth rounding at vertices using Euclidean distance to corners if outside
-    max_d
 }
 
 /// Smooth heater-shield SDF (flat/gently arched top, tapered curved sides meeting at lower point).
@@ -308,7 +353,10 @@ fn shield_sdf(px: f32, py: f32, radius: f32) -> f32 {
 
 /// Renders a `ProceduralFrameSpec` into a ready-to-use `LoadedOverlay`.
 pub fn generate_procedural_overlay(spec: &ProceduralFrameSpec) -> LoadedOverlay {
-    let size = spec.size.clamp(64, 2048);
+    let mut clean_spec = spec.clone();
+    clean_spec.sanitize();
+    let spec = &clean_spec;
+    let size = spec.size;
     let half = size as f32 * 0.5;
     let pad = if spec.drop_shadow || spec.fill_style == FrameFillStyle::NeonGlow {
         0.10
@@ -316,21 +364,25 @@ pub fn generate_procedural_overlay(spec: &ProceduralFrameSpec) -> LoadedOverlay 
         0.04
     };
     let outer_r = 1.0 - pad;
-    let thickness = spec.ring_thickness.clamp(0.03, 0.35);
+    let thickness = spec.ring_thickness;
     let inner_r = (outer_r - thickness).max(0.15);
     let px_norm = 1.0 / half;
+    let size_scale = size as f32 / 512.0;
 
     let angle = spec.gradient_angle_deg.to_radians();
     let gx_dir = angle.cos();
     let gy_dir = angle.sin();
-    let light_x = -0.58f32;
-    let light_y = -0.81f32;
+    // Rotate metallic bevel light vector by gradient_angle_deg so the slider visibly steers highlights!
+    let base_lx = -0.58f32;
+    let base_ly = -0.81f32;
+    let light_x = base_lx * gx_dir - base_ly * gy_dir;
+    let light_y = base_lx * gy_dir + base_ly * gx_dir;
 
     let mut frame = RgbaImage::from_pixel(size, size, Rgba([0, 0, 0, 0]));
     let mut mask_alpha = GrayImage::from_pixel(size, size, Luma([0u8]));
 
-    let outer_stroke = (spec.outer_stroke_px.max(0.0) * px_norm).min(thickness * 0.45);
-    let inner_stroke = (spec.inner_stroke_px.max(0.0) * px_norm).min(thickness * 0.45);
+    let outer_stroke = (spec.outer_stroke_px * size_scale * px_norm).min(thickness * 0.45);
+    let inner_stroke = (spec.inner_stroke_px * size_scale * px_norm).min(thickness * 0.45);
     let aa = 1.35 * px_norm;
 
     // Mask interior cut line sits halfway through the ring so portraits sit tucked right under the border.
@@ -361,16 +413,25 @@ pub fn generate_procedural_overlay(spec: &ProceduralFrameSpec) -> LoadedOverlay 
             // Normalized radial position across ring: 0 = inner edge, 1 = outer edge
             let ring_t = ((d_inner) / (d_inner - d_outer).max(1e-4)).clamp(0.0, 1.0);
 
-            // Base fill color
+            // Base fill color (interpolating alpha as well as RGB)
             let grad_lin = (((px * gx_dir + py * gy_dir) * 0.5) + 0.5).clamp(0.0, 1.0);
+            let mut fill_a = spec.primary_color[3] as f32 / 255.0;
             let mut rgb = match spec.fill_style {
                 FrameFillStyle::Solid => [
                     spec.primary_color[0] as f32,
                     spec.primary_color[1] as f32,
                     spec.primary_color[2] as f32,
                 ],
-                FrameFillStyle::LinearGradient => lerp_rgb(spec.primary_color, spec.secondary_color, grad_lin),
-                FrameFillStyle::RadialGradient => lerp_rgb(spec.primary_color, spec.secondary_color, ring_t),
+                FrameFillStyle::LinearGradient => {
+                    let c = lerp_rgba(spec.primary_color, spec.secondary_color, grad_lin);
+                    fill_a = c[3] / 255.0;
+                    [c[0], c[1], c[2]]
+                }
+                FrameFillStyle::RadialGradient => {
+                    let c = lerp_rgba(spec.primary_color, spec.secondary_color, ring_t);
+                    fill_a = c[3] / 255.0;
+                    [c[0], c[1], c[2]]
+                }
                 FrameFillStyle::MetallicBevel => {
                     // Finite-difference surface normal for directional metallic bevel highlight
                     let eps = px_norm * 1.5;
@@ -386,7 +447,8 @@ pub fn generate_procedural_overlay(spec: &ProceduralFrameSpec) -> LoadedOverlay 
                     let slope = (ring_t - 0.5) * 2.0; // -1 inner bevel -> 0 ridge -> +1 outer bevel
                     let directional = (nx * light_x + ny * light_y) * slope;
                     let ridge = 1.0 - (ring_t - 0.45).abs() * 2.0;
-                    let base = lerp_rgb(spec.primary_color, spec.secondary_color, (grad_lin * 0.65 + (1.0 - ridge.max(0.0)) * 0.35).clamp(0.0, 1.0));
+                    let base = lerp_rgba(spec.primary_color, spec.secondary_color, (grad_lin * 0.65 + (1.0 - ridge.max(0.0)) * 0.35).clamp(0.0, 1.0));
+                    fill_a = base[3] / 255.0;
                     let spec_hi = (directional * 0.55 + ridge.max(0.0) * 0.35).clamp(-0.45, 0.75);
                     if spec_hi >= 0.0 {
                         [
@@ -401,7 +463,8 @@ pub fn generate_procedural_overlay(spec: &ProceduralFrameSpec) -> LoadedOverlay 
                 }
                 FrameFillStyle::NeonGlow => {
                     let core = (1.0 - (ring_t - 0.5).abs() * 2.0).clamp(0.0, 1.0).powf(1.6);
-                    let base = lerp_rgb(spec.primary_color, spec.secondary_color, grad_lin);
+                    let base = lerp_rgba(spec.primary_color, spec.secondary_color, grad_lin);
+                    fill_a = base[3] / 255.0;
                     [
                         base[0] + (255.0 - base[0]) * core * 0.72,
                         base[1] + (255.0 - base[1]) * core * 0.72,
@@ -416,8 +479,8 @@ pub fn generate_procedural_overlay(spec: &ProceduralFrameSpec) -> LoadedOverlay 
                 let pin_w = 0.065;
                 if pin_dist < pin_w {
                     let pin_t = 1.0 - (pin_dist / pin_w);
-                    for c in 0..3 {
-                        rgb[c] = rgb[c] * (1.0 - 0.38 * pin_t) + 255.0 * 0.16 * pin_t;
+                    for ch in &mut rgb {
+                        *ch = *ch * (1.0 - 0.38 * pin_t) + 255.0 * 0.16 * pin_t;
                     }
                 }
             }
@@ -426,8 +489,8 @@ pub fn generate_procedural_overlay(spec: &ProceduralFrameSpec) -> LoadedOverlay 
             if outer_stroke > 0.0 && d_outer > -outer_stroke {
                 let st = smoothstep(-outer_stroke - aa, -outer_stroke + aa, d_outer);
                 let sa = (spec.outer_stroke_color[3] as f32 / 255.0) * st;
-                for c in 0..3 {
-                    rgb[c] = rgb[c] * (1.0 - sa) + spec.outer_stroke_color[c] as f32 * sa;
+                for (ch, &sc) in rgb.iter_mut().zip(&spec.outer_stroke_color[..3]) {
+                    *ch = *ch * (1.0 - sa) + sc as f32 * sa;
                 }
             }
             if inner_stroke > 0.0 && d_inner < inner_stroke {
@@ -438,7 +501,7 @@ pub fn generate_procedural_overlay(spec: &ProceduralFrameSpec) -> LoadedOverlay 
                 }
             }
 
-            let a = (ring_cov * (spec.primary_color[3] as f32 / 255.0) * 255.0)
+            let a = (ring_cov * fill_a * 255.0)
                 .round()
                 .clamp(0.0, 255.0) as u8;
             frame.put_pixel(
@@ -454,24 +517,8 @@ pub fn generate_procedural_overlay(spec: &ProceduralFrameSpec) -> LoadedOverlay 
         }
     }
 
-    // Neon Glow bloom halo OR drop shadow behind the crisp frame
-    let final_frame = if spec.fill_style == FrameFillStyle::NeonGlow {
-        let mut glow_src = RgbaImage::from_pixel(size, size, Rgba([0, 0, 0, 0]));
-        for (px, dst) in frame.pixels().zip(glow_src.pixels_mut()) {
-            if px[3] > 0 {
-                *dst = Rgba([
-                    spec.primary_color[0],
-                    spec.primary_color[1],
-                    spec.primary_color[2],
-                    px[3],
-                ]);
-            }
-        }
-        let sigma = (size as f32 * 0.022).max(2.0);
-        let mut blurred = gaussian_blur_rgba(&glow_src, sigma);
-        composite_over(&mut blurred, &frame);
-        blurred
-    } else if spec.drop_shadow {
+    // Allow combining NeonGlow halo AND drop shadow sequentially!
+    let mut final_frame = if spec.drop_shadow {
         let mut shadow_src = RgbaImage::from_pixel(size, size, Rgba([0, 0, 0, 0]));
         let offset = (size as f32 * 0.012).round() as i32;
         for y in 0..size {
@@ -492,12 +539,33 @@ pub fn generate_procedural_overlay(spec: &ProceduralFrameSpec) -> LoadedOverlay 
             }
         }
         let sigma = (size as f32 * 0.014).max(1.5);
-        let mut blurred = gaussian_blur_rgba(&shadow_src, sigma);
-        composite_over(&mut blurred, &frame);
-        blurred
+        gaussian_blur_rgba(&shadow_src, sigma)
     } else {
-        frame
+        RgbaImage::from_pixel(size, size, Rgba([0, 0, 0, 0]))
     };
+
+    if spec.fill_style == FrameFillStyle::NeonGlow {
+        let mut glow_src = RgbaImage::from_pixel(size, size, Rgba([0, 0, 0, 0]));
+        for (px, dst) in frame.pixels().zip(glow_src.pixels_mut()) {
+            if px[3] > 0 {
+                *dst = Rgba([
+                    spec.primary_color[0],
+                    spec.primary_color[1],
+                    spec.primary_color[2],
+                    px[3],
+                ]);
+            }
+        }
+        let sigma = (size as f32 * 0.022).max(2.0);
+        let blurred = gaussian_blur_rgba(&glow_src, sigma);
+        composite_over(&mut final_frame, &blurred);
+    }
+
+    if spec.drop_shadow || spec.fill_style == FrameFillStyle::NeonGlow {
+        composite_over(&mut final_frame, &frame);
+    } else {
+        final_frame = frame;
+    }
 
     LoadedOverlay {
         overlay_rgba: final_frame,
@@ -714,11 +782,12 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 }
 
 #[inline]
-fn lerp_rgb(a: [u8; 4], b: [u8; 4], t: f32) -> [f32; 3] {
+fn lerp_rgba(a: [u8; 4], b: [u8; 4], t: f32) -> [f32; 4] {
     [
         a[0] as f32 * (1.0 - t) + b[0] as f32 * t,
         a[1] as f32 * (1.0 - t) + b[1] as f32 * t,
         a[2] as f32 * (1.0 - t) + b[2] as f32 * t,
+        a[3] as f32 * (1.0 - t) + b[3] as f32 * t,
     ]
 }
 

@@ -20,6 +20,7 @@ zip.workspace = true
 ab_glyph.workspace = true
 gif.workspace = true
 image-webp.workspace = true
+zenwebp.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 directories.workspace = true

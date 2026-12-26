@@ -46,12 +46,15 @@ pub fn draw_export_hub(app: &mut TokenToolApp, ctx: &egui::Context, ui: &mut Ui)
                                     Vec2::new(card_w, 44.0),
                                     Sense::click(),
                                 );
-                                let fill = if resp.hovered() {
+                                let active = app.active_vtt_preset == Some(preset);
+                                let fill = if active {
+                                    theme::ACCENT_SUBTLE
+                                } else if resp.hovered() {
                                     theme::BG_CONTROL_HOVER
                                 } else {
                                     theme::BG_CONTROL
                                 };
-                                let stroke = if resp.hovered() {
+                                let stroke = if active || resp.hovered() {
                                     Stroke::new(1.0_f32, theme::ACCENT)
                                 } else {
                                     Stroke::new(1.0_f32, theme::STROKE)
@@ -68,8 +71,23 @@ pub fn draw_export_hub(app: &mut TokenToolApp, ctx: &egui::Context, ui: &mut Ui)
                                     Align2::LEFT_CENTER,
                                     i18n.t(preset.label()),
                                     FontId::proportional(11.5),
-                                    theme::TEXT_STRONG,
+                                    if active {
+                                        theme::ICON_ACTIVE
+                                    } else {
+                                        theme::TEXT_STRONG
+                                    },
                                 );
+                                if preset == VttExportPreset::FoundryDynamicRing
+                                    || app.auto_download_vtt_preset
+                                {
+                                    ui.painter().text(
+                                        Pos2::new(rect.right() - 7.0, rect.top() + 13.0),
+                                        Align2::RIGHT_CENTER,
+                                        "⬇",
+                                        FontId::proportional(10.0),
+                                        theme::ACCENT,
+                                    );
+                                }
                                 ui.painter().text(
                                     Pos2::new(rect.left() + 8.0, rect.top() + 30.0),
                                     Align2::LEFT_CENTER,
@@ -80,13 +98,25 @@ pub fn draw_export_hub(app: &mut TokenToolApp, ctx: &egui::Context, ui: &mut Ui)
                                 if resp.clicked() {
                                     app.apply_vtt_export_preset(ctx, preset);
                                     if preset == VttExportPreset::FoundryDynamicRing {
-                                        app.open_foundry_ring_save_async(ctx);
+                                        if app.portrait_image.is_some() {
+                                            app.open_foundry_ring_save_async(ctx);
+                                        }
+                                    } else if app.auto_download_vtt_preset {
+                                        app.save_token_dialog(ctx);
                                     }
                                 }
                             }
                         });
                         ui.add_space(5.0);
                     }
+                    ui.checkbox(
+                        &mut app.auto_download_vtt_preset,
+                        if crate::platform_rt::is_web() {
+                            i18n.t("Auto-download when clicking a preset")
+                        } else {
+                            i18n.t("Auto-save when clicking a preset")
+                        },
+                    );
                 },
             );
 
@@ -114,19 +144,22 @@ pub fn draw_export_hub(app: &mut TokenToolApp, ctx: &egui::Context, ui: &mut Ui)
                     }
 
                     ui.add_space(6.0);
+                    let rptok_on = app.config.save_options.export_rptok;
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(i18n.t("Format"))
                                 .size(11.0)
                                 .color(theme::TEXT_DIM),
                         );
-                        if widgets::format_combo(
-                            ui,
-                            "export_hub_fmt",
-                            &mut app.config.save_options.token_format,
-                        ) {
-                            app.preview_dirty = true;
-                        }
+                        ui.add_enabled_ui(!rptok_on, |ui| {
+                            if widgets::format_combo(
+                                ui,
+                                "export_hub_fmt",
+                                &mut app.config.save_options.token_format,
+                            ) {
+                                app.preview_dirty = true;
+                            }
+                        });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let est = match app.preview_est_bytes {
                                 Some(b) if b >= 1024 * 1024 => {
@@ -149,7 +182,7 @@ pub fn draw_export_hub(app: &mut TokenToolApp, ctx: &egui::Context, ui: &mut Ui)
                         });
                     });
 
-                    if app.config.save_options.token_format == OutputImageFormat::Jpg {
+                    if !rptok_on && app.config.save_options.token_format == OutputImageFormat::Jpg {
                         ui.add_space(5.0);
                         let mut q = app.config.composition.export_quality as u32;
                         if widgets::scrub_bar_u32(
@@ -163,12 +196,56 @@ pub fn draw_export_hub(app: &mut TokenToolApp, ctx: &egui::Context, ui: &mut Ui)
                             app.config.composition.export_quality = q.clamp(30, 100) as u8;
                             app.preview_dirty = true;
                         }
-                    } else if app.config.save_options.token_format == OutputImageFormat::Webp {
                         ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(i18n.t("JPG Matte Background"))
+                                    .size(10.5)
+                                    .color(theme::TEXT_DIM),
+                            );
+                            let [mr, mg, mb] = app.config.save_options.jpg_matte_rgb;
+                            let mut col = Color32::from_rgb(mr, mg, mb);
+                            if egui::color_picker::color_edit_button_srgba(
+                                ui,
+                                &mut col,
+                                egui::color_picker::Alpha::Opaque,
+                            )
+                            .changed()
+                            {
+                                app.config.save_options.jpg_matte_rgb =
+                                    [col.r(), col.g(), col.b()];
+                                app.preview_dirty = true;
+                            }
+                        });
                         ui.label(
-                            RichText::new(i18n.t("Lossless RGBA WebP (full alpha preserved)"))
+                            RichText::new(i18n.t("Warning: JPG removes transparency!"))
                                 .size(10.0)
-                                .color(theme::TEXT_MUTED),
+                                .color(theme::STATUS_WARN),
+                        );
+                    } else if !rptok_on
+                        && app.config.save_options.token_format == OutputImageFormat::Webp
+                    {
+                        ui.add_space(5.0);
+                        let mut q = app.config.composition.export_quality as u32;
+                        if widgets::scrub_bar_u32(
+                            ui,
+                            "exp_webp_quality",
+                            i18n.t("WebP Quality"),
+                            &mut q,
+                            1..=100,
+                            "%",
+                        ) {
+                            app.config.composition.export_quality = q.clamp(1, 100) as u8;
+                            app.preview_dirty = true;
+                        }
+                        ui.label(
+                            RichText::new(if app.config.composition.export_quality >= 100 {
+                                i18n.t("Lossless RGBA WebP (full alpha preserved)")
+                            } else {
+                                i18n.t("100% = Lossless")
+                            })
+                            .size(10.0)
+                            .color(theme::TEXT_MUTED),
                         );
                     }
 
@@ -185,12 +262,24 @@ pub fn draw_export_hub(app: &mut TokenToolApp, ctx: &egui::Context, ui: &mut Ui)
                                     .size(11.0)
                                     .color(theme::TEXT_DIM),
                             );
-                            ui.add(
-                                egui::TextEdit::singleline(
-                                    &mut app.config.save_options.file_name_suffix,
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(
+                                        &mut app.config.save_options.file_name_suffix,
+                                    )
+                                    .desired_width(72.0),
                                 )
-                                .desired_width(72.0),
-                            );
+                                .changed()
+                            {
+                                app.config.save_options.file_name_suffix = app
+                                    .config
+                                    .save_options
+                                    .file_name_suffix
+                                    .chars()
+                                    .filter(|c| c.is_ascii_digit())
+                                    .take(8)
+                                    .collect();
+                            }
                         });
                     }
 
@@ -205,13 +294,18 @@ pub fn draw_export_hub(app: &mut TokenToolApp, ctx: &egui::Context, ui: &mut Ui)
                         app.preview_dirty = true;
                     }
 
-                    ui.checkbox(
-                        &mut app.config.save_options.export_rptok,
-                        i18n.t("Export / drag as MapTool .rptok archive"),
-                    )
-                    .on_hover_text(i18n.t(
-                        "Packages token and portrait images inside a MapTool-compatible .rptok ZIP",
-                    ));
+                    if ui
+                        .checkbox(
+                            &mut app.config.save_options.export_rptok,
+                            i18n.t("Export / drag as MapTool .rptok archive"),
+                        )
+                        .on_hover_text(i18n.t(
+                            "Packages token and portrait images inside a MapTool-compatible .rptok ZIP",
+                        ))
+                        .changed()
+                    {
+                        app.preview_dirty = true;
+                    }
 
                     ui.add_space(10.0);
 
@@ -283,7 +377,8 @@ pub fn draw_export_hub(app: &mut TokenToolApp, ctx: &egui::Context, ui: &mut Ui)
                 },
             );
 
-            // 3. Collapsible Portrait & Drag-Out Rules (100% Legacy Parity)
+            // 3. Collapsible Portrait & Drag-Out Rules (desktop only — browsers cannot drag files out)
+            #[cfg(not(target_arch = "wasm32"))]
             widgets::collapsible_section(
                 ui,
                 "exp_portrait_rules",
@@ -326,10 +421,16 @@ pub fn draw_export_hub(app: &mut TokenToolApp, ctx: &egui::Context, ui: &mut Ui)
                                     .size(11.0)
                                     .color(theme::TEXT_DIM),
                             );
-                            ui.add(
-                                egui::TextEdit::singleline(&mut so.portrait_name_suffix)
-                                    .desired_width(110.0),
-                            );
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut so.portrait_name_suffix)
+                                        .desired_width(110.0),
+                                )
+                                .changed()
+                            {
+                                so.portrait_name_suffix =
+                                    strip_invalid_filename_chars(&so.portrait_name_suffix);
+                            }
                         });
                     });
 

@@ -4,6 +4,8 @@ use regex::Regex;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+const MAX_CLEAN_FILENAME_BYTES: usize = 180;
+
 /// Characters disallowed in filenames on Windows/macOS/Linux (preserves Unicode accents like `Dragão`).
 #[inline]
 fn is_forbidden_filename_char(c: char) -> bool {
@@ -12,6 +14,18 @@ fn is_forbidden_filename_char(c: char) -> bool {
             c,
             '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'
         )
+}
+
+/// Unicode BiDi override/isolate controls that can spoof file extensions (Trojan Source / RTLO).
+#[inline]
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200E}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+    )
 }
 
 fn is_windows_reserved_stem(name: &str) -> bool {
@@ -44,22 +58,36 @@ fn is_windows_reserved_stem(name: &str) -> bool {
     )
 }
 
-/// Live-typing sanitizer: strips only OS-forbidden characters (`<>:"/\|?*` and control chars)
+/// Live-typing sanitizer: strips only OS-forbidden characters (`<>:"/\|?*`, control & BiDi chars)
 /// while keeping Unicode letters/accents (`Dragão`, `Ameaça`) and spaces intact during editing.
 pub fn strip_invalid_filename_chars(raw: &str) -> String {
     raw.chars()
+        .filter(|c| !is_bidi_control(*c))
         .map(|c| if is_forbidden_filename_char(c) { '_' } else { c })
         .collect()
 }
 
-/// Exact URL basename extraction regex from `FileSaveUtil.searchURL`.
+/// Exact URL basename extraction regex from `FileSaveUtil.searchURL` (run after percent-decoding).
 fn url_image_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"([\w-]+)\.(?i:psd|png|gif|jpg|jpeg|bmp|webp)").unwrap())
+    RE.get_or_init(|| Regex::new(r"([\w -]+)\.(?i:psd|png|gif|jpg|jpeg|jfif|bmp|webp|tif|tiff)$").unwrap())
+}
+
+/// Truncate a string to at most `max_bytes` bytes on a UTF-8 char boundary.
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 /// URL-decodes UTF-8, replaces OS-forbidden filename characters with `_` (preserving Unicode accents),
-/// strips trailing Windows dots/spaces, blocks `.`/`..`, and neutralizes Windows reserved device names.
+/// strips BiDi controls & trailing Windows dots/spaces, clamps to 180 UTF-8 bytes, blocks `.`/`..`,
+/// and neutralizes Windows reserved device names.
 pub fn clean_file_name(raw: &str) -> String {
     let decoded = percent_decode_str(raw).decode_utf8_lossy();
     let replaced = strip_invalid_filename_chars(&decoded);
@@ -67,28 +95,39 @@ pub fn clean_file_name(raw: &str) -> String {
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         return String::new();
     }
-    if is_windows_reserved_stem(trimmed) {
-        format!("_{trimmed}")
+    let capped = truncate_utf8_bytes(trimmed, MAX_CLEAN_FILENAME_BYTES)
+        .trim_end_matches([' ', '.']);
+    if capped.is_empty() || capped == "." || capped == ".." {
+        return String::new();
+    }
+    if is_windows_reserved_stem(capped) {
+        format!("_{capped}")
     } else {
-        trimmed.to_string()
+        capped.to_string()
     }
 }
 
-/// Extracts an image stem from a URL (matching `FileSaveUtil.searchURL`).
+/// Extracts an image stem from a URL (decoding percent-encoding BEFORE matching regex so
+/// `Red%20Dragon.png` extracts `"Red Dragon"` cleanly).
 pub fn search_url(url: &str) -> String {
-    if let Some(caps) = url_image_regex().captures(url) {
-        if let Some(m) = caps.get(1) {
-            return clean_file_name(m.as_str());
-        }
-    }
-    let last_segment = url
-        .split('?')
+    let no_frag_query = url
+        .split('#')
         .next()
         .unwrap_or(url)
-        .rsplit('/')
+        .split('?')
         .next()
-        .unwrap_or(DEFAULT_TOKEN_NAME);
-    let stem = Path::new(last_segment)
+        .unwrap_or(url);
+    let last_segment_raw = no_frag_query.rsplit('/').next().unwrap_or(DEFAULT_TOKEN_NAME);
+    let last_segment = percent_decode_str(last_segment_raw).decode_utf8_lossy();
+    if let Some(caps) = url_image_regex().captures(&last_segment) {
+        if let Some(m) = caps.get(1) {
+            let cleaned = clean_file_name(m.as_str());
+            if !cleaned.is_empty() {
+                return cleaned;
+            }
+        }
+    }
+    let stem = Path::new(last_segment.as_ref())
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or(DEFAULT_TOKEN_NAME);
@@ -107,10 +146,15 @@ pub fn format_numbered_stem(base_name: &str, suffix_text: &str) -> (String, Stri
     } else {
         base_name
     };
-    let width = suffix_text.len().max(1);
-    let current: u64 = suffix_text.trim().parse().unwrap_or(0);
+    let digits: String = suffix_text
+        .chars()
+        .filter(|c| c.is_ascii_digit())
+        .take(8)
+        .collect();
+    let width = digits.len().clamp(1, 8);
+    let current: u64 = digits.parse().unwrap_or(0);
     let stem = format!("{base}_{current:0width$}");
-    let next_suffix = format!("{:0width$}", current + 1);
+    let next_suffix = format!("{:0width$}", current.saturating_add(1));
     (stem, next_suffix)
 }
 

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 pub const SUPPORTED_LOCALES: &[(&str, &str)] = &[
     ("en", "English"),
@@ -9,7 +10,7 @@ pub const SUPPORTED_LOCALES: &[(&str, &str)] = &[
 #[derive(Clone, Debug)]
 pub struct I18n {
     locale: String,
-    strings: HashMap<String, String>,
+    strings: Arc<HashMap<String, String>>,
 }
 
 impl Default for I18n {
@@ -34,7 +35,7 @@ impl I18n {
         }
         Self {
             locale: "en".to_string(),
-            strings: s,
+            strings: Arc::new(s),
         }
     }
 
@@ -44,27 +45,30 @@ impl I18n {
         i18n.locale = canonical.clone();
 
         if canonical == "pt_BR" {
+            let map = Arc::make_mut(&mut i18n.strings);
             for &(k, v) in DEFAULT_PT_BR_STRINGS {
-                i18n.strings.insert(k.to_string(), v.to_string());
+                map.insert(k.to_string(), v.to_string());
             }
             return i18n;
         }
 
-        if let Some(jimg) = jimage_path {
-            let entry = if canonical == "en" {
-                "net/rptools/tokentool/i18n/TokenTool.properties".to_string()
-            } else {
-                format!("net/rptools/tokentool/i18n/TokenTool_{canonical}.properties")
-            };
-            if let Ok(Some(bytes)) = crate::jimage::extract_jimage_entry(jimg, &entry) {
-                let text = String::from_utf8_lossy(&bytes);
-                i18n.parse_properties(&text);
+        // Do not overwrite modern DEFAULT_EN_STRINGS with legacy JavaFX TokenTool.properties.
+        // Only consult JImage for non-EN/non-PT_BR locale overrides.
+        let raw_lower = locale.trim().to_ascii_lowercase().replace('-', "_");
+        if raw_lower != "en" && raw_lower != "en_us" && raw_lower != "en_gb" && !raw_lower.is_empty() {
+            if let Some(jimg) = jimage_path {
+                let entry = format!("net/rptools/tokentool/i18n/TokenTool_{raw_lower}.properties");
+                if let Ok(Some(bytes)) = crate::jimage::extract_jimage_entry(jimg, &entry) {
+                    let text = String::from_utf8_lossy(&bytes);
+                    i18n.parse_properties(&text);
+                }
             }
         }
         i18n
     }
 
     pub fn parse_properties(&mut self, text: &str) {
+        let map = Arc::make_mut(&mut self.strings);
         for raw_line in text.lines() {
             let line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
@@ -73,7 +77,7 @@ impl I18n {
             if let Some((k, v)) = line.split_once('=') {
                 let key = k.trim().to_string();
                 let val = unescape_java_property(v.trim_start());
-                self.strings.insert(key, val);
+                map.insert(key, val);
             }
         }
     }
@@ -388,21 +392,21 @@ const DEFAULT_PT_BR_STRINGS: &[(&str, &str)] = &[
     ("Zoom Out Viewport (Ctrl+-)", "Reduzir Visualização (Ctrl+-)"),
     ("Auto-fit frame comfortably to screen (Ctrl+0)", "Ajustar Moldura à Tela — Auto (Ctrl+0)"),
     ("Actual output pixels 100% (Ctrl+1)", "Tamanho Real 1:1 — 100% (Ctrl+1)"),
-    ("Ctrl+Wheel view zoom  •  Wheel layer  •  Shift+Wheel rotate", "Ctrl+Roda: zoom da tela  •  Roda: retrato  •  Shift+Roda: girar"),
+    ("Right-Drag pan view  •  Ctrl+Wheel zoom  •  Wheel layer  •  Shift+Wheel rotate", "Botão Direito: mover tela  •  Ctrl+Roda: zoom  •  Roda: retrato  •  Shift+Roda: girar"),
     ("Move / Transform (1) — Drag to pan, Scroll to zoom, Shift+Scroll to rotate", "Mover / Transformar (1) — Arraste para mover, Roda p/ zoom, Shift+Roda p/ girar"),
-    ("3D Pop-Out Brush (2) — Paint portrait regions to break OVER the frame border", "Pincel 3D Pop-Out (2) — Pinte áreas do retrato para sobressair SOBRE a moldura"),
-    ("Clip Brush (3) — Push popped-out regions back behind the frame border", "Pincel de Recorte (3) — Devolve regiões sobressaindo para trás da moldura"),
-    ("Pop-Out Lasso (4) — Click polygon vertices around head/weapon; Right-Click or Enter to pop out", "Laço Pop-Out (4) — Clique nos vértices ao redor da cabeça/arma; Botão Direito ou Enter p/ aplicar"),
-    ("Magic Wand (5) — Click background color to erase (Shift+Click restores)", "Varinha Mágica (5) — Clique na cor de fundo para apagar (Shift+Clique restaura)"),
-    ("Eraser Brush (6) — Manually erase portrait background pixels", "Borracha (6) — Apaga manualmente o fundo do retrato"),
-    ("Restore Brush (7) — Restore erased portrait pixels", "Restaurar (7) — Restaura pixels apagados do retrato"),
-    ("Drag pan  •  Wheel zoom  •  Shift+Wheel rotate  •  Arrows nudge", "Arrastar: mover  •  Roda: zoom  •  Shift+Roda: girar  •  Setas: ajuste fino"),
-    ("Paint over border to 3D Pop-Out  •  Alt+Wheel brush size", "Pinte sobre a borda p/ efeito 3D Pop-Out  •  Alt+Roda: tamanho"),
-    ("Paint to push subject behind border  •  Alt+Wheel size", "Pinte para recuar atrás da borda  •  Alt+Roda: tamanho"),
-    ("Click polygon vertices  •  Right-Click or Enter to apply", "Clique nos vértices do polígono  •  Botão Direito ou Enter p/ aplicar"),
+    ("3D Pop-Out (2) — Bring portrait regions OVER the frame (Brush / Polygon / Freehand Lasso)", "3D Pop-Out (2) — Trazer áreas do retrato SOBRE a moldura (Pincel / Polígono / Laço Livre)"),
+    ("Clip / Behind Frame (3) — Push regions back BEHIND the frame (Brush / Polygon / Freehand Lasso)", "Recorte / Atrás da Moldura (3) — Empurrar áreas para TRÁS da moldura (Pincel / Polígono / Laço Livre)"),
+    ("Pop-Out / Clip Lasso (4) — Trace polygon to bring IN FRONT or send BEHIND the frame", "Laço Pop-Out / Recorte (4) — Trace polígono p/ trazer À FRENTE ou enviar ATRÁS da moldura"),
+    ("Magic Wand (5) — Edge-aware color cutout (Shift+Click restores; optional Lasso fence)", "Varinha Mágica (5) — Recorte por cor c/ detecção de bordas (Shift+Clique restaura; Cerca Laço opcional)"),
+    ("Eraser (6) — Erase background pixels (Brush / Polygon / Freehand Lasso)", "Borracha (6) — Apagar pixels do fundo (Pincel / Polígono / Laço Livre)"),
+    ("Restore (7) — Restore erased pixels (Brush / Polygon / Freehand Lasso)", "Restaurar (7) — Restaurar pixels apagados (Pincel / Polígono / Laço Livre)"),
+    ("Paint mask  •  Alt+Wheel or [ / ] size  •  Inner ring = 100% core", "Pintar máscara  •  Alt+Roda ou [ / ] tamanho  •  Anel interno = núcleo 100%"),
+    ("Click polygon vertices  •  Right-Click or Enter to fill  •  Esc cancels", "Clique nos vértices do polígono  •  Botão Direito ou Enter p/ preencher  •  Esc cancela"),
+    ("Hold Left-Click & trace loop  •  Release to apply", "Segure Botão Esq. e trace o contorno  •  Solte p/ aplicar"),
+    ("Click vertices  •  Right-Click/Enter = Pop-Out (Shift = Send Behind)", "Clique nos vértices  •  Botão Dir./Enter = Pop-Out (Shift = Atrás)"),
+    ("Draw Lasso fence around target area  •  Right-Click/Enter locks fence", "Trace uma cerca de Laço na área alvo  •  Botão Dir./Enter trava a cerca"),
+    ("Click inside cyan fence to Wand-erase (Shift+Click restores, Esc clears fence)", "Clique dentro da cerca ciano p/ apagar (Shift+Clique restaura, Esc limpa cerca)"),
     ("Click background color to erase  •  Shift+Click restores", "Clique na cor de fundo p/ apagar  •  Shift+Clique restaura"),
-    ("Paint to erase portrait background  •  Alt+Wheel size", "Pinte para apagar o fundo do retrato  •  Alt+Roda: tamanho"),
-    ("Paint to restore erased portrait  •  Alt+Wheel size", "Pinte para restaurar o retrato apagado  •  Alt+Roda: tamanho"),
 
     // Right Inspector (Create & Cutout/FX)
     ("INSPECTOR", "INSPETOR"),
@@ -490,6 +494,92 @@ const DEFAULT_PT_BR_STRINGS: &[(&str, &str)] = &[
     ("Remove BG", "Remover Fundo"),
     ("Load Portrait...", "Carregar Retrato..."),
     ("Remove Portrait", "Remover Retrato"),
+    ("New Token", "Novo Token"),
+    ("Started a new blank token", "Novo token em branco iniciado"),
+    ("Open Project (.ttproj)...", "Abrir Projeto (.ttproj)..."),
+    ("Save Project (.ttproj)...", "Salvar Projeto (.ttproj)..."),
+    ("Export Area", "Área de Exportação"),
+    ("POP-OUT / UNCLIPPED", "POP-OUT / SEM RECORTE"),
+    ("+ Print", "+ Folha"),
+    (
+        "Add current token at 300 DPI directly to the Print Sheet queue",
+        "Adiciona o token atual em 300 DPI direto na fila da Folha de Impressão",
+    ),
+    ("Number copies (1, 2, 3...)", "Numerar cópias (1, 2, 3...)"),
+    (
+        "Adds a crisp 1..N tracking badge to duplicate copies for tabletop initiative/HP",
+        "Adiciona numeração 1..N nas cópias repetidas para controlar iniciativa e PV na mesa",
+    ),
+    (
+        "Low resolution for 300 DPI print at this size. Use a higher-res image or smaller base for crisp printing.",
+        "Resolução baixa para impressão 300 DPI neste tamanho. Use uma imagem maior ou base menor para impressão nítida.",
+    ),
+    ("Auto-download when clicking a preset", "Baixar automaticamente ao clicar no preset"),
+    ("Auto-save when clicking a preset", "Salvar automaticamente ao clicar no preset"),
+    (
+        "Foundry VTT (Optimized: 280px • 16fps)",
+        "Foundry VTT (Otimizado: 280px • 16fps)",
+    ),
+    (
+        "Lightweight smooth looping WebP tuned for fast Foundry VTT loading",
+        "WebP animado leve e fluido otimizado para carregar rápido no Foundry VTT",
+    ),
+    ("Est. size", "Tam. est."),
+    (
+        "Large file for VTT — try Foundry VTT (Optimized) above",
+        "Arquivo pesado para VTT — experimente Foundry VTT (Otimizado) acima",
+    ),
+    ("Brush", "Pincel"),
+    ("Polygon", "Polígono"),
+    ("Freehand", "Mão Livre"),
+    ("Circle", "Círculo"),
+    ("Square", "Quadrado"),
+    ("Diamond", "Losango"),
+    ("Feather", "Suavizar"),
+    ("Edge-Aware", "Respeitar Bordas"),
+    (
+        "Stops flood-fill at strong character outlines to prevent leaks",
+        "Trava o preenchimento nas linhas fortes do personagem para evitar vazamentos",
+    ),
+    ("Lasso Fence", "Cerca Laço"),
+    (
+        "Draw a polygon boundary so Magic Wand only affects pixels inside it",
+        "Desenhe um polígono para a Varinha Mágica atuar somente dentro daquela área",
+    ),
+    ("Clear Fence", "Limpar Cerca"),
+    ("Pop-Out (Front)", "Pop-Out (Frente)"),
+    ("Clip (Behind)", "Recortar (Atrás)"),
+    ("Pop-Out:", "Pop-Out:"),
+    ("Top Arch", "Arco Topo"),
+    ("Top & Sides", "Topo e Lados"),
+    ("All Outside", "Tudo Fora"),
+    (
+        "Refine Cutout from Strokes (GrabCut)",
+        "Refinar Recorte pelos Traços (GrabCut)",
+    ),
+    (
+        "Uses your Eraser and Restore strokes as Foreground/Background seeds to snap edges cleanly",
+        "Usa seus traços de Borracha e Restaurar como guia para ajustar as bordas automaticamente",
+    ),
+    ("U2NetP (4.7MB)", "U2NetP (4,7MB)"),
+    ("RMBG-1.4 HD", "RMBG-1.4 HD"),
+    ("Load .onnx...", "Carregar .onnx..."),
+    (
+        "Download fast U2NetP neural ONNX model (~4.7 MB, cached locally)",
+        "Baixa modelo neural rápido U2NetP ONNX (~4,7 MB, salvo localmente)",
+    ),
+    (
+        "Download studio-grade RMBG-1.4 neural ONNX model (~44 MB) — best for painted RPG scenes",
+        "Baixa modelo neural de estúdio RMBG-1.4 (~44 MB) — melhor para ilustrações de RPG com cenário",
+    ),
+    (
+        "Load any local .onnx segmentation model from disk",
+        "Carrega qualquer modelo .onnx local do seu computador",
+    ),
+    ("Swap BG ↔ Portrait", "Trocar Fundo ↔ Retrato"),
+    ("Use BG as Portrait", "Usar Fundo como Retrato"),
+    ("Swapped Background and Portrait layers", "Camadas de Fundo e Retrato trocadas"),
+    ("Moved Background image to Portrait layer", "Imagem de Fundo movida para Retrato"),
     ("Badges & Swarm Variants", "Insígnias e Enxame (Variações)"),
     ("Show Number / Nameplate Badge", "Mostrar Insígnia de Número / Nome"),
     ("Text", "Texto"),
@@ -551,11 +641,9 @@ const DEFAULT_PT_BR_STRINGS: &[(&str, &str)] = &[
     ("Apply to Canvas", "Aplicar ao Canvas"),
     ("FRAME PARAMETERS", "PARÂMETROS DA MOLDURA"),
     ("Geometry & Shape", "Geometria e Forma"),
-    ("Circle", "Círculo"),
     ("Rounded Square", "Quadrado Arredondado"),
     ("Hexagon", "Hexágono"),
     ("Octagon", "Octógono"),
-    ("Diamond", "Losango"),
     ("Heater Shield", "Escudo"),
     ("Output Size", "Tamanho de Saída"),
     ("Border Thickness", "Espessura da Borda"),
@@ -708,6 +796,42 @@ const DEFAULT_PT_BR_STRINGS: &[(&str, &str)] = &[
     ("Token Gap", "Espaço entre Tokens"),
     ("PDF contains 0 pages.", "O PDF contém 0 páginas."),
     ("Using imported GIF frame timings. Pick an effect or click Use Static for procedural tuning.", "Usando os tempos do GIF importado. Escolha um efeito ou clique em Usar Estático para ajustes procedurais."),
+
+    // Phase 2-5 additions & dynamic keys
+    ("A3 (297 × 420 mm)", "A3 (297 × 420 mm)"),
+    ("Move", "Mover"),
+    ("Pop-Out", "Pop-Out"),
+    ("Clip", "Recorte"),
+    ("Lasso", "Laço"),
+    ("Wand", "Varinha"),
+    ("Erase", "Borracha"),
+    ("Token", "Token"),
+    ("Personal / non-commercial use", "Uso pessoal / não-comercial"),
+    ("Center Pop-Out in Grid", "Centralizar Pop-Out no Grid"),
+    ("Clean White Pockets", "Limpar Bolsões Brancos"),
+    ("Cut Guide Shape", "Forma da Guia de Corte"),
+    ("Print Labels", "Imprimir Nomes"),
+    ("50mm Calibration Ruler", "Régua de Calibração 50mm"),
+    ("Standee Height Ratio", "Proporção de Altura"),
+    ("Base Tab Height", "Altura da Base"),
+    ("Base Tab Color", "Cor da Base"),
+    ("Download All ZIP", "Baixar Tudo ZIP"),
+    ("Rename", "Renomear"),
+    ("Rename Overlay", "Renomear Moldura"),
+    ("New name:", "Novo nome:"),
+    ("Move to Folder", "Mover para Pasta"),
+    ("Move to...", "Mover para..."),
+    ("Overwrite existing files", "Sobrescrever arquivos existentes"),
+    ("Apply effect over GIF", "Aplicar efeito sobre o GIF"),
+    ("Apply loop effect over GIF", "Aplicar efeito em loop sobre o GIF"),
+    ("Lossy or lossless RGBA looping WebP for Foundry VTT, Roll20 & Alchemy", "WebP RGBA com ou sem perdas em loop para Foundry VTT, Roll20 e Alchemy"),
+    ("Capture (Enter) | Esc", "Capturar (Enter) | Esc"),
+    ("WebP Quality", "Qualidade WebP"),
+    ("JPG Matte Background", "Fundo Matte JPG"),
+    ("100% = Lossless", "100% = Sem Perdas"),
+    ("Warning: JPG removes transparency!", "Aviso: JPG remove transparência!"),
+    ("Export Swarm", "Exportar Enxame"),
+    ("Warning: scaled down to fit paper (not 1:1)", "Aviso: reduzido para caber no papel (fora de 1:1)"),
 ];
 
 #[cfg(test)]
@@ -725,6 +849,11 @@ mod tests {
             assert_eq!(i18n.t("Frames"), "Molduras");
             assert_eq!(i18n.t("Simple Mode"), "Modo Simples");
             assert_eq!(i18n.t("Switch to Pro Mode"), "Mudar para Modo Pro");
+            assert_eq!(i18n.t("Apply loop effect over GIF"), "Aplicar efeito em loop sobre o GIF");
+            assert_eq!(i18n.t("Move to..."), "Mover para...");
+            assert_eq!(i18n.t("Rename Overlay"), "Renomear Moldura");
+            assert_eq!(i18n.t("New name:"), "Novo nome:");
+            assert_eq!(i18n.t("Capture (Enter) | Esc"), "Capturar (Enter) | Esc");
             assert_eq!(i18n.t("Download Token  (Ctrl+S)"), "Baixar Token  (Ctrl+S)");
             assert_eq!(i18n.t("Unmapped Exact Literal"), "Unmapped Exact Literal");
         }
@@ -735,5 +864,42 @@ mod tests {
         assert_eq!(en.menu("menu.title.file"), "File");
         assert_eq!(en.t("Create"), "Create");
         assert_eq!(en.t("Frames"), "Frames");
+    }
+
+    #[test]
+    fn no_duplicate_keys_and_new_pt_br_keys() {
+        use std::collections::HashSet;
+
+        let mut seen_pt = HashSet::new();
+        let mut dups_pt = Vec::new();
+        for &(k, _) in DEFAULT_PT_BR_STRINGS {
+            if !seen_pt.insert(k) {
+                dups_pt.push(k);
+            }
+        }
+        assert!(dups_pt.is_empty(), "Duplicate PT-BR i18n keys: {dups_pt:?}");
+
+        let mut seen_en = HashSet::new();
+        let mut dups_en = Vec::new();
+        for &(k, _) in DEFAULT_EN_STRINGS {
+            if !seen_en.insert(k) {
+                dups_en.push(k);
+            }
+        }
+        assert!(dups_en.is_empty(), "Duplicate EN i18n keys: {dups_en:?}");
+
+        let pt = I18n::load_for_locale("pt_BR", None);
+        for key in [
+            "WebP Quality",
+            "JPG Matte Background",
+            "100% = Lossless",
+            "Download All ZIP",
+            "Overwrite existing files",
+            "Rename",
+            "Move to Folder",
+        ] {
+            let tr = pt.t(key);
+            assert_ne!(tr, key, "Missing PT-BR translation for '{key}'");
+        }
     }
 }

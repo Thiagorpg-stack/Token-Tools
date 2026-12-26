@@ -6,10 +6,12 @@
     <meta name="color-scheme" content="dark" />
     <meta name="theme-color" content="#0D0D0D" />
     <meta name="description" content="TokenTool — Fast, 100% local WebAssembly VTT Token Studio for RPG portraits, custom frames, 3D pop-outs, batch tokens, printable standees, and animations." />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob: https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src 'self' https: data: blob:; worker-src 'self' blob:; object-src 'none'; base-uri 'self';" />
     <title>TokenTool — VTT Token Studio</title>
     <link data-trunk rel="copy-file" href="assets/brand/logo.svg" />
     <link data-trunk rel="copy-file" href="assets/brand/tokentool.ico" />
     <link data-trunk rel="copy-file" href="assets/brand/apple-touch-icon.png" />
+    <link data-trunk rel="copy-file" href="assets/ai_worker.js" />
     <link rel="icon" type="image/svg+xml" href="./logo.svg" />
     <link rel="icon" href="./tokentool.ico" sizes="any" />
     <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
@@ -92,7 +94,7 @@
     <canvas id="tokentool_canvas"></canvas>
     <div id="loading_overlay" role="status" aria-live="polite">
         <img src="./logo.svg" alt="TokenTool" class="tt-loading-logo" width="64" height="64" />
-        <div class="tt-loading-title">TokenTool <span class="tt-loading-ver">v1.0.0</span></div>
+        <div class="tt-loading-title">TokenTool <span class="tt-loading-ver">v1.0.1</span></div>
         <div class="tt-spinner"></div>
         <div class="tt-loading-sub">Starting WebAssembly studio (100% local in browser)...</div>
     </div>
@@ -130,6 +132,7 @@
                 var k = (e.key || "").toLowerCase();
                 if (
                     k === "s" || k === "o" || k === "p" || k === "e" || k === "m" ||
+                    k === "z" || k === "y" ||
                     k === "=" || k === "+" || k === "-" || k === "0" || k === "1" ||
                     (e.shiftKey && (k === "x" || k === "b" || k === "f" || k === "p" || k === "a"))
                 ) {
@@ -151,6 +154,75 @@
                 e.preventDefault();
             }
         });
+
+        // Local Browser Neural AI delegated to dedicated Web Worker (SHA-384/SHA-256 verified, non-blocking)
+        window.TokenToolNeuralAI = (function () {
+            var worker = null;
+            var nextId = 1;
+            var pending = new Map();
+
+            function ensureWorker() {
+                if (worker) return worker;
+                worker = new Worker("./ai_worker.js");
+                worker.onmessage = function (ev) {
+                    var msg = ev.data || {};
+                    var entry = pending.get(msg.id);
+                    if (!entry) return;
+                    pending.delete(msg.id);
+                    if (msg.ok) {
+                        entry.resolve(msg.result);
+                    } else {
+                        entry.reject(new Error(msg.error || "AI worker error"));
+                    }
+                };
+                worker.onerror = function (err) {
+                    var msg = (err && err.message) ? err.message : "AI worker crashed";
+                    pending.forEach(function (entry) { entry.reject(new Error(msg)); });
+                    pending.clear();
+                    try { worker.terminate(); } catch (_) {}
+                    worker = null;
+                };
+                return worker;
+            }
+
+            function callWorker(payload, transfer) {
+                return new Promise(function (resolve, reject) {
+                    var id = nextId++;
+                    payload.id = id;
+                    pending.set(id, { resolve: resolve, reject: reject });
+                    try {
+                        ensureWorker().postMessage(payload, transfer || []);
+                    } catch (err) {
+                        pending.delete(id);
+                        reject(err);
+                    }
+                });
+            }
+
+            return {
+                hasCachedModel: function () {
+                    return callWorker({ op: "hasCachedModel" });
+                },
+                saveModelBytes: function (name, uint8) {
+                    var copy = new Uint8Array(uint8);
+                    return callWorker(
+                        { op: "saveModelBytes", name: String(name || "custom.onnx"), bytes: copy },
+                        [copy.buffer]
+                    );
+                },
+                downloadModel: function (kind) {
+                    return callWorker({ op: "downloadModel", kind: String(kind || "u2netp") });
+                },
+                runInference: function (rgbaBytes, width, height) {
+                    var copy = new Uint8Array(rgbaBytes.byteLength);
+                    copy.set(rgbaBytes);
+                    return callWorker(
+                        { op: "runInference", rgbaBytes: copy, width: width, height: height },
+                        [copy.buffer]
+                    );
+                }
+            };
+        })();
     </script>
 </body>
 </html>

@@ -5,7 +5,7 @@ pub mod jimage;
 pub use defaults::{
     builtin_overlay_pack_specs, default_demo_overlay, default_demo_portrait,
     discover_installed_jimage, restore_default_overlays, seed_builtin_overlay_packs,
-    web_starter_overlays,
+    web_starter_overlay_hd, web_starter_overlays,
 };
 pub use i18n::I18n;
 pub use jimage::{extract_jimage_entry, extract_overlays_from_jimage};

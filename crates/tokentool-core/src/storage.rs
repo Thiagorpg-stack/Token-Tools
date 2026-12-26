@@ -1,9 +1,12 @@
-use crate::model::{AppConfig, StylePreset};
+use crate::model::{is_unsafe_unc_path, AppConfig, StylePreset};
+use crate::overlay::{atomic_write_bytes, read_file_bounded};
 #[cfg(not(target_arch = "wasm32"))]
 use directories::{BaseDirs, ProjectDirs};
 use std::cmp::Ordering;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+const MAX_CONFIG_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Resolved filesystem paths for TokenTool Rust.
 /// Reads `~/.tokentool-rptools/overlays` by default so existing Java TokenTool overlays work immediately!
@@ -36,6 +39,7 @@ impl AppPaths {
         #[cfg(target_arch = "wasm32")]
         let config_dir = rptools_home.clone();
         let overlays_dir = custom_overlay_dir
+            .filter(|p| !p.as_os_str().is_empty() && !is_unsafe_unc_path(p))
             .map(Path::to_path_buf)
             .unwrap_or_else(|| rptools_home.join("overlays"));
         let cache_dir = rptools_home.join("cache");
@@ -82,6 +86,10 @@ impl AppPaths {
     pub fn custom_overlays_dir(&self) -> PathBuf {
         self.overlays_dir.join("Custom")
     }
+
+    pub fn last_session_project_path(&self) -> PathBuf {
+        self.cache_dir.join("last_session.ttproj")
+    }
 }
 
 pub fn config_to_toml_string(cfg: &AppConfig) -> Result<String, String> {
@@ -105,34 +113,30 @@ pub fn style_preset_from_toml_string(text: &str) -> Result<StylePreset, String> 
 }
 
 pub fn load_config(paths: &AppPaths) -> AppConfig {
-    match fs::read_to_string(&paths.config_file) {
-        Ok(text) => config_from_toml_string(&text),
-        Err(_) => AppConfig::default(),
+    match read_file_bounded(&paths.config_file, MAX_CONFIG_FILE_BYTES)
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+    {
+        Some(text) => config_from_toml_string(&text),
+        None => AppConfig::default(),
     }
 }
 
 pub fn save_config(paths: &AppPaths, cfg: &AppConfig) -> std::io::Result<()> {
-    if let Some(parent) = paths.config_file.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let toml_str = config_to_toml_string(cfg)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-    fs::write(&paths.config_file, toml_str)
+    let toml_str = config_to_toml_string(cfg).map_err(std::io::Error::other)?;
+    atomic_write_bytes(&paths.config_file, toml_str.as_bytes())
 }
 
 pub fn save_style_preset(path: &Path, preset: &StylePreset) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    let toml_str = style_preset_to_toml_string(preset)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-    fs::write(path, toml_str)
+    let toml_str = style_preset_to_toml_string(preset).map_err(std::io::Error::other)?;
+    atomic_write_bytes(path, toml_str.as_bytes())
 }
 
 pub fn load_style_preset(path: &Path) -> std::io::Result<StylePreset> {
-    let text = fs::read_to_string(path)?;
+    let bytes = read_file_bounded(path, MAX_CONFIG_FILE_BYTES)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    let text = String::from_utf8(bytes)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     style_preset_from_toml_string(&text)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }

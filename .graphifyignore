@@ -1,0 +1,24 @@
+# Graphify ignore rules for tokentool-rs
+graphify-out/
+
+# Build, tooling, test, and packaging outputs
+target/
+.tools/
+e2e-output/
+dist-web/
+web-models/
+release/
+
+# Tiny UI toolbar raster icons (already modeled structurally via AppIcon in src/icons.rs)
+crates/tokentool-app/assets/icons/*.png
+crates/tokentool-app/assets/icons/LICENSE-SPECTRUM-ICONS.txt
+
+# Binary weights, compiled artifacts, and archives
+*.onnx
+*.wasm
+*.rptok
+*.ico
+*.exe
+*.dll
+*.zip
+*.log

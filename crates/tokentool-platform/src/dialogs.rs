@@ -68,14 +68,15 @@ pub fn pick_save_token(
         .set_title("Save as Image")
         .set_file_name(initial_file_name);
 
+    // Put `.rptok` FIRST when exporting MapTool tokens so Windows Save dialog doesn't append `.webp`.
+    if include_rptok {
+        dlg = dlg.add_filter("MapTool Token (.rptok)", &["rptok"]);
+    }
     dlg = dlg.add_filter(preferred_format.description(), &[preferred_format.extension()]);
     for &fmt in OutputImageFormat::ALL {
         if fmt != preferred_format {
             dlg = dlg.add_filter(fmt.description(), &[fmt.extension()]);
         }
-    }
-    if include_rptok {
-        dlg = dlg.add_filter("MapTool Token (.rptok)", &["rptok"]);
     }
     if let Some(dir) = initial_dir.filter(|d| d.is_dir()) {
         dlg = dlg.set_directory(dir);
@@ -167,8 +168,40 @@ pub fn pick_open_gif(initial_dir: Option<&Path>) -> Option<PathBuf> {
     dlg.pick_file()
 }
 
+pub fn pick_save_project(initial_dir: Option<&Path>, default_name: &str) -> Option<PathBuf> {
+    let mut dlg = rfd::FileDialog::new()
+        .set_title("Save TokenTool Project")
+        .set_file_name(default_name)
+        .add_filter("TokenTool Project", &["ttproj"]);
+    if let Some(dir) = initial_dir.filter(|d| d.is_dir()) {
+        dlg = dlg.set_directory(dir);
+    }
+    dlg.save_file()
+}
+
+pub fn pick_open_project(initial_dir: Option<&Path>) -> Option<PathBuf> {
+    let mut dlg = rfd::FileDialog::new()
+        .set_title("Open TokenTool Project")
+        .add_filter("TokenTool Project", &["ttproj"]);
+    if let Some(dir) = initial_dir.filter(|d| d.is_dir()) {
+        dlg = dlg.set_directory(dir);
+    }
+    dlg.pick_file()
+}
+
+pub fn pick_open_onnx(initial_dir: Option<&Path>) -> Option<PathBuf> {
+    let mut dlg = rfd::FileDialog::new()
+        .set_title("Load Local ONNX AI Model")
+        .add_filter("ONNX Model", &["onnx"]);
+    if let Some(dir) = initial_dir.filter(|d| d.is_dir()) {
+        dlg = dlg.set_directory(dir);
+    }
+    dlg.pick_file()
+}
+
 /// Download a remote HTTPS asset (e.g., optional open-weight ONNX segmentation model) with strict
-/// HTTPS-only redirect validation, hard byte cap, atomic temp-file streaming, and SHA-256 verification.
+/// HTTPS-only redirect validation, SSRF IP blocking (`SafePublicResolver`), relative redirect
+/// handling, hard byte cap, idle read timeout, atomic replacement, and SHA-256 verification.
 pub fn download_file_to(
     url: &str,
     dest_path: &Path,
@@ -187,9 +220,9 @@ pub fn download_file_to(
     }
 
     let agent = ureq::AgentBuilder::new()
+        .resolver(crate::clipboard::SafePublicResolver)
         .timeout_connect(std::time::Duration::from_secs(10))
         .timeout_read(std::time::Duration::from_secs(30))
-        .timeout(std::time::Duration::from_secs(120))
         .redirects(0)
         .build();
 
@@ -207,7 +240,7 @@ pub fn download_file_to(
             let loc = resp
                 .header("location")
                 .ok_or_else(|| "Redirect missing Location header".to_string())?;
-            cur_url = loc.to_string();
+            cur_url = crate::clipboard::resolve_redirect_url(&cur_url, loc)?;
             continue;
         }
         final_resp = Some(resp);
@@ -260,6 +293,7 @@ pub fn download_file_to(
         out_file
             .flush()
             .map_err(|e| format!("Flush temp file failed: {e}"))?;
+        let _ = out_file.sync_all();
         drop(out_file);
 
         if let Some(expected) = expected_sha256 {
@@ -271,10 +305,7 @@ pub fn download_file_to(
                 ));
             }
         }
-        if dest_path.exists() {
-            let _ = std::fs::remove_file(dest_path);
-        }
-        std::fs::rename(&tmp, dest_path).map_err(|e| format!("Move into place failed: {e}"))?;
+        replace_file_atomic(&tmp, dest_path)?;
         Ok(total)
     })();
 
@@ -282,6 +313,75 @@ pub fn download_file_to(
         let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+fn replace_file_atomic(tmp: &Path, dest: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+        let src_w: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
+        let dst_w: Vec<u16> = dest.as_os_str().encode_wide().chain(Some(0)).collect();
+        unsafe {
+            MoveFileExW(
+                PCWSTR(src_w.as_ptr()),
+                PCWSTR(dst_w.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+            .map_err(|e| format!("Atomic replace failed: {e}"))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(tmp, dest).map_err(|e| format!("Move into place failed: {e}"))
+    }
+}
+
+/// Harden Windows DLL search order so runtime libraries (e.g. `pdfium.dll`) cannot be hijacked
+/// from CWD or untrusted directories.
+pub fn harden_windows_dll_search() {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::LibraryLoader::{
+            SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+        };
+        unsafe {
+            let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+        }
+    }
+}
+
+/// Open a local PDF file in the OS default viewer after strict safety validation
+/// (blocks UNC/SMB paths, non-files, and non-`.pdf` extensions).
+pub fn open_local_pdf(path: &Path) -> Result<(), String> {
+    if tokentool_core::is_unsafe_unc_path(path) {
+        return Err("Refused to open UNC/network PDF path".to_string());
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext != "pdf" {
+        return Err("Refused to open non-PDF file".to_string());
+    }
+    if !path.is_file() {
+        return Err(format!("PDF file not found: {}", path.display()));
+    }
+    let canon = std::fs::canonicalize(path)
+        .map_err(|e| format!("Failed resolving PDF path: {e}"))?;
+    if tokentool_core::is_unsafe_unc_path(&canon) {
+        // On Windows, `canonicalize` prefixes local paths with `\\?\C:\...`; only block `\\?\UNC\`.
+        let s = canon.to_string_lossy();
+        if s.starts_with(r"\\?\UNC\") || s.starts_with(r"\\?\unc\") {
+            return Err("Refused to open UNC PDF path".to_string());
+        }
+    }
+    open::that(&canon).map_err(|e| format!("Failed opening PDF viewer: {e}"))
 }
 
 pub fn open_url(url: &str) {
@@ -292,7 +392,7 @@ pub fn open_url(url: &str) {
 }
 
 /// Minimal pure-Rust FIPS 180-4 SHA-256 implementation for verified asset downloads (zero extra deps).
-struct Sha256 {
+pub struct Sha256 {
     h: [u32; 8],
     buf: [u8; 64],
     buf_len: usize,
@@ -311,7 +411,7 @@ impl Sha256 {
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
     ];
 
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             h: [
                 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
@@ -322,6 +422,15 @@ impl Sha256 {
             total_bytes: 0,
         }
     }
+}
+
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha256 {
 
     fn compress(&mut self, block: &[u8; 64]) {
         let mut w = [0u32; 64];
@@ -342,14 +451,14 @@ impl Sha256 {
                 .wrapping_add(s1);
         }
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.h;
-        for i in 0..64 {
+        for (&k, &wi) in Self::K.iter().zip(w.iter()) {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
             let t1 = h
                 .wrapping_add(s1)
                 .wrapping_add(ch)
-                .wrapping_add(Self::K[i])
-                .wrapping_add(w[i]);
+                .wrapping_add(k)
+                .wrapping_add(wi);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let t2 = s0.wrapping_add(maj);
@@ -372,7 +481,7 @@ impl Sha256 {
         self.h[7] = self.h[7].wrapping_add(h);
     }
 
-    fn update(&mut self, mut data: &[u8]) {
+    pub fn update(&mut self, mut data: &[u8]) {
         self.total_bytes = self.total_bytes.saturating_add(data.len() as u64);
         if self.buf_len > 0 {
             let need = 64 - self.buf_len;
@@ -397,7 +506,7 @@ impl Sha256 {
         }
     }
 
-    fn finalize_hex(mut self) -> String {
+    pub fn finalize_hex(mut self) -> String {
         let bit_len = self.total_bytes.wrapping_mul(8);
         self.buf[self.buf_len] = 0x80;
         self.buf_len += 1;

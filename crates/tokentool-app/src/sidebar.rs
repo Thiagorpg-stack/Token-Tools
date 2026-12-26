@@ -279,14 +279,15 @@ fn draw_output_preview_section(app: &mut TokenToolApp, ui: &mut Ui) {
 
         ui.add_space(5.0);
 
-        // Quick Copy & Save As row
+        // Quick Copy, + Print Sheet, & Save As row
         ui.horizontal(|ui| {
-            let half = (avail_w - 6.0) * 0.5;
-            ui.allocate_ui(Vec2::new(half, 24.0), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let third = ((avail_w - 8.0) / 3.0).max(58.0);
+            ui.allocate_ui(Vec2::new(third, 24.0), |ui| {
                 if ui
                     .add(
-                        egui::Button::new(RichText::new(i18n.t("Copy")).size(11.5).color(theme::TEXT))
-                            .min_size(Vec2::new(half, 24.0))
+                        egui::Button::new(RichText::new(i18n.t("Copy")).size(11.0).color(theme::TEXT))
+                            .min_size(Vec2::new(third, 24.0))
                             .fill(theme::BG_CONTROL)
                             .stroke(Stroke::new(1.0_f32, theme::STROKE))
                             .corner_radius(theme::RADIUS),
@@ -297,17 +298,36 @@ fn draw_output_preview_section(app: &mut TokenToolApp, ui: &mut Ui) {
                     app.copy_token_to_clipboard(ui.ctx());
                 }
             });
-            ui.allocate_ui(Vec2::new(half, 24.0), |ui| {
+            ui.allocate_ui(Vec2::new(third, 24.0), |ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(i18n.t("+ Print")).size(11.0).color(theme::TEXT),
+                        )
+                        .min_size(Vec2::new(third, 24.0))
+                        .fill(theme::BG_CONTROL)
+                        .stroke(Stroke::new(1.0_f32, theme::STROKE))
+                        .corner_radius(theme::RADIUS),
+                    )
+                    .on_hover_text(i18n.t(
+                        "Add current token at 300 DPI directly to the Print Sheet queue",
+                    ))
+                    .clicked()
+                {
+                    app.add_current_token_to_print_sheet(ui.ctx());
+                }
+            });
+            ui.allocate_ui(Vec2::new(third, 24.0), |ui| {
                 if ui
                     .add_enabled(
                         !app.dialog_in_flight,
                         egui::Button::new(
                             RichText::new(i18n.t("Save As..."))
-                                .size(11.5)
+                                .size(11.0)
                                 .strong()
                                 .color(Color32::WHITE),
                         )
-                        .min_size(Vec2::new(half, 24.0))
+                        .min_size(Vec2::new(third, 24.0))
                         .fill(theme::ACCENT)
                         .stroke(Stroke::new(1.0_f32, theme::ACCENT_HOVER))
                         .corner_radius(theme::RADIUS),
@@ -468,8 +488,8 @@ fn draw_vtt_grid_size_section(app: &mut TokenToolApp, ui: &mut Ui) {
             .as_ref()
             .map(|ov| ov.native_width.max(1) as f64 / ov.native_height.max(1) as f64)
             .unwrap_or(1.0);
-        let max_scrub_w = app.config.composition.overlay_width.max(2048).min(4096);
-        let max_scrub_h = app.config.composition.overlay_height.max(2048).min(4096);
+        let max_scrub_w = app.config.composition.overlay_width.clamp(2048, 4096);
+        let max_scrub_h = app.config.composition.overlay_height.clamp(2048, 4096);
         ui.horizontal(|ui| {
             let scrub_w = ((ui.available_width() - 34.0) * 0.5).max(70.0);
             ui.allocate_ui(Vec2::new(scrub_w, 22.0), |ui| {
@@ -786,8 +806,68 @@ fn draw_ai_cutout_section(app: &mut TokenToolApp, ui: &mut Ui, default_open: boo
                 }
             });
 
-            ui.add_space(5.0);
-            let mut sens = app.ai_bg_sensitivity * 100.0;
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(i18n.t("Pop-Out:"))
+                        .size(10.0)
+                        .color(theme::TEXT_DIM),
+                );
+                ui.spacing_mut().item_spacing.x = 3.0;
+                for &reg in tokentool_core::PopOutRegion::ALL {
+                    if widgets::desktop_button(ui, i18n.t(reg.label()), app.popout_region == reg)
+                        .clicked()
+                    {
+                        app.popout_region = reg;
+                    }
+                }
+            });
+
+            if app.portrait_masks.has_erase() {
+                ui.add_space(4.0);
+                if ui
+                    .add_enabled(
+                        app.portrait_image.is_some() && !app.ai_bg_busy,
+                        egui::Button::new(
+                            RichText::new(i18n.t("Refine Cutout from Strokes (GrabCut)"))
+                                .size(10.5)
+                                .color(theme::TEXT),
+                        )
+                        .min_size(Vec2::new(full_w, 23.0))
+                        .fill(theme::BG_CONTROL)
+                        .stroke(Stroke::new(1.0_f32, theme::ACCENT))
+                        .corner_radius(theme::RADIUS),
+                    )
+                    .on_hover_text(i18n.t(
+                        "Uses your Eraser and Restore strokes as Foreground/Background seeds to snap edges cleanly",
+                    ))
+                    .clicked()
+                {
+                    app.run_refine_cutout(ui.ctx());
+                }
+            }
+
+                ui.horizontal(|ui| {
+                    let mut center_pop = app.config.composition.center_popout_in_grid;
+                    if ui
+                        .checkbox(&mut center_pop, i18n.t("Center Pop-Out in Grid"))
+                        .on_hover_text(i18n.t(
+                            "Keep token ring centered in the VTT grid cell when pop-out art extends above/beside the frame",
+                        ))
+                        .changed()
+                    {
+                        app.push_undo_snapshot();
+                        app.config.composition.center_popout_in_grid = center_pop;
+                        app.preview_dirty = true;
+                    }
+                });
+                ui.checkbox(
+                    &mut app.ai_clean_white_pockets,
+                    i18n.t("Clean White Pockets"),
+                );
+
+                ui.add_space(5.0);
+                let mut sens = app.ai_bg_sensitivity * 100.0;
             if widgets::scrub_bar_f32(
                 ui,
                 "ai_sens",
@@ -800,34 +880,76 @@ fn draw_ai_cutout_section(app: &mut TokenToolApp, ui: &mut Ui, default_open: boo
                 app.ai_bg_sensitivity = (sens / 100.0).clamp(0.15, 0.85);
             }
 
-            ui.add_space(4.0);
+            ui.add_space(5.0);
+            ui.label(
+                RichText::new(app.active_ai_backend_label())
+                    .size(10.0)
+                    .monospace()
+                    .color(theme::TEXT_MUTED),
+            );
+            ui.add_space(3.0);
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if ui
+                    .add_enabled(
+                        !app.ai_bg_busy,
+                        egui::Button::new(
+                            RichText::new(i18n.t("U2NetP (4.7MB)"))
+                                .size(10.0)
+                                .color(theme::TEXT),
+                        )
+                        .fill(theme::BG_CONTROL)
+                        .stroke(Stroke::new(1.0_f32, theme::STROKE))
+                        .corner_radius(theme::RADIUS_SM),
+                    )
+                    .on_hover_text(i18n.t(
+                        "Download fast U2NetP neural ONNX model (~4.7 MB, cached locally)",
+                    ))
+                    .clicked()
+                {
+                    app.download_neural_model_async(ui.ctx(), "u2netp");
+                }
+                if ui
+                    .add_enabled(
+                        !app.ai_bg_busy,
+                        egui::Button::new(
+                            RichText::new(i18n.t("RMBG-1.4 HD"))
+                                .size(10.0)
+                                .color(theme::TEXT),
+                        )
+                        .fill(theme::BG_CONTROL)
+                        .stroke(Stroke::new(1.0_f32, theme::STROKE))
+                        .corner_radius(theme::RADIUS_SM),
+                    )
+                    .on_hover_text(i18n.t(
+                        "Download studio-grade RMBG-1.4 neural ONNX model (~44 MB) — best for painted RPG scenes",
+                    ))
+                    .clicked()
+                {
+                    app.download_neural_model_async(ui.ctx(), "rmbg14");
+                }
                 ui.label(
-                    RichText::new(app.ai_backend_status.active_backend_label())
-                        .size(10.0)
-                        .monospace()
+                    RichText::new(i18n.t("Personal / non-commercial use"))
+                        .size(9.0)
+                        .italics()
                         .color(theme::TEXT_MUTED),
                 );
-                if !crate::platform_rt::is_web()
-                    && app.ai_backend_status.installed_model.is_none()
-                    && ui
-                        .add_enabled(
-                            !app.ai_bg_busy,
-                            egui::Button::new(
-                                RichText::new(i18n.t("Download U2NetP ONNX"))
-                                    .size(10.0)
-                                    .color(theme::TEXT),
-                            )
-                            .fill(theme::BG_CONTROL)
-                            .stroke(Stroke::new(1.0_f32, theme::STROKE))
-                            .corner_radius(theme::RADIUS_SM),
+                if ui
+                    .add_enabled(
+                        !app.ai_bg_busy && !app.dialog_in_flight,
+                        egui::Button::new(
+                            RichText::new(i18n.t("Load .onnx..."))
+                                .size(10.0)
+                                .color(theme::TEXT),
                         )
-                        .on_hover_text(i18n.t(
-                            "Download open-weight u2netp.onnx (~4.7 MB) for high-accuracy offline AI cutouts",
-                        ))
-                        .clicked()
+                        .fill(theme::BG_CONTROL)
+                        .stroke(Stroke::new(1.0_f32, theme::STROKE))
+                        .corner_radius(theme::RADIUS_SM),
+                    )
+                    .on_hover_text(i18n.t("Load any local .onnx segmentation model from disk"))
+                    .clicked()
                 {
-                    app.download_u2netp_model_async(ui.ctx());
+                    app.load_local_onnx_model_async(ui.ctx());
                 }
             });
 
@@ -1210,6 +1332,18 @@ fn draw_background_section(app: &mut TokenToolApp, ui: &mut Ui, default_open: bo
                     app.preview_dirty = true;
                 }
             });
+
+            if app.background_image.is_some() {
+                ui.add_space(4.0);
+                let swap_label = if app.portrait_image.is_none() {
+                    i18n.t("Use BG as Portrait")
+                } else {
+                    i18n.t("Swap BG ↔ Portrait")
+                };
+                if widgets::desktop_button(ui, swap_label, false).clicked() {
+                    app.swap_background_and_portrait(ui.ctx());
+                }
+            }
         },
     );
 }

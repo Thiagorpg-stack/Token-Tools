@@ -2,7 +2,10 @@
 /.tools/
 /e2e-output/
 /dist-web/
+/web-models/
 /release/
+/graphify-out/
+graphify-out/
 *.rptok
 *.log
 .DS_Store

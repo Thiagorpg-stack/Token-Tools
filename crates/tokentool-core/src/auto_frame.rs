@@ -7,20 +7,15 @@ use crate::model::LayerTransform;
 use image::{imageops::FilterType, GrayImage, RgbaImage};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SmartFrameFocus {
     /// Zooms tightly onto head & upper shoulders (best for VTT circular/shield tokens).
+    #[default]
     PortraitHead,
     /// Shows head, shoulders, and upper chest/weapon framing.
     UpperBody,
     /// Tightly fits the full foreground subject inside the token.
     FullSubject,
-}
-
-impl Default for SmartFrameFocus {
-    fn default() -> Self {
-        Self::PortraitHead
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -104,9 +99,7 @@ pub fn smart_auto_frame(
         }
         // Guard against completely uniform solid images
         if fg_sum < (w * h) as f32 * 0.03 {
-            for v in &mut fg {
-                *v = 1.0;
-            }
+            fg.fill(1.0);
         }
     }
 

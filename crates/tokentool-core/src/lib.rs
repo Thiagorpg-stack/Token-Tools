@@ -10,28 +10,37 @@ pub mod frame_studio;
 pub mod model;
 pub mod naming;
 pub mod overlay;
+pub mod project;
 pub mod storage;
 
 pub use ai_bg::{
-    detect_ai_bg_status, smart_ai_remove_bg, smart_foreground_cutout, AiBgBackendStatus,
-    DEFAULT_ONNX_MODEL_FILENAME, DEFAULT_ONNX_MODEL_SHA256, DEFAULT_ONNX_MODEL_URL,
-    MAX_ONNX_MODEL_BYTES,
+    detect_ai_bg_status, postprocess_neural_mask, postprocess_neural_mask_with_options,
+    refine_cutout_with_hints, smart_ai_remove_bg, smart_ai_remove_bg_with_options,
+    smart_foreground_cutout, AiBgBackendStatus, DEFAULT_ONNX_MODEL_FILENAME,
+    DEFAULT_ONNX_MODEL_SHA256, DEFAULT_ONNX_MODEL_URL, MAX_ONNX_MODEL_BYTES,
+    MAX_RMBG14_MODEL_BYTES, RMBG14_ONNX_MODEL_FILENAME, RMBG14_ONNX_MODEL_SHA256,
+    RMBG14_ONNX_MODEL_URL,
 };
 pub use animate::{
-    composite_animated_portrait_frames, decode_gif_frames, encode_animated_gif,
-    encode_animated_token_bytes, encode_animated_webp, render_animation_frame,
-    render_animation_frames, write_animated_token_file, AnimatedOutputFormat,
-    TokenAnimationEffect, TokenAnimationSpec,
+    composite_animated_portrait_frames, composite_animated_portrait_frames_with_effect,
+    decode_gif_frames, encode_animated_gif, encode_animated_token_bytes,
+    encode_animated_token_bytes_with_quality, encode_animated_webp,
+    encode_animated_webp_with_quality, render_animation_frame, render_animation_frames,
+    render_animation_frames_with_progress, write_animated_token_file,
+    write_animated_token_file_with_quality, AnimatedOutputFormat, TokenAnimationEffect,
+    TokenAnimationSpec,
 };
 pub use auto_frame::{smart_auto_frame, SmartFrameFocus, SmartFrameResult};
 pub use badge::{draw_token_badge, register_badge_fallback_fonts};
 pub use batch::{
-    export_swarm_variants, export_swarm_zip_bytes, run_batch_export, run_batch_export_zip_bytes,
-    BatchInputItem, BatchOutputTarget,
+    export_swarm_variants, export_swarm_zip_bytes, run_batch_export,
+    run_batch_export_with_options, run_batch_export_zip_bytes, BatchInputItem, BatchOutputTarget,
 };
 pub use bg_remove::{
-    apply_erase_mask, auto_corner_remove_bg, compute_auto_popout_mask, fill_mask_polygon,
-    magic_wand_mask, paint_mask_stroke,
+    apply_erase_mask, auto_corner_remove_bg, auto_corner_remove_bg_ex, compute_auto_popout_mask,
+    compute_auto_popout_mask_with_region, fill_mask_polygon, fill_mask_polygon_feathered,
+    magic_wand_mask, magic_wand_mask_ex, paint_mask_stroke, paint_mask_stroke_shaped, BrushShape,
+    PopOutRegion,
 };
 pub use compositor::{
     apply_overlay_tint, auto_crop, canvas_offset_to_portrait_pixel, center_on_canvas,
@@ -40,7 +49,8 @@ pub use compositor::{
     compose_token_with_masks,
 };
 pub use encode::{
-    encode_image_bytes, encode_image_bytes_with_quality, encode_rptok_bytes, write_image_file,
+    encode_image_bytes, encode_image_bytes_with_options, encode_image_bytes_with_quality,
+    encode_rptok_bytes, write_image_file, write_image_file_with_options,
     write_image_file_with_quality, write_rptok_file,
 };
 pub use frame_studio::{
@@ -53,8 +63,13 @@ pub use naming::{
     unique_file_path,
 };
 pub use overlay::{
-    decode_rgba_from_bytes, is_magenta_rgba, is_supported_overlay_path, load_overlay,
-    load_overlay_from_bytes, load_overlay_thumbnail, open_rgba_image, OverlayThumbCache,
+    atomic_write_bytes, decode_rgba_from_bytes, is_magenta_rgba, is_supported_overlay_path,
+    load_overlay, load_overlay_from_bytes, load_overlay_thumbnail, open_rgba_image,
+    read_file_bounded, safe_image_limits, OverlayThumbCache,
+};
+pub use project::{
+    decode_project_bytes, encode_project_bytes, read_project_file, write_project_file,
+    ProjectManifest, TokenProject,
 };
 pub use storage::{
     compare_versions, config_from_toml_string, config_to_toml_string, default_app_home,
@@ -70,8 +85,10 @@ mod web_bytes_api_tests {
 
     #[test]
     fn psd_encode_and_load_overlay_from_bytes_roundtrip() {
-        let mut spec = ProceduralFrameSpec::default();
-        spec.size = 128;
+        let spec = ProceduralFrameSpec {
+            size: 128,
+            ..ProceduralFrameSpec::default()
+        };
         let ov = generate_procedural_overlay(&spec);
         let psd_bytes = encode_tokentool_psd_bytes(&ov);
         assert!(psd_bytes.starts_with(b"8BPS"));
@@ -85,13 +102,17 @@ mod web_bytes_api_tests {
 
     #[test]
     fn rptok_batch_swarm_and_animation_bytes_are_valid() {
-        let mut spec = ProceduralFrameSpec::default();
-        spec.size = 64;
+        let spec = ProceduralFrameSpec {
+            size: 64,
+            ..ProceduralFrameSpec::default()
+        };
         let ov = generate_procedural_overlay(&spec);
         let portrait = RgbaImage::from_pixel(64, 64, Rgba([180, 90, 50, 255]));
-        let mut comp = TokenComposition::default();
-        comp.overlay_width = 64;
-        comp.overlay_height = 64;
+        let comp = TokenComposition {
+            overlay_width: 64,
+            overlay_height: 64,
+            ..TokenComposition::default()
+        };
 
         // 1. RPTOK ZIP bytes
         let rptok = encode_rptok_bytes("Hero", &portrait, Some(&portrait)).expect("rptok bytes");
@@ -143,9 +164,11 @@ mod web_bytes_api_tests {
 
     #[test]
     fn config_and_preset_toml_string_roundtrip() {
-        let mut cfg = AppConfig::default();
-        cfg.ui_mode = UiExperienceMode::Pro;
-        cfg.grid_base_px = 140;
+        let cfg = AppConfig {
+            ui_mode: UiExperienceMode::Pro,
+            grid_base_px: 140,
+            ..AppConfig::default()
+        };
         let toml = config_to_toml_string(&cfg).expect("serialize config toml");
         let parsed = config_from_toml_string(&toml);
         assert_eq!(parsed.ui_mode, UiExperienceMode::Pro);

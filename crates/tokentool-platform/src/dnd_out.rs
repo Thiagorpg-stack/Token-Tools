@@ -26,12 +26,15 @@ pub fn start_file_drag(files: &[PathBuf], image: Option<&RgbaImage>) -> Result<b
 
 #[cfg(windows)]
 fn win_drag_out(files: &[PathBuf], image: Option<&RgbaImage>) -> Result<bool, DragOutError> {
-    use crate::clipboard::{alloc_hglobal, build_dib_bytes, build_hdrop_bytes};
+    use crate::clipboard::{
+        alloc_hglobal, build_dib_bytes, build_dibv5_bytes, build_hdrop_bytes, png_clipboard_format,
+    };
     use std::mem::ManuallyDrop;
+    use tokentool_core::{encode_image_bytes, OutputImageFormat};
     use windows::core::{implement, Result as WinResult, HRESULT};
     use windows::Win32::Foundation::{
         BOOL, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC,
-        E_NOTIMPL, S_FALSE, S_OK,
+        E_NOTIMPL, S_OK,
     };
     use windows::Win32::System::Com::{
         IAdviseSink, IDataObject, IDataObject_Impl, IEnumFORMATETC, IEnumSTATDATA, DVASPECT_CONTENT,
@@ -39,10 +42,12 @@ fn win_drag_out(files: &[PathBuf], image: Option<&RgbaImage>) -> Result<bool, Dr
     };
     use windows::Win32::System::Ole::{
         DoDragDrop, IDropSource, IDropSource_Impl, OleInitialize, OleUninitialize, CF_DIB,
-        CF_HDROP, DROPEFFECT, DROPEFFECT_COPY,
+        CF_DIBV5, CF_HDROP, DROPEFFECT, DROPEFFECT_COPY,
     };
     use windows::Win32::System::SystemServices::{MK_LBUTTON, MK_RBUTTON, MODIFIERKEYS_FLAGS};
     use windows::Win32::UI::Shell::SHCreateStdEnumFmtEtc;
+
+    const DATA_S_SAMEFORMATETC: HRESULT = HRESULT(0x0004_0130u32 as i32);
 
     #[implement(IDropSource)]
     struct SimpleDropSource;
@@ -56,8 +61,13 @@ fn win_drag_out(files: &[PathBuf], image: Option<&RgbaImage>) -> Result<bool, Dr
             if fescapepressed.as_bool() {
                 return DRAGDROP_S_CANCEL;
             }
-            let pressed = (grfkeystate.0 & (MK_LBUTTON.0 | MK_RBUTTON.0)) != 0;
-            if !pressed {
+            let left = (grfkeystate.0 & MK_LBUTTON.0) != 0;
+            let right = (grfkeystate.0 & MK_RBUTTON.0) != 0;
+            // Pressing the opposite mouse button during a drag cancels per OLE contract
+            if left && right {
+                return DRAGDROP_S_CANCEL;
+            }
+            if !left && !right {
                 return DRAGDROP_S_DROP;
             }
             S_OK
@@ -72,6 +82,9 @@ fn win_drag_out(files: &[PathBuf], image: Option<&RgbaImage>) -> Result<bool, Dr
     struct FileAndImageDataObject {
         hdrop_bytes: Vec<u8>,
         dib_bytes: Option<Vec<u8>>,
+        dibv5_bytes: Option<Vec<u8>>,
+        png_bytes: Option<Vec<u8>>,
+        png_cf: u16,
     }
 
     impl FileAndImageDataObject {
@@ -83,6 +96,24 @@ fn win_drag_out(files: &[PathBuf], image: Option<&RgbaImage>) -> Result<bool, Dr
                 lindex: -1,
                 tymed: TYMED_HGLOBAL.0 as u32,
             }];
+            if self.png_cf != 0 && self.png_bytes.is_some() {
+                fmts.push(FORMATETC {
+                    cfFormat: self.png_cf,
+                    ptd: std::ptr::null_mut(),
+                    dwAspect: DVASPECT_CONTENT.0,
+                    lindex: -1,
+                    tymed: TYMED_HGLOBAL.0 as u32,
+                });
+            }
+            if self.dibv5_bytes.is_some() {
+                fmts.push(FORMATETC {
+                    cfFormat: CF_DIBV5.0,
+                    ptd: std::ptr::null_mut(),
+                    dwAspect: DVASPECT_CONTENT.0,
+                    lindex: -1,
+                    tymed: TYMED_HGLOBAL.0 as u32,
+                });
+            }
             if self.dib_bytes.is_some() {
                 fmts.push(FORMATETC {
                     cfFormat: CF_DIB.0,
@@ -94,6 +125,26 @@ fn win_drag_out(files: &[PathBuf], image: Option<&RgbaImage>) -> Result<bool, Dr
             }
             fmts
         }
+
+        fn lookup(&self, fmt: &FORMATETC) -> Option<&[u8]> {
+            if (fmt.tymed & (TYMED_HGLOBAL.0 as u32)) == 0
+                || fmt.dwAspect != DVASPECT_CONTENT.0
+                || fmt.lindex != -1
+            {
+                return None;
+            }
+            if fmt.cfFormat == CF_HDROP.0 {
+                Some(&self.hdrop_bytes)
+            } else if self.png_cf != 0 && fmt.cfFormat == self.png_cf {
+                self.png_bytes.as_deref()
+            } else if fmt.cfFormat == CF_DIBV5.0 {
+                self.dibv5_bytes.as_deref()
+            } else if fmt.cfFormat == CF_DIB.0 {
+                self.dib_bytes.as_deref()
+            } else {
+                None
+            }
+        }
     }
 
     impl IDataObject_Impl for FileAndImageDataObject_Impl {
@@ -102,21 +153,9 @@ fn win_drag_out(files: &[PathBuf], image: Option<&RgbaImage>) -> Result<bool, Dr
                 return Err(DV_E_FORMATETC.into());
             }
             let fmt = unsafe { *pformatetcin };
-            let wants_hglobal = (fmt.tymed & (TYMED_HGLOBAL.0 as u32)) != 0;
-            if !wants_hglobal {
-                return Err(DV_E_FORMATETC.into());
-            }
-            let bytes = if fmt.cfFormat == CF_HDROP.0 {
-                &self.hdrop_bytes
-            } else if fmt.cfFormat == CF_DIB.0 {
-                match &self.dib_bytes {
-                    Some(b) => b,
-                    None => return Err(DV_E_FORMATETC.into()),
-                }
-            } else {
+            let Some(bytes) = self.lookup(&fmt) else {
                 return Err(DV_E_FORMATETC.into());
             };
-
             let hglobal = unsafe { alloc_hglobal(bytes) }
                 .map_err(|_| windows::core::Error::from(DV_E_FORMATETC))?;
 
@@ -140,11 +179,7 @@ fn win_drag_out(files: &[PathBuf], image: Option<&RgbaImage>) -> Result<bool, Dr
                 return DV_E_FORMATETC;
             }
             let fmt = unsafe { *pformatetc };
-            if (fmt.tymed & (TYMED_HGLOBAL.0 as u32)) == 0 {
-                return DV_E_FORMATETC;
-            }
-            if fmt.cfFormat == CF_HDROP.0 || (fmt.cfFormat == CF_DIB.0 && self.dib_bytes.is_some())
-            {
+            if self.lookup(&fmt).is_some() {
                 S_OK
             } else {
                 DV_E_FORMATETC
@@ -166,7 +201,7 @@ fn win_drag_out(files: &[PathBuf], image: Option<&RgbaImage>) -> Result<bool, Dr
                     (*pformatetcout).ptd = std::ptr::null_mut();
                 }
             }
-            S_FALSE
+            DATA_S_SAMEFORMATETC
         }
 
         fn SetData(
@@ -205,9 +240,13 @@ fn win_drag_out(files: &[PathBuf], image: Option<&RgbaImage>) -> Result<bool, Dr
         }
     }
 
+    let png_cf = png_clipboard_format() as u16;
     let data_obj: IDataObject = FileAndImageDataObject {
         hdrop_bytes: build_hdrop_bytes(files),
-        dib_bytes: image.map(build_dib_bytes),
+        dib_bytes: image.and_then(|im| build_dib_bytes(im).ok()),
+        dibv5_bytes: image.and_then(|im| build_dibv5_bytes(im).ok()),
+        png_bytes: image.and_then(|im| encode_image_bytes(im, OutputImageFormat::Png).ok()),
+        png_cf,
     }
     .into();
     let drop_source: IDropSource = SimpleDropSource.into();
