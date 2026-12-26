@@ -12,10 +12,11 @@
     .\build_web.ps1 serve-release    # Serve optimized release WASM locally at http://127.0.0.1:8080
     .\build_web.ps1 build            # Build static release bundle into .\dist-web\ (portable ./ URLs)
     .\build_web.ps1 check            # Fast cargo check for wasm32-unknown-unknown
+    .\build_web.ps1 clippy           # Clippy lint gate (-D warnings) for wasm32-unknown-unknown
 #>
 
 param(
-    [ValidateSet("serve-dist", "serve", "serve-release", "build", "build-debug", "check")]
+    [ValidateSet("serve-dist", "serve", "serve-release", "build", "build-debug", "check", "clippy")]
     [string]$Mode = "serve-dist",
     [int]$Port = 8080,
     [switch]$Open
@@ -137,6 +138,16 @@ if ($Mode -eq "check") {
     Push-Location $RepoRoot
     try {
         & cargo check --target wasm32-unknown-unknown --workspace
+        exit $LASTEXITCODE
+    } finally {
+        Pop-Location
+    }
+}
+
+if ($Mode -eq "clippy") {
+    Push-Location $RepoRoot
+    try {
+        & cargo clippy --target wasm32-unknown-unknown --workspace -- -D warnings
         exit $LASTEXITCODE
     } finally {
         Pop-Location

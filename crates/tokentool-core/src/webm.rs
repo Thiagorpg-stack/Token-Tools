@@ -9,10 +9,123 @@
 use image::{Rgba, RgbaImage};
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
+use std::num::NonZeroU32;
 
-const MAX_WEBM_DIM: u32 = 16384;
+/// Maximum even dimension supported by VP8's 14-bit width/height header (`16383` max, `16382` max even).
+pub const MAX_WEBM_DIM: u32 = 16382;
 /// Maximum cluster span before opening a new WebM Cluster (leaves safe headroom below `i16::MAX` = 32767 ms).
 const MAX_CLUSTER_SPAN_MS: u64 = 30_000;
+
+/// Validated session configuration for encoding frames incrementally (e.g. non-blocking WASM export)
+/// or in parallel on desktop before calling [`mux_webm_frames`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WebmEncoderConfig {
+    pub raw_width: u32,
+    pub raw_height: u32,
+    pub width: u32,
+    pub height: u32,
+    pub has_alpha: bool,
+    pub quality: u8,
+}
+
+/// Single VP8-encoded frame (color bitstream + optional VP8 alpha bitstream + duration).
+#[derive(Debug, Clone)]
+pub struct EncodedWebmFrame {
+    color_vp8: Vec<u8>,
+    alpha_vp8: Option<Vec<u8>>,
+    duration_ms: u64,
+}
+
+/// Validate frame dimensions and derive a [`WebmEncoderConfig`] for batch or incremental encoding.
+pub fn prepare_webm_encoder_config(
+    frames: &[(RgbaImage, u32)],
+    quality: u8,
+) -> Result<WebmEncoderConfig, String> {
+    if frames.is_empty() {
+        return Err("Cannot encode empty WebM animation".to_string());
+    }
+    let (raw_w, raw_h) = frames[0].0.dimensions();
+    if raw_w == 0 || raw_h == 0 || raw_w > MAX_WEBM_DIM || raw_h > MAX_WEBM_DIM {
+        return Err(format!(
+            "Unsupported WebM dimensions: {raw_w}x{raw_h} (max {MAX_WEBM_DIM}x{MAX_WEBM_DIM})"
+        ));
+    }
+
+    // YUV 4:2:0 video codecs (and Unity's VideoPlayer) expect even dimensions.
+    let w = raw_w + (raw_w & 1);
+    let h = raw_h + (raw_h & 1);
+    let has_alpha = raw_w != w
+        || raw_h != h
+        || frames.iter().any(|(img, _)| img.pixels().any(|p| p[3] < 255));
+
+    Ok(WebmEncoderConfig {
+        raw_width: raw_w,
+        raw_height: raw_h,
+        width: w,
+        height: h,
+        has_alpha,
+        quality: quality.clamp(1, 100),
+    })
+}
+
+/// Encode a single RGBA frame into a VP8 (+ optional VP8 alpha) [`EncodedWebmFrame`].
+pub fn encode_webm_frame(
+    img: &RgbaImage,
+    delay_ms: u32,
+    cfg: &WebmEncoderConfig,
+) -> Result<EncodedWebmFrame, String> {
+    let dur_ms = delay_ms.max(16) as u64;
+    let color_q = cfg.quality.clamp(1, 100) as f32;
+    let alpha_q = cfg.quality.clamp(1, 100).max(88) as f32;
+    let normalized = normalize_frame_even(img, cfg.raw_width, cfg.raw_height, cfg.width, cfg.height);
+
+    let rgb = extract_bleed_rgb(&normalized, cfg.has_alpha);
+    let color_cfg = zenwebp::LossyConfig::new().with_quality(color_q);
+    let color_webp = zenwebp::EncodeRequest::lossy(
+        &color_cfg,
+        &rgb,
+        zenwebp::PixelLayout::Rgb8,
+        cfg.width,
+        cfg.height,
+    )
+    .encode()
+    .map_err(|e| format!("WebM VP8 color encode error: {e}"))?;
+    let color_vp8 = extract_vp8_bitstream(&color_webp)?;
+
+    let alpha_vp8 = if cfg.has_alpha {
+        let yuv = extract_alpha_yuv420(&normalized);
+        let alpha_cfg = zenwebp::LossyConfig::new().with_quality(alpha_q);
+        let alpha_webp = zenwebp::EncodeRequest::lossy(
+            &alpha_cfg,
+            &yuv,
+            zenwebp::PixelLayout::Yuv420,
+            cfg.width,
+            cfg.height,
+        )
+        .encode()
+        .map_err(|e| format!("WebM VP8 alpha encode error: {e}"))?;
+        Some(extract_vp8_bitstream(&alpha_webp)?)
+    } else {
+        None
+    };
+
+    Ok(EncodedWebmFrame {
+        color_vp8,
+        alpha_vp8,
+        duration_ms: dur_ms,
+    })
+}
+
+/// Mux pre-encoded VP8 frames into a complete standards-compliant WebM v4 container.
+pub fn mux_webm_frames(
+    cfg: &WebmEncoderConfig,
+    frames: &[EncodedWebmFrame],
+) -> Result<Vec<u8>, String> {
+    if frames.is_empty() {
+        return Err("Cannot mux empty WebM frame list".to_string());
+    }
+    Ok(mux_webm_vp8(cfg.width, cfg.height, cfg.has_alpha, frames))
+}
 
 /// Encode `(RgbaImage, delay_ms)` frames into a transparent **WebM (VP8 + Alpha)** video
 /// (quality `82`, compatible with Foundry VTT, Fantasy Grounds Unity, and Roll20).
@@ -28,93 +141,27 @@ pub fn encode_animated_webm(frames: &[(RgbaImage, u32)]) -> Result<Vec<u8>, Stri
 /// - When any frame has alpha < 255, writes WebM v4 `AlphaMode = 1` + `MaxBlockAdditionID = 1`
 ///   and packages each frame's VP8-encoded alpha plane (`Y = alpha`, `U = V = 128`) inside
 ///   `BlockAdditions` (`BlockAddID = 1`).
-/// - When all frames are 100% opaque, writes compact `SimpleBlock` keyframes without alpha overhead.
+/// - When all frames are 100% opaque with uniform durations, writes compact `SimpleBlock` keyframes
+///   without alpha overhead.
 pub fn encode_animated_webm_with_quality(
     frames: &[(RgbaImage, u32)],
     quality: u8,
 ) -> Result<Vec<u8>, String> {
-    if frames.is_empty() {
-        return Err("Cannot encode empty WebM animation".to_string());
-    }
-    let (raw_w, raw_h) = frames[0].0.dimensions();
-    if raw_w == 0 || raw_h == 0 || raw_w > MAX_WEBM_DIM || raw_h > MAX_WEBM_DIM {
-        return Err(format!("Unsupported WebM dimensions: {raw_w}x{raw_h}"));
-    }
-
-    // YUV 4:2:0 video codecs (and Unity's VideoPlayer) expect even dimensions.
-    let w = (raw_w + (raw_w & 1)).min(MAX_WEBM_DIM);
-    let h = (raw_h + (raw_h & 1)).min(MAX_WEBM_DIM);
-    let color_q = quality.clamp(1, 100) as f32;
-    let alpha_q = quality.clamp(1, 100).max(88) as f32;
-
-    let has_alpha = frames
-        .iter()
-        .any(|(img, _)| {
-            img.width() != w
-                || img.height() != h
-                || img.pixels().any(|p| p[3] < 255)
-        });
-
-    let encode_one = |(img, delay_ms): &(RgbaImage, u32)| -> Result<EncodedWebmFrame, String> {
-        let dur_ms = (*delay_ms).max(16) as u64;
-        let normalized = normalize_frame_even(img, raw_w, raw_h, w, h);
-
-        let rgb = extract_bleed_rgb(&normalized, has_alpha);
-        let color_cfg = zenwebp::LossyConfig::new().with_quality(color_q);
-        let color_webp = zenwebp::EncodeRequest::lossy(
-            &color_cfg,
-            &rgb,
-            zenwebp::PixelLayout::Rgb8,
-            w,
-            h,
-        )
-        .encode()
-        .map_err(|e| format!("WebM VP8 color encode error: {e}"))?;
-        let color_vp8 = extract_vp8_bitstream(&color_webp)?;
-
-        let alpha_vp8 = if has_alpha {
-            let yuv = extract_alpha_yuv420(&normalized);
-            let alpha_cfg = zenwebp::LossyConfig::new().with_quality(alpha_q);
-            let alpha_webp = zenwebp::EncodeRequest::lossy(
-                &alpha_cfg,
-                &yuv,
-                zenwebp::PixelLayout::Yuv420,
-                w,
-                h,
-            )
-            .encode()
-            .map_err(|e| format!("WebM VP8 alpha encode error: {e}"))?;
-            Some(extract_vp8_bitstream(&alpha_webp)?)
-        } else {
-            None
-        };
-
-        Ok(EncodedWebmFrame {
-            color_vp8,
-            alpha_vp8,
-            duration_ms: dur_ms,
-        })
-    };
+    let cfg = prepare_webm_encoder_config(frames, quality)?;
 
     #[cfg(not(target_arch = "wasm32"))]
     let encoded_frames: Vec<EncodedWebmFrame> = frames
         .par_iter()
-        .map(encode_one)
+        .map(|(img, delay_ms)| encode_webm_frame(img, *delay_ms, &cfg))
         .collect::<Result<Vec<_>, _>>()?;
 
     #[cfg(target_arch = "wasm32")]
     let encoded_frames: Vec<EncodedWebmFrame> = frames
         .iter()
-        .map(encode_one)
+        .map(|(img, delay_ms)| encode_webm_frame(img, *delay_ms, &cfg))
         .collect::<Result<Vec<_>, _>>()?;
 
-    Ok(mux_webm_vp8(w, h, has_alpha, &encoded_frames))
-}
-
-struct EncodedWebmFrame {
-    color_vp8: Vec<u8>,
-    alpha_vp8: Option<Vec<u8>>,
-    duration_ms: u64,
+    mux_webm_frames(&cfg, &encoded_frames)
 }
 
 /// Resize mismatched frames to `(raw_w, raw_h)` and pad by at most 1 transparent pixel on the
@@ -175,14 +222,18 @@ fn extract_bleed_rgb(img: &RgbaImage, has_alpha: bool) -> Vec<u8> {
     }
 
     let mut filled = vec![false; w_us * h_us];
-    for i in 0..(w_us * h_us) {
-        let s = i * 4;
-        if raw[s + 3] > 0 {
-            let d = i * 3;
-            rgb[d] = raw[s];
-            rgb[d + 1] = raw[s + 1];
-            rgb[d + 2] = raw[s + 2];
-            filled[i] = true;
+    for ((src, dst), slot) in raw
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rgb.as_chunks_mut::<3>().0.iter_mut())
+        .zip(filled.iter_mut())
+    {
+        if src[3] > 0 {
+            dst[0] = src[0];
+            dst[1] = src[1];
+            dst[2] = src[2];
+            *slot = true;
         }
     }
 
@@ -217,11 +268,11 @@ fn extract_bleed_rgb(img: &RgbaImage, has_alpha: bool) -> Vec<u8> {
                         }
                     }
                 }
-                if cnt > 0 {
+                if let Some(nz) = NonZeroU32::new(cnt) {
                     let d = idx * 3;
-                    next_rgb[d] = (sr / cnt) as u8;
-                    next_rgb[d + 1] = (sg / cnt) as u8;
-                    next_rgb[d + 2] = (sb / cnt) as u8;
+                    next_rgb[d] = (sr / nz) as u8;
+                    next_rgb[d + 1] = (sg / nz) as u8;
+                    next_rgb[d + 2] = (sb / nz) as u8;
                     next_filled[idx] = true;
                     any_added = true;
                 }
@@ -289,10 +340,12 @@ fn extract_vp8_bitstream(webp: &[u8]) -> Result<Vec<u8>, String> {
 
 fn mux_webm_vp8(width: u32, height: u32, has_alpha: bool, frames: &[EncodedWebmFrame]) -> Vec<u8> {
     let total_duration_ms: u64 = frames.iter().map(|f| f.duration_ms).sum();
-    let default_dur_ns: u64 = frames
-        .first()
-        .map(|f| f.duration_ms.saturating_mul(1_000_000))
-        .unwrap_or(62_500_000);
+    let uniform_dur_ms: Option<u64> = frames.first().and_then(|first| {
+        frames
+            .iter()
+            .all(|f| f.duration_ms == first.duration_ms)
+            .then_some(first.duration_ms)
+    });
 
     // 1. EBML Header (0x1A45DFA3)
     let mut ebml_body = Vec::with_capacity(48);
@@ -325,7 +378,10 @@ fn mux_webm_vp8(width: u32, height: u32, has_alpha: bool, frames: &[EncodedWebmF
     write_elem_uint(&mut track_entry, 0x83, 1); // TrackType = video
     write_elem_uint(&mut track_entry, 0x9C, 0); // FlagLacing = 0
     write_elem_bytes(&mut track_entry, 0x86, b"V_VP8"); // CodecID
-    write_elem_uint(&mut track_entry, 0x23E383, default_dur_ns); // DefaultDuration
+    // Only emit DefaultDuration when every frame shares the same duration (Matroska v4 spec).
+    if let Some(dur_ms) = uniform_dur_ms {
+        write_elem_uint(&mut track_entry, 0x23E383, dur_ms.saturating_mul(1_000_000));
+    }
     if has_alpha {
         write_elem_uint(&mut track_entry, 0x55EE, 1); // MaxBlockAdditionID = 1
     }
@@ -384,8 +440,20 @@ fn mux_webm_vp8(width: u32, height: u32, has_alpha: bool, frames: &[EncodedWebmF
             write_elem_master(&mut block_group, 0x75A1, &block_additions); // BlockAdditions
 
             write_elem_master(&mut cluster_body, 0xA0, &block_group); // BlockGroup
+        } else if uniform_dur_ms.is_none() {
+            // Variable-duration opaque frames use BlockGroup + BlockDuration so each frame's timing is exact
+            let mut block_payload = Vec::with_capacity(4 + frame.color_vp8.len());
+            block_payload.push(0x81); // TrackNumber VINT = 1
+            block_payload.extend_from_slice(&rel_be);
+            block_payload.push(0x00); // Keyframe signaled by absence of ReferenceBlock
+            block_payload.extend_from_slice(&frame.color_vp8);
+
+            let mut block_group = Vec::with_capacity(block_payload.len() + 16);
+            write_elem_bytes(&mut block_group, 0xA1, &block_payload); // Block
+            write_elem_uint(&mut block_group, 0x9B, frame.duration_ms); // BlockDuration
+            write_elem_master(&mut cluster_body, 0xA0, &block_group); // BlockGroup
         } else {
-            // SimpleBlock (0xA3) for opaque frames (keyframe flag = 0x80)
+            // SimpleBlock (0xA3) for uniform-duration opaque frames (keyframe flag = 0x80)
             let mut simple = Vec::with_capacity(4 + frame.color_vp8.len());
             simple.push(0x81); // TrackNumber VINT = 1
             simple.extend_from_slice(&rel_be);
@@ -548,5 +616,40 @@ mod tests {
             cluster_count >= 2,
             "Expected >= 2 WebM clusters for 48s animation, got {cluster_count}"
         );
+    }
+
+    #[test]
+    fn incremental_webm_api_matches_oneshot_byte_for_byte() {
+        let mut img0 = RgbaImage::from_pixel(32, 32, Rgba([0, 0, 0, 0]));
+        let mut img1 = RgbaImage::from_pixel(32, 32, Rgba([0, 0, 0, 0]));
+        for y in 6..26 {
+            for x in 6..26 {
+                img0.put_pixel(x, y, Rgba([220, 80, 40, 220]));
+                img1.put_pixel(x, y, Rgba([40, 180, 220, 140]));
+            }
+        }
+        let frames = vec![(img0, 50), (img1, 90)];
+        let oneshot = encode_animated_webm_with_quality(&frames, 80).expect("oneshot");
+
+        let cfg = prepare_webm_encoder_config(&frames, 80).expect("prepare cfg");
+        let encoded: Vec<_> = frames
+            .iter()
+            .map(|(img, d)| encode_webm_frame(img, *d, &cfg).expect("encode frame"))
+            .collect();
+        let incremental = mux_webm_frames(&cfg, &encoded).expect("mux frames");
+        assert_eq!(oneshot, incremental);
+    }
+
+    #[test]
+    fn variable_delay_opaque_webm_omits_default_duration_and_sets_block_duration() {
+        let img0 = RgbaImage::from_pixel(32, 32, Rgba([20, 40, 80, 255]));
+        let img1 = RgbaImage::from_pixel(32, 32, Rgba([80, 40, 20, 255]));
+        let frames = vec![(img0, 40), (img1, 120)];
+        let webm = encode_animated_webm_with_quality(&frames, 80).expect("variable opaque");
+        // DefaultDuration element ID 0x23E383 should be absent when frame durations vary
+        assert!(!webm.windows(3).any(|w| w == [0x23, 0xE3, 0x83]));
+        // BlockDuration 0x9B (1-byte length 0x81, value 40 = 0x28 and 120 = 0x78) should be present
+        assert!(webm.windows(3).any(|w| w == [0x9B, 0x81, 40]));
+        assert!(webm.windows(3).any(|w| w == [0x9B, 0x81, 120]));
     }
 }

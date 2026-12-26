@@ -15,16 +15,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 #[cfg(target_arch = "wasm32")]
-use tokentool_core::encode_animated_token_bytes_with_quality;
-#[cfg(not(target_arch = "wasm32"))]
-use tokentool_core::{render_animated_sources_with_progress, write_animated_token_file_with_quality};
 use tokentool_core::{
-    clean_file_name, compose_token_for_export_with_masks, decode_animated_image_frames,
-    decode_rgba_from_bytes, encode_animated_webm_with_quality, encode_image_bytes_with_quality,
-    overlays_from_animated_frames, render_animation_frame, slice_sprite_sheet,
-    AnimatedOutputFormat, LayerTransform, LoadedOverlay, OutputImageFormat, PortraitMasks,
-    TokenAnimationPreset, TokenAnimationSpec, TokenComposition, TokenMotionEffect, TokenVfxEffect,
-    ELEMENTAL_FX_SWATCHES,
+    encode_animated_token_bytes_with_quality, encode_webm_frame, mux_webm_frames,
+    prepare_webm_encoder_config, EncodedWebmFrame, WebmEncoderConfig,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use tokentool_core::{
+    read_file_bounded, render_animated_sources_with_progress,
+    write_animated_token_file_with_quality, MAX_ANIM_MEDIA_FILE_BYTES,
+};
+use tokentool_core::{
+    anim_out_size, clean_file_name, compose_token_for_export_with_masks,
+    decode_animated_image_frames, decode_rgba_from_bytes, encode_animated_webm_with_quality,
+    encode_image_bytes_with_quality, overlays_from_animated_frames, render_animation_frame,
+    slice_sprite_sheet, AnimatedOutputFormat, LayerTransform, LoadedOverlay, OutputImageFormat,
+    PortraitMasks, TokenAnimationPreset, TokenAnimationSpec, TokenComposition, TokenMotionEffect,
+    TokenVfxEffect, ELEMENTAL_FX_SWATCHES,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -112,6 +118,8 @@ struct WebAnimExportJob {
     quality: u8,
     total_frames: usize,
     frames_out: Vec<(RgbaImage, u32)>,
+    webm_cfg: Option<WebmEncoderConfig>,
+    webm_encoded: Vec<EncodedWebmFrame>,
 }
 
 pub struct AnimStudioState {
@@ -343,9 +351,9 @@ impl AnimStudioState {
         let p_len = self.portrait_anim_frames.as_ref().map_or(0, |v| v.len());
         let o_len = self.overlay_anim_frames.as_ref().map_or(0, |v| v.len());
         if p_len >= o_len && p_len > 0 {
-            self.portrait_anim_frames.as_ref().unwrap()[idx % p_len].1.max(20)
+            self.portrait_anim_frames.as_ref().unwrap()[idx % p_len].1.max(16)
         } else if o_len > 0 {
-            self.overlay_anim_frames.as_ref().unwrap()[idx % o_len].1.max(20)
+            self.overlay_anim_frames.as_ref().unwrap()[idx % o_len].1.max(16)
         } else {
             self.spec.frame_delay_ms().max(16)
         }
@@ -414,7 +422,7 @@ impl AnimStudioState {
                         "Open Animated Portrait (WebP / APNG / GIF)",
                         dir.as_deref(),
                     )?;
-                    let loaded = std::fs::read(&p)
+                    let loaded = read_file_bounded(&p, MAX_ANIM_MEDIA_FILE_BYTES)
                         .map_err(|e| e.to_string())
                         .and_then(|b| decode_animated_image_frames(&b))
                         .map(|frames| {
@@ -465,7 +473,7 @@ impl AnimStudioState {
                         "Open Animated Frame / Overlay (WebP / APNG / GIF)",
                         dir.as_deref(),
                     )?;
-                    let loaded = std::fs::read(&p)
+                    let loaded = read_file_bounded(&p, MAX_ANIM_MEDIA_FILE_BYTES)
                         .map_err(|e| e.to_string())
                         .and_then(|b| decode_animated_image_frames(&b))
                         .map(|frames| {
@@ -517,7 +525,7 @@ impl AnimStudioState {
                         "Open Sprite Sheet Image",
                         dir.as_deref(),
                     )?;
-                    let loaded = std::fs::read(&p)
+                    let loaded = read_file_bounded(&p, MAX_ANIM_MEDIA_FILE_BYTES)
                         .map_err(|e| e.to_string())
                         .and_then(|b| decode_rgba_from_bytes(&b))
                         .map(|img| {
@@ -763,7 +771,10 @@ impl AnimStudioState {
                             quality: self.quality,
                             total_frames: total,
                             frames_out: Vec::with_capacity(total),
+                            webm_cfg: None,
+                            webm_encoded: Vec::new(),
                         });
+                        self.status = Some("Rendering animated token...".to_string());
                         ctx.request_repaint();
                     }
                     #[cfg(not(target_arch = "wasm32"))]
@@ -777,13 +788,13 @@ impl AnimStudioState {
                             .and_then(|e| e.to_str())
                             .unwrap_or("")
                             .to_ascii_lowercase();
-                        let fmt = if ext.is_empty() {
-                            format
-                        } else {
-                            AnimatedOutputFormat::from_extension(&ext).unwrap_or(format)
-                        };
-                        if ext.is_empty() {
-                            out_path.set_extension(fmt.extension());
+                        let detected_fmt = AnimatedOutputFormat::from_extension(&ext);
+                        let fmt = detected_fmt.unwrap_or(format);
+                        if detected_fmt.is_none() {
+                            let mut os = out_path.into_os_string();
+                            os.push(".");
+                            os.push(fmt.extension());
+                            out_path = PathBuf::from(os);
                         }
                         self.last_dir = out_path.parent().map(PathBuf::from);
                         let comp_c = self.effective_export_comp(comp);
@@ -876,52 +887,56 @@ impl AnimStudioState {
             }
         }
 
-        // Incremental WebAssembly export (2 frames per repaint) with progress + Cancel
+        // Incremental WebAssembly export:
+        // Phase 1 renders 2 frames per repaint; Phase 2 (for WebM) encodes 2 VP8+Alpha frames
+        // per repaint and muxes at the end so the browser tab never freezes and Cancel stays live.
         #[cfg(target_arch = "wasm32")]
         if let Some(mut job) = self.web_export_job.take() {
             if self.export_cancel.load(Ordering::Relaxed) {
                 self.busy = false;
                 self.export_progress = None;
                 self.status = Some("Animation export cancelled".to_string());
-            } else {
+            } else if job.frames_out.len() < job.total_frames {
                 let batch = 2usize;
-                let mut done = false;
                 let has_anim_p = job.portrait_anim_frames.as_ref().is_some_and(|v| !v.is_empty());
                 let has_anim_o = job.overlay_anim_frames.as_ref().is_some_and(|v| !v.is_empty());
                 let has_media = has_anim_p || has_anim_o;
                 for _ in 0..batch {
                     let idx = job.frames_out.len();
                     if idx >= job.total_frames {
-                        done = true;
                         break;
                     }
                     let phase = idx as f32 / job.total_frames.max(1) as f32;
-                    let port_ref = if let Some(ref pf) = job.portrait_anim_frames {
+                    let port_ref = if has_anim_p {
+                        let pf = job.portrait_anim_frames.as_ref().unwrap();
                         let pi = ((phase * pf.len() as f32).floor() as usize).min(pf.len() - 1);
                         Some(&pf[pi].0)
                     } else {
                         job.portrait.as_ref()
                     };
-                    let ov_ref = if let Some(ref of) = job.overlay_anim_frames {
+                    let ov_ref = if has_anim_o {
+                        let of = job.overlay_anim_frames.as_ref().unwrap();
                         let oi = ((phase * of.len() as f32).floor() as usize).min(of.len() - 1);
                         Some(&of[oi].0)
                     } else {
                         job.overlay.as_ref()
                     };
-                    let delay_ms = if let (Some(ref pf), Some(ref of)) =
-                        (&job.portrait_anim_frames, &job.overlay_anim_frames)
-                    {
+                    let delay_ms = if has_anim_p && has_anim_o {
+                        let pf = job.portrait_anim_frames.as_ref().unwrap();
+                        let of = job.overlay_anim_frames.as_ref().unwrap();
                         if pf.len() >= of.len() {
-                            pf[idx % pf.len()].1.max(20)
+                            pf[idx % pf.len()].1.max(16)
                         } else {
-                            of[idx % of.len()].1.max(20)
+                            of[idx % of.len()].1.max(16)
                         }
-                    } else if let Some(ref pf) = job.portrait_anim_frames {
-                        pf[idx % pf.len()].1.max(20)
-                    } else if let Some(ref of) = job.overlay_anim_frames {
-                        of[idx % of.len()].1.max(20)
+                    } else if has_anim_p {
+                        let pf = job.portrait_anim_frames.as_ref().unwrap();
+                        pf[idx % pf.len()].1.max(16)
+                    } else if has_anim_o {
+                        let of = job.overlay_anim_frames.as_ref().unwrap();
+                        of[idx % of.len()].1.max(16)
                     } else {
-                        job.spec.frame_delay_ms().max(20)
+                        job.spec.frame_delay_ms().max(16)
                     };
                     let eff_masks = if has_anim_p { None } else { job.masks.as_ref() };
 
@@ -940,35 +955,104 @@ impl AnimStudioState {
                     } else {
                         let mut fc = job.comp.clone();
                         fc.auto_crop_export = false;
+                        let out_size = anim_out_size(&fc);
                         compose_token_for_export_with_masks(
                             &fc,
                             ov_ref,
                             job.background.as_ref(),
                             port_ref,
                             eff_masks,
-                            (fc.overlay_width, fc.overlay_height),
+                            out_size,
                         )
                     };
                     job.frames_out.push((frame_img, delay_ms));
-                    if job.frames_out.len() >= job.total_frames {
-                        done = true;
+                }
+
+                if job.frames_out.len() >= job.total_frames {
+                    if job.format == AnimatedOutputFormat::WebmVp8 {
+                        match prepare_webm_encoder_config(&job.frames_out, job.quality) {
+                            Ok(cfg) => {
+                                job.webm_cfg = Some(cfg);
+                                job.webm_encoded = Vec::with_capacity(job.frames_out.len());
+                                self.status = Some("Encoding WebM (VP8 + Alpha)...".to_string());
+                                self.export_progress = Some((0, job.frames_out.len() as u32));
+                                self.web_export_job = Some(job);
+                                ctx.request_repaint();
+                            }
+                            Err(e) => {
+                                self.status = Some(format!("Animation encode failed: {e}"));
+                                self.busy = false;
+                                self.export_progress = None;
+                            }
+                        }
+                    } else {
+                        let count = job.frames_out.len();
+                        match encode_animated_token_bytes_with_quality(
+                            &job.frames_out,
+                            job.format,
+                            job.quality,
+                        ) {
+                            Ok(bytes) => {
+                                let mime = job.format.mime_type();
+                                let kb = bytes.len() as f32 / 1024.0;
+                                match tokentool_platform::download_bytes(&job.filename, mime, &bytes)
+                                {
+                                    Ok(()) => {
+                                        self.status = Some(format!(
+                                            "Downloaded {count}-frame animation ({kb:.1} KB) -> {}",
+                                            job.filename
+                                        ));
+                                    }
+                                    Err(e) => self.status = Some(format!("Download failed: {e}")),
+                                }
+                            }
+                            Err(e) => self.status = Some(format!("Animation encode failed: {e}")),
+                        }
+                        self.busy = false;
+                        self.export_progress = None;
+                    }
+                } else {
+                    self.export_progress =
+                        Some((job.frames_out.len() as u32, job.total_frames as u32));
+                    self.web_export_job = Some(job);
+                    ctx.request_repaint();
+                }
+            } else if let Some(cfg) = job.webm_cfg {
+                // Phase 2 (WebM): encode up to 2 VP8 (+Alpha) frames per repaint
+                let batch = 2usize;
+                let total = job.frames_out.len();
+                let mut enc_err: Option<String> = None;
+                for _ in 0..batch {
+                    let idx = job.webm_encoded.len();
+                    if idx >= total {
                         break;
                     }
+                    let (ref img, delay_ms) = job.frames_out[idx];
+                    match encode_webm_frame(img, delay_ms, &cfg) {
+                        Ok(frame) => job.webm_encoded.push(frame),
+                        Err(e) => {
+                            enc_err = Some(e);
+                            break;
+                        }
+                    }
                 }
-                if done {
-                    let count = job.frames_out.len();
-                    match encode_animated_token_bytes_with_quality(
-                        &job.frames_out,
-                        job.format,
-                        job.quality,
-                    ) {
+
+                if let Some(e) = enc_err {
+                    self.status = Some(format!("Animation encode failed: {e}"));
+                    self.busy = false;
+                    self.export_progress = None;
+                } else if job.webm_encoded.len() >= total {
+                    match mux_webm_frames(&cfg, &job.webm_encoded) {
                         Ok(bytes) => {
-                            let mime = job.format.mime_type();
                             let kb = bytes.len() as f32 / 1024.0;
-                            match tokentool_platform::download_bytes(&job.filename, mime, &bytes) {
+                            match tokentool_platform::download_bytes(
+                                &job.filename,
+                                job.format.mime_type(),
+                                &bytes,
+                            ) {
                                 Ok(()) => {
                                     self.status = Some(format!(
-                                        "Downloaded {count}-frame animation ({kb:.1} KB) -> {}",
+                                        "Downloaded {total}-frame animation ({kb:.1} KB) -> {}",
                                         job.filename
                                     ));
                                 }
@@ -980,11 +1064,13 @@ impl AnimStudioState {
                     self.busy = false;
                     self.export_progress = None;
                 } else {
-                    self.export_progress =
-                        Some((job.frames_out.len() as u32, job.total_frames as u32));
+                    self.export_progress = Some((job.webm_encoded.len() as u32, total as u32));
                     self.web_export_job = Some(job);
                     ctx.request_repaint();
                 }
+            } else {
+                self.busy = false;
+                self.export_progress = None;
             }
         }
 
@@ -1051,15 +1137,18 @@ impl AnimStudioState {
             preview_comp.auto_crop_export = false;
 
             let phase = cur_idx as f32 / total_frames.max(1) as f32;
-            let has_anim_p = self.portrait_anim_frames.is_some();
-            let has_media = self.has_animated_media();
-            let port_ref = if let Some(ref pf) = self.portrait_anim_frames {
+            let has_anim_p = self.portrait_anim_frames.as_ref().is_some_and(|v| !v.is_empty());
+            let has_anim_o = self.overlay_anim_frames.as_ref().is_some_and(|v| !v.is_empty());
+            let has_media = has_anim_p || has_anim_o;
+            let port_ref = if has_anim_p {
+                let pf = self.portrait_anim_frames.as_ref().unwrap();
                 let pi = ((phase * pf.len() as f32).floor() as usize).min(pf.len() - 1);
                 Some(&pf[pi].0)
             } else {
                 portrait
             };
-            let ov_ref = if let Some(ref of) = self.overlay_anim_frames {
+            let ov_ref = if has_anim_o {
+                let of = self.overlay_anim_frames.as_ref().unwrap();
                 let oi = ((phase * of.len() as f32).floor() as usize).min(of.len() - 1);
                 Some(&of[oi].0)
             } else {
@@ -1078,13 +1167,14 @@ impl AnimStudioState {
                     phase,
                 )
             } else {
+                let out_size = anim_out_size(&preview_comp);
                 compose_token_for_export_with_masks(
                     &preview_comp,
                     ov_ref,
                     background,
                     port_ref,
                     eff_masks,
-                    (preview_comp.overlay_width, preview_comp.overlay_height),
+                    out_size,
                 )
             };
             self.preview_cache[cur_idx] = Some(rgba_to_texture(
@@ -1097,7 +1187,9 @@ impl AnimStudioState {
             }
         }
 
-        // Update fast file-size estimate whenever input, layers, format, quality, or export size changes
+        // Update fast file-size estimate whenever input, layers, format, quality, or export size changes.
+        // Defer synchronous WebM VP8 trial encoding while dragging sliders so scrubbing stays fluid.
+        let pointer_down = ui.input(|i| i.pointer.any_down());
         if let Some(ref sample) = self.est_sample_frame {
             let eff_comp = self.effective_export_comp(comp);
             let cur_est_key = (
@@ -1112,7 +1204,9 @@ impl AnimStudioState {
                 self.spec.reverse,
                 self.apply_effect_over_media,
             );
-            if self.est_key != cur_est_key {
+            let defer_webm_drag =
+                pointer_down && self.output_format == AnimatedOutputFormat::WebmVp8 && self.est_kb.is_some();
+            if self.est_key != cur_est_key && !defer_webm_drag {
                 self.est_key = cur_est_key;
                 let area_scale = ((eff_comp.overlay_width as f64 * eff_comp.overlay_height as f64)
                     / (sample.width().max(1) as f64 * sample.height().max(1) as f64))
@@ -1773,8 +1867,11 @@ impl AnimStudioState {
                             self.pick_sprite_sheet_async(&ctx);
                         }
 
-                        if let Some((sname, simg)) = self.sheet_image.clone() {
-                            let (sw, sh) = simg.dimensions();
+                        if let Some((sname, sw, sh)) = self
+                            .sheet_image
+                            .as_ref()
+                            .map(|(n, img)| (n.clone(), img.width(), img.height()))
+                        {
                             ui.add_space(4.0);
                             ui.label(
                                 RichText::new(format!("{sname}  ({sw}×{sh})"))
@@ -1867,24 +1964,30 @@ impl AnimStudioState {
                             );
                             ui.add_space(4.0);
                             if widgets::desktop_button(ui, i18n.t("Slice & Apply"), true).clicked() {
-                                match slice_sprite_sheet(
-                                    &simg,
-                                    self.sheet_cols,
-                                    self.sheet_rows,
-                                    Some(self.sheet_max_frames),
-                                    self.sheet_fps,
-                                ) {
-                                    Ok(frames) => {
-                                        if self.sheet_target_overlay {
-                                            let ovs = overlays_from_animated_frames(&frames, &sname);
-                                            self.install_overlay_frames(sname, ovs);
-                                        } else {
-                                            self.install_portrait_frames(sname, frames, comp);
+                                let slice_res = self.sheet_image.as_ref().map(|(_, simg)| {
+                                    slice_sprite_sheet(
+                                        simg,
+                                        self.sheet_cols,
+                                        self.sheet_rows,
+                                        Some(self.sheet_max_frames),
+                                        self.sheet_fps,
+                                    )
+                                });
+                                if let Some(res) = slice_res {
+                                    match res {
+                                        Ok(frames) => {
+                                            if self.sheet_target_overlay {
+                                                let ovs =
+                                                    overlays_from_animated_frames(&frames, &sname);
+                                                self.install_overlay_frames(sname, ovs);
+                                            } else {
+                                                self.install_portrait_frames(sname, frames, comp);
+                                            }
+                                            changed = true;
                                         }
-                                        changed = true;
-                                    }
-                                    Err(e) => {
-                                        self.status = Some(format!("Sprite sheet error: {e}"));
+                                        Err(e) => {
+                                            self.status = Some(format!("Sprite sheet error: {e}"));
+                                        }
                                     }
                                 }
                             }
@@ -1924,7 +2027,7 @@ impl AnimStudioState {
                         }
 
                         ui.add_space(6.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 RichText::new(i18n.t("Format"))
                                     .size(10.5)

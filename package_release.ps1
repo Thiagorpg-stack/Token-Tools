@@ -96,7 +96,7 @@ QUICK START (EN)
      tokentool.exe render  --portrait hero.png --out hero.webp --size 256 --smart-frame
      tokentool.exe batch   --input portraits\ --out tokens.zip --size 256 --format webp
      tokentool.exe print   --input tokens\ --mode standees --paper a4 --out standees.pdf
-     tokentool.exe animate --portrait hero.png --effect spin --out hero_spin.webp
+     tokentool.exe animate --portrait hero.png --preset blazing-boss --out hero_boss.webm
 4. Optional Add-Ons:
    - PDFium vector page rendering: place x64 pdfium.dll next to tokentool.exe.
    - Neural ONNX background removal: click "Get U2NetP ONNX" inside Portrait Options (requires Python + onnxruntime).
@@ -249,8 +249,9 @@ and opens TokenTool in your default browser (modern browsers require HTTP/HTTPS 
 
 DEPLOY TO ANY STATIC HOST
 -------------------------
-Upload index.html, tokentool-*.js, tokentool-*_bg.wasm, logo.svg, tokentool.ico, and
-apple-touch-icon.png to GitHub Pages, Cloudflare Pages, Netlify, Vercel, or any static web server.
+Upload index.html, ai_worker.js, _headers, tokentool-*.js, tokentool-*_bg.wasm, logo.svg,
+tokentool.ico, and apple-touch-icon.png to GitHub Pages, Cloudflare Pages, Netlify, Vercel,
+or any static web server.
 All URLs are relative (./), so subpath hosting works out of the box with zero backend required.
 
 All image editing, AI cutout, PDF extraction, printable sheets, and animation rendering run

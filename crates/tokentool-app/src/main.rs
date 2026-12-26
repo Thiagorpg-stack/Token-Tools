@@ -35,12 +35,12 @@ use tokentool_assets::i18n::SUPPORTED_LOCALES;
 use tokentool_core::{
     auto_corner_remove_bg, compose_foundry_dynamic_subject, compose_token_for_export_with_masks,
     compute_auto_popout_mask, decode_animated_image_frames, load_overlay,
-    overlays_from_animated_frames, render_animated_sources_with_progress, run_batch_export,
-    slice_sprite_sheet, smart_ai_remove_bg, smart_auto_frame,
+    overlays_from_animated_frames, read_file_bounded, render_animated_sources_with_progress,
+    run_batch_export, slice_sprite_sheet, smart_ai_remove_bg, smart_auto_frame,
     write_animated_token_file_with_quality, write_image_file_with_quality, write_rptok_file,
     AppPaths, BatchInputItem, BatchOutputTarget, OutputImageFormat, PortraitMasks,
     TokenAnimationEffect, TokenAnimationPreset, TokenAnimationSpec, TokenComposition,
-    TokenMotionEffect, TokenVfxEffect,
+    TokenMotionEffect, TokenVfxEffect, MAX_ANIM_MEDIA_FILE_BYTES,
 };
 use tokentool_core::{
     ActiveLayer, AnimatedOutputFormat, LayerTransform, SmartFrameFocus, UiExperienceMode,
@@ -2757,7 +2757,12 @@ fn run_cli_animate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut quality: u8 = 82;
     let mut comp = TokenComposition::default();
     let mut spec = TokenAnimationSpec::default();
-    let mut has_explicit_procedural = false;
+    let mut preset_opt: Option<TokenAnimationPreset> = None;
+    let mut effect_opt: Option<TokenAnimationEffect> = None;
+    let mut motion_opt: Option<TokenMotionEffect> = None;
+    let mut vfx_opt: Option<TokenVfxEffect> = None;
+    let mut color_opt: Option<[u8; 4]> = None;
+    let mut frames_opt: Option<u32> = None;
     let mut smart_frame = false;
 
     let mut i = 0;
@@ -2875,33 +2880,28 @@ fn run_cli_animate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 let preset = TokenAnimationPreset::from_cli_str(v).ok_or_else(|| {
                     format!("Invalid --preset '{v}' (run `tokentool animate --help`)")
                 })?;
-                spec.apply_preset(preset);
-                has_explicit_procedural = true;
+                preset_opt = Some(preset);
             }
             "--effect" => {
                 let v = next_cli_value(args, &mut i, "--effect")?;
                 let eff = TokenAnimationEffect::from_cli_str(v).ok_or_else(|| {
                     format!("Invalid --effect '{v}' (run `tokentool animate --help`)")
                 })?;
-                let (m, fx) = eff.to_layers();
-                spec.set_layers(m, fx);
-                has_explicit_procedural = true;
+                effect_opt = Some(eff);
             }
             "--motion" => {
                 let v = next_cli_value(args, &mut i, "--motion")?;
                 let m = TokenMotionEffect::from_cli_str(v).ok_or_else(|| {
                     format!("Invalid --motion '{v}' (expected none, spin, float, breathing, rage, ghost, mirror)")
                 })?;
-                spec.set_motion(m);
-                has_explicit_procedural = true;
+                motion_opt = Some(m);
             }
             "--vfx" => {
                 let v = next_cli_value(args, &mut i, "--vfx")?;
                 let fx = TokenVfxEffect::from_cli_str(v).ok_or_else(|| {
                     format!("Invalid --vfx '{v}' (expected none, pulse, shimmer, hue, fire, embers, lightning, frost, runes, shockwave, glitch)")
                 })?;
-                spec.set_vfx(fx);
-                has_explicit_procedural = true;
+                vfx_opt = Some(fx);
             }
             "--intensity" => {
                 let v = next_cli_value(args, &mut i, "--intensity")?;
@@ -2922,7 +2922,7 @@ fn run_cli_animate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 if !(2..=120).contains(&n) {
                     return Err(format!("--frames must be in 2..=120 (got {n})").into());
                 }
-                spec.frame_count = n;
+                frames_opt = Some(n);
             }
             "--fps" => {
                 let v = next_cli_value(args, &mut i, "--fps")?;
@@ -2941,8 +2941,8 @@ fn run_cli_animate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             "--color" => {
                 let v = next_cli_value(args, &mut i, "--color")?;
-                spec.accent_color = parse_rgba_csv(v)
-                    .ok_or_else(|| format!("Invalid RGBA for --color (expected r,g,b[,a]): '{v}'"))?;
+                color_opt = Some(parse_rgba_csv(v)
+                    .ok_or_else(|| format!("Invalid RGBA for --color (expected r,g,b[,a]): '{v}'"))?);
             }
             "--smart-frame" => smart_frame = true,
             other => {
@@ -2953,6 +2953,41 @@ fn run_cli_animate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         i += 1;
+    }
+
+    // Apply CLI procedural flags deterministically regardless of argument order.
+    let has_explicit_procedural =
+        preset_opt.is_some() || effect_opt.is_some() || motion_opt.is_some() || vfx_opt.is_some();
+    if let Some(preset) = preset_opt {
+        spec.apply_preset(preset);
+    }
+    if let Some(eff) = effect_opt {
+        let (m, fx) = eff.to_layers();
+        spec.set_layers(m, fx);
+    }
+    match (motion_opt, vfx_opt) {
+        (Some(m), Some(fx)) => spec.set_layers(m, fx),
+        (Some(m), None) => {
+            if preset_opt.is_none() && effect_opt.is_none() {
+                spec.set_layers(m, TokenVfxEffect::None);
+            } else {
+                spec.set_motion(m);
+            }
+        }
+        (None, Some(fx)) => {
+            if preset_opt.is_none() && effect_opt.is_none() {
+                spec.set_layers(TokenMotionEffect::None, fx);
+            } else {
+                spec.set_vfx(fx);
+            }
+        }
+        (None, None) => {}
+    }
+    if let Some(col) = color_opt {
+        spec.accent_color = col;
+    }
+    if let Some(n) = frames_opt {
+        spec.frame_count = n;
     }
 
     let out = out_path
@@ -2968,14 +3003,14 @@ fn run_cli_animate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     let mut anim_portraits = match anim_portrait_path {
         Some(ref p) => {
-            let bytes = std::fs::read(p)?;
+            let bytes = read_file_bounded(p, MAX_ANIM_MEDIA_FILE_BYTES)?;
             Some(decode_animated_image_frames(&bytes)?)
         }
         None => None,
     };
     let mut anim_overlays = match anim_overlay_path {
         Some(ref p) => {
-            let bytes = std::fs::read(p)?;
+            let bytes = read_file_bounded(p, MAX_ANIM_MEDIA_FILE_BYTES)?;
             let frames = decode_animated_image_frames(&bytes)?;
             let name = p
                 .file_stem()
@@ -2990,7 +3025,7 @@ fn run_cli_animate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         let (cols, rows) =
             sprite_grid.ok_or("--sprite-sheet requires --sprite-grid <cols>x<rows>")?;
         let sheet_img = tokentool_core::open_rgba_image(sp)?;
-        let frames = slice_sprite_sheet(&sheet_img, cols, rows, None, spec.fps)?;
+        let frames = slice_sprite_sheet(&sheet_img, cols, rows, frames_opt, spec.fps)?;
         if sprite_target_overlay {
             let name = sp
                 .file_stem()

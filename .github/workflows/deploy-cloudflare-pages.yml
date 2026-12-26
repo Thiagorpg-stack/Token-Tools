@@ -37,6 +37,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+          components: clippy
 
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@v2
@@ -45,10 +46,10 @@ jobs:
         run: cargo test --workspace
 
       - name: Run workspace clippy
-        run: cargo clippy --workspace --all-targets
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Verify wasm32 workspace compilation
-        run: cargo check --target wasm32-unknown-unknown --workspace
+      - name: Verify wasm32 workspace compilation & clippy
+        run: cargo clippy --target wasm32-unknown-unknown --workspace -- -D warnings
 
       - name: Install Trunk v${{ env.TRUNK_VERSION }} (verified SHA-256)
         shell: bash

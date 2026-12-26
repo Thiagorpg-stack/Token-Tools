@@ -50,15 +50,15 @@ jobs:
 
       - name: Run workspace clippy
         shell: pwsh
-        run: .\build.ps1 clippy --workspace --all-targets
+        run: .\build.ps1 clippy --workspace --all-targets '--' -D warnings
 
       - name: Run workspace unit & integration tests
         shell: pwsh
         run: .\build.ps1 test --workspace
 
-      - name: Verify wasm32 workspace compilation
+      - name: Verify wasm32 workspace compilation & clippy
         shell: pwsh
-        run: .\build_web.ps1 -Mode check
+        run: .\build_web.ps1 -Mode clippy
 
       - name: Build release binaries and portable ZIP archives
         shell: pwsh

@@ -3727,7 +3727,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tokentool-app"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "console_error_panic_hook",
  "eframe",
@@ -3753,7 +3753,7 @@ dependencies = [
 
 [[package]]
 name = "tokentool-assets"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "flate2",
  "image",
@@ -3763,7 +3763,7 @@ dependencies = [
 
 [[package]]
 name = "tokentool-core"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "ab_glyph",
  "directories",
@@ -3788,7 +3788,7 @@ dependencies = [
 
 [[package]]
 name = "tokentool-pdf"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "flate2",
  "hex",
@@ -3803,7 +3803,7 @@ dependencies = [
 
 [[package]]
 name = "tokentool-platform"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "arboard",
  "image",
