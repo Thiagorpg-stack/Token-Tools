@@ -1,10 +1,14 @@
-use image::{Rgba, RgbaImage};
+#[cfg(windows)]
+use image::Rgba;
+use image::RgbaImage;
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use thiserror::Error;
-use tokentool_core::{decode_rgba_from_bytes, encode_image_bytes, is_unsafe_unc_path, search_url, OutputImageFormat};
+#[cfg(windows)]
+use tokentool_core::{encode_image_bytes, OutputImageFormat};
+use tokentool_core::{decode_rgba_from_bytes, is_unsafe_unc_path, search_url};
 
 const MAX_URL_IMAGE_BYTES: u64 = 25 * 1024 * 1024;
 const MAX_URL_REDIRECTS: usize = 3;
@@ -39,6 +43,8 @@ pub fn clipboard_copy_token(img: &RgbaImage, temp_file: Option<&Path>) -> Result
             return Ok(());
         }
     }
+    #[cfg(not(windows))]
+    let _ = temp_file;
 
     let mut cb = arboard::Clipboard::new().map_err(|e| ClipboardError::Access(e.to_string()))?;
     let (w, h) = img.dimensions();

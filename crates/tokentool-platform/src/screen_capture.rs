@@ -1,4 +1,6 @@
-use image::{Rgba, RgbaImage};
+#[cfg(windows)]
+use image::Rgba;
+use image::RgbaImage;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
