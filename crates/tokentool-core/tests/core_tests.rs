@@ -1815,3 +1815,50 @@ fn test_stacked_motion_vfx_presets_animated_overlay_and_sprite_sheet() {
     assert!(final_frames[0].0.get_pixel(32, 32)[0] > 180);
     assert!(final_frames[1].0.get_pixel(32, 32)[1] > 180);
 }
+
+#[test]
+fn test_variable_delay_apng_and_webm_semitransparent_alpha() {
+    use tokentool_core::{
+        decode_animated_image_frames, encode_animated_apng, encode_animated_webm_with_quality,
+    };
+
+    let make_frame = |r: u8, g: u8, b: u8, mid_a: u8| {
+        let mut img = RgbaImage::from_pixel(32, 32, Rgba([0, 0, 0, 0]));
+        for y in 4..28 {
+            for x in 4..28 {
+                let a = if (10..22).contains(&x) && (10..22).contains(&y) {
+                    255
+                } else {
+                    mid_a
+                };
+                img.put_pixel(x, y, Rgba([r, g, b, a]));
+            }
+        }
+        img
+    };
+
+    let frames = vec![
+        (make_frame(220, 60, 40, 128), 35u32),
+        (make_frame(60, 210, 90, 96), 110u32),
+        (make_frame(50, 120, 230, 180), 220u32),
+    ];
+
+    // 1. Variable-delay APNG preserves exact per-frame delays & semi-transparent alpha pixels
+    let apng = encode_animated_apng(&frames).expect("encode variable-delay apng");
+    let dec = decode_animated_image_frames(&apng).expect("decode variable-delay apng");
+    assert_eq!(dec.len(), 3);
+    assert_eq!(dec[0].1, 35);
+    assert_eq!(dec[1].1, 110);
+    assert_eq!(dec[2].1, 220);
+    assert_eq!(dec[0].0.get_pixel(6, 6)[3], 128);
+    assert_eq!(dec[1].0.get_pixel(6, 6)[3], 96);
+    assert_eq!(dec[2].0.get_pixel(6, 6)[3], 180);
+
+    // 2. Variable-delay transparent WebM omits DefaultDuration and encodes exact BlockDuration per frame
+    let webm = encode_animated_webm_with_quality(&frames, 85).expect("encode variable-delay webm");
+    assert!(webm.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]));
+    assert!(!webm.windows(3).any(|w| w == [0x23, 0xE3, 0x83]));
+    assert!(webm.windows(3).any(|w| w == [0x9B, 0x81, 35]));
+    assert!(webm.windows(3).any(|w| w == [0x9B, 0x81, 110]));
+    assert!(webm.windows(3).any(|w| w == [0x9B, 0x81, 220]));
+}

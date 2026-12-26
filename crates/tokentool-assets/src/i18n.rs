@@ -808,6 +808,10 @@ const DEFAULT_PT_BR_STRINGS: &[(&str, &str)] = &[
     ("Token", "Token"),
     ("Personal / non-commercial use", "Uso pessoal / não-comercial"),
     ("Center Pop-Out in Grid", "Centralizar Pop-Out no Grid"),
+    (
+        "Keep token ring centered in the VTT grid cell when pop-out art extends above/beside the frame",
+        "Mantém o anel do token centralizado na célula do grid do VTT quando a arte em Pop-Out ultrapassa a moldura",
+    ),
     ("Clean White Pockets", "Limpar Bolsões Brancos"),
     ("Cut Guide Shape", "Forma da Guia de Corte"),
     ("Print Labels", "Imprimir Nomes"),

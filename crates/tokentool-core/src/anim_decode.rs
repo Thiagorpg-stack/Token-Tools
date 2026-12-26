@@ -11,16 +11,56 @@ const MAX_ANIM_DIM: u32 = 4096;
 const MAX_ANIM_PIXELS: u64 = 16_000_000;
 const MAX_ANIM_FRAMES: usize = 300;
 const MAX_ANIM_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum raw compressed file size accepted when reading animated media files from disk.
+pub const MAX_ANIM_MEDIA_FILE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Inspect RIFF/WEBP container chunks to determine whether the WebP declares animation
+/// (`VP8X` animation bit `0x02` or an `ANIM` chunk).
+fn webp_has_animation_chunks(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return false;
+    }
+    let mut pos = 12usize;
+    while pos + 8 <= bytes.len() {
+        let fourcc = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        let payload_start = pos + 8;
+        let Some(payload_end) = payload_start.checked_add(size) else {
+            return false;
+        };
+        if payload_end > bytes.len() {
+            return false;
+        }
+        if fourcc == b"ANIM" {
+            return true;
+        }
+        if fourcc == b"VP8X" && size >= 1 && (bytes[payload_start] & 0x02) != 0 {
+            return true;
+        }
+        let Some(next) = payload_end.checked_add(size & 1) else {
+            return false;
+        };
+        pos = next;
+    }
+    false
+}
 
 /// Decode all composited frames `(RgbaImage, delay_ms)` from an animated (or static) **WebP**
 /// buffer using `zenwebp`'s spec-compliant canvas compositor.
 pub fn decode_webp_frames(bytes: &[u8]) -> Result<Vec<(RgbaImage, u32)>, String> {
-    let mut cfg = zenwebp::decoder::DecodeConfig::default();
-    cfg.limits = zenwebp::decoder::Limits::default()
-        .max_dimensions(MAX_ANIM_DIM, MAX_ANIM_DIM)
-        .max_total_pixels(MAX_ANIM_PIXELS)
-        .max_frame_count(MAX_ANIM_FRAMES as u64)
-        .max_memory(MAX_ANIM_TOTAL_BYTES as u64);
+    let cfg = zenwebp::decoder::DecodeConfig {
+        limits: zenwebp::decoder::Limits::default()
+            .max_dimensions(MAX_ANIM_DIM, MAX_ANIM_DIM)
+            .max_total_pixels(MAX_ANIM_PIXELS)
+            .max_frame_count(MAX_ANIM_FRAMES as u64)
+            .max_memory(MAX_ANIM_TOTAL_BYTES as u64),
+        ..Default::default()
+    };
 
     match zenwebp::mux::AnimationDecoder::new_with_config(bytes, &cfg) {
         Ok(mut dec) => {
@@ -52,7 +92,7 @@ pub fn decode_webp_frames(bytes: &[u8]) -> Result<Vec<(RgbaImage, u32)>, String>
                     frame.data
                 } else if frame.data.len() == expected_rgb {
                     let mut out = Vec::with_capacity(expected_rgba);
-                    for px in frame.data.chunks_exact(3) {
+                    for px in frame.data.as_chunks::<3>().0 {
                         out.extend_from_slice(&[px[0], px[1], px[2], 255]);
                     }
                     out
@@ -61,7 +101,7 @@ pub fn decode_webp_frames(bytes: &[u8]) -> Result<Vec<(RgbaImage, u32)>, String>
                 };
                 let img = RgbaImage::from_raw(frame.width, frame.height, rgba_buf)
                     .ok_or_else(|| "Invalid WebP frame dimensions".to_string())?;
-                let delay = frame.duration_ms.clamp(20, 60_000);
+                let delay = frame.duration_ms.clamp(16, 60_000);
                 frames.push((img, delay));
             }
             if frames.is_empty() {
@@ -69,9 +109,23 @@ pub fn decode_webp_frames(bytes: &[u8]) -> Result<Vec<(RgbaImage, u32)>, String>
             }
             Ok(frames)
         }
-        Err(_) => {
-            // Static WebP fallback (returns a single 100ms frame)
+        Err(anim_err) => {
+            if webp_has_animation_chunks(bytes) {
+                return Err(format!("Animated WebP decode error: {anim_err}"));
+            }
+            // Static WebP fallback (still strictly bounded by animation safety limits)
             let img = decode_rgba_from_bytes(bytes)?;
+            let (w, h) = img.dimensions();
+            if w == 0
+                || h == 0
+                || w > MAX_ANIM_DIM
+                || h > MAX_ANIM_DIM
+                || (w as u64).saturating_mul(h as u64) > MAX_ANIM_PIXELS
+            {
+                return Err(format!(
+                    "WebP dimensions {w}x{h} exceed animation safety limit ({MAX_ANIM_DIM}px)"
+                ));
+            }
             Ok(vec![(img, 100)])
         }
     }
@@ -196,7 +250,7 @@ pub fn decode_apng_frames(bytes: &[u8]) -> Result<Vec<(RgbaImage, u32)>, String>
             100
         } else {
             (((fc.delay_num as u64) * 1000 + (den as u64 / 2)) / den as u64)
-                .clamp(20, 60_000) as u32
+                .clamp(16, 60_000) as u32
         };
         frames.push((canvas.clone(), delay_ms));
 
@@ -360,7 +414,7 @@ fn raw_png_frame_to_rgba(raw: &[u8], info: png::OutputInfo) -> Result<RgbaImage,
                 return Err("Truncated RGB PNG frame".to_string());
             }
             let mut out = Vec::with_capacity(pixels * 4);
-            for c in raw[..pixels * 3].chunks_exact(3) {
+            for c in raw[..pixels * 3].as_chunks::<3>().0 {
                 out.extend_from_slice(&[c[0], c[1], c[2], 255]);
             }
             out
@@ -370,7 +424,7 @@ fn raw_png_frame_to_rgba(raw: &[u8], info: png::OutputInfo) -> Result<RgbaImage,
                 return Err("Truncated GrayscaleAlpha PNG frame".to_string());
             }
             let mut out = Vec::with_capacity(pixels * 4);
-            for c in raw[..pixels * 2].chunks_exact(2) {
+            for c in raw[..pixels * 2].as_chunks::<2>().0 {
                 out.extend_from_slice(&[c[0], c[0], c[0], c[1]]);
             }
             out
@@ -485,5 +539,74 @@ mod tests {
         assert_eq!(ovs.len(), 2);
         assert_eq!(ovs[0].0.mask_alpha.get_pixel(0, 0)[0], 255);
         assert_eq!(ovs[0].0.mask_alpha.get_pixel(32, 32)[0], 0);
+    }
+
+    #[test]
+    fn decode_apng_handles_sep_default_img_blend_over_and_dispose_previous() {
+        let mut apng_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut apng_bytes, 16, 16);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.set_animated(3, 0).unwrap();
+            enc.set_sep_def_img(true).unwrap();
+            let mut writer = enc.write_header().unwrap();
+
+            // Separate static fallback IDAT (must be skipped by APNG animation decoder)
+            let fallback = RgbaImage::from_pixel(16, 16, Rgba([10, 10, 10, 255]));
+            writer.write_image_data(fallback.as_raw()).unwrap();
+
+            // Frame 0: solid blue canvas, DisposeOp::None, 40ms
+            writer.set_frame_delay(40, 1000).unwrap();
+            writer.set_dispose_op(png::DisposeOp::None).unwrap();
+            writer.set_blend_op(png::BlendOp::Source).unwrap();
+            let f0 = RgbaImage::from_pixel(16, 16, Rgba([0, 0, 200, 255]));
+            writer.write_image_data(f0.as_raw()).unwrap();
+
+            // Frame 1: semi-transparent red over blue with DisposeOp::Previous, 85ms
+            writer.set_frame_delay(85, 1000).unwrap();
+            writer.set_dispose_op(png::DisposeOp::Previous).unwrap();
+            writer.set_blend_op(png::BlendOp::Over).unwrap();
+            let f1 = RgbaImage::from_pixel(16, 16, Rgba([255, 0, 0, 128]));
+            writer.write_image_data(f1.as_raw()).unwrap();
+
+            // Frame 2: transparent frame with BlendOp::Over -> must restore Frame 0 blue canvas (not red!)
+            writer.set_frame_delay(120, 1000).unwrap();
+            writer.set_dispose_op(png::DisposeOp::None).unwrap();
+            writer.set_blend_op(png::BlendOp::Over).unwrap();
+            let f2 = RgbaImage::from_pixel(16, 16, Rgba([0, 0, 0, 0]));
+            writer.write_image_data(f2.as_raw()).unwrap();
+            writer.finish().unwrap();
+        }
+
+        let frames = decode_apng_frames(&apng_bytes).expect("decode complex apng");
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0].1, 40);
+        assert_eq!(frames[1].1, 85);
+        assert_eq!(frames[2].1, 120);
+        assert_eq!(frames[0].0.get_pixel(8, 8), &Rgba([0, 0, 200, 255]));
+        // Frame 1 blended semi-transparent red over blue -> both R and B non-zero
+        let p1 = frames[1].0.get_pixel(8, 8);
+        assert!(p1[0] > 100 && p1[2] > 80 && p1[3] == 255);
+        // Frame 2 restored Frame 0 via DisposeOp::Previous
+        assert_eq!(frames[2].0.get_pixel(8, 8), &Rgba([0, 0, 200, 255]));
+    }
+
+    #[test]
+    fn decode_webp_rejects_corrupt_animated_stream_instead_of_fallback() {
+        // Minimal RIFF/WEBP with VP8X animation flag (0x02) and truncated payload
+        let mut fake = Vec::new();
+        fake.extend_from_slice(b"RIFF");
+        fake.extend_from_slice(&22u32.to_le_bytes());
+        fake.extend_from_slice(b"WEBP");
+        fake.extend_from_slice(b"VP8X");
+        fake.extend_from_slice(&10u32.to_le_bytes());
+        fake.extend_from_slice(&[0x02, 0, 0, 0, 15, 0, 0, 15, 0, 0]);
+        assert!(webp_has_animation_chunks(&fake));
+        let err = decode_webp_frames(&fake).unwrap_err();
+        assert!(
+            err.contains("Animated WebP"),
+            "Expected animated WebP error, got: {err}"
+        );
     }
 }

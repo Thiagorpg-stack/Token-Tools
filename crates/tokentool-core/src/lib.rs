@@ -26,19 +26,23 @@ pub use ai_bg::{
 };
 pub use anim_decode::{
     decode_animated_image_frames, decode_apng_frames, decode_webp_frames,
-    overlays_from_animated_frames, slice_sprite_sheet,
+    overlays_from_animated_frames, slice_sprite_sheet, MAX_ANIM_MEDIA_FILE_BYTES,
 };
 pub use animate::{
-    composite_animated_portrait_frames, composite_animated_portrait_frames_with_effect,
-    decode_gif_frames, encode_animated_apng, encode_animated_gif, encode_animated_token_bytes,
-    encode_animated_token_bytes_with_quality, encode_animated_webp,
-    encode_animated_webp_with_quality, render_animated_sources_with_progress,
-    render_animation_frame, render_animation_frames, render_animation_frames_with_progress,
-    write_animated_token_file, write_animated_token_file_with_quality, AnimatedOutputFormat,
-    TokenAnimationEffect, TokenAnimationPreset, TokenAnimationSpec, TokenMotionEffect,
-    TokenVfxEffect, ELEMENTAL_FX_SWATCHES,
+    anim_out_size, composite_animated_portrait_frames,
+    composite_animated_portrait_frames_with_effect, decode_gif_frames, encode_animated_apng,
+    encode_animated_gif, encode_animated_token_bytes, encode_animated_token_bytes_with_quality,
+    encode_animated_webp, encode_animated_webp_with_quality,
+    render_animated_sources_with_progress, render_animation_frame, render_animation_frames,
+    render_animation_frames_with_progress, write_animated_token_file,
+    write_animated_token_file_with_quality, AnimatedOutputFormat, TokenAnimationEffect,
+    TokenAnimationPreset, TokenAnimationSpec, TokenMotionEffect, TokenVfxEffect,
+    ELEMENTAL_FX_SWATCHES,
 };
-pub use webm::{encode_animated_webm, encode_animated_webm_with_quality};
+pub use webm::{
+    encode_animated_webm, encode_animated_webm_with_quality, encode_webm_frame, mux_webm_frames,
+    prepare_webm_encoder_config, EncodedWebmFrame, WebmEncoderConfig, MAX_WEBM_DIM,
+};
 pub use auto_frame::{smart_auto_frame, SmartFrameFocus, SmartFrameResult};
 pub use badge::{draw_token_badge, register_badge_fallback_fonts};
 pub use batch::{

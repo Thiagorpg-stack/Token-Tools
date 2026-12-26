@@ -187,10 +187,10 @@ pub(crate) fn apply_fire_ring(
                 continue;
             }
             let u = x as f32 * inv_w;
-            // Integer period (6) + integer scroll speeds (2 and 4) => exact mathematical seamless loop!
-            let n1 = periodic_value_noise(u * 6.0, v * 6.0 + t * 2.0, 6);
-            let n2 = periodic_value_noise(u * 12.0 + 3.1, v * 12.0 + t * 4.0, 12);
-            let n3 = periodic_value_noise(u * 24.0 + 1.7, v * 24.0 + t * 6.0, 24);
+            // Exact integer Y periods matched to integer scroll speeds => mathematically seamless loop!
+            let n1 = periodic_value_noise(u * 6.0, v * 3.0 + t * 3.0, 6, 3);
+            let n2 = periodic_value_noise(u * 12.0 + 3.1, v * 6.0 + t * 6.0, 12, 6);
+            let n3 = periodic_value_noise(u * 24.0 + 1.7, v * 12.0 + t * 12.0, 24, 12);
             let fbm = n1 * 0.55 + n2 * 0.30 + n3 * 0.15;
 
             // Boost flame licking around the silhouette perimeter
@@ -238,7 +238,7 @@ pub(crate) fn apply_fire_ring(
             }
             let edge_w = ((0.88 - halo_here) / 0.55).clamp(0.0, 1.0);
             let u = dx as f32 * inv_w;
-            let n = periodic_value_noise(u * 12.0, v * 12.0 + t * 4.0, 12);
+            let n = periodic_value_noise(u * 12.0, v * 6.0 + t * 6.0, 12, 6);
             let lick = (edge_w * (n - 0.32).max(0.0) * 1.15 * inten * a_mult).clamp(0.0, 0.72);
             if lick > 0.02 {
                 let dst = out.get_pixel_mut(dx, dy);
@@ -357,7 +357,7 @@ pub(crate) fn apply_lightning_arcs(
     for arc_idx in 0..arc_count {
         let seed = hash_u32(step.wrapping_mul(2654435761) ^ arc_idx.wrapping_mul(40503));
         let start_ang = (arc_idx as f32 / arc_count as f32) * TAU
-            + t * TAU * 0.5
+            + t * TAU
             + ((seed & 0xFF) as f32 / 255.0 - 0.5) * 0.55;
         let span = (0.45 + 0.55 * (((seed >> 8) & 0xFF) as f32 / 255.0)) * inten.clamp(0.7, 1.3);
 
@@ -678,14 +678,16 @@ pub(crate) fn apply_hologram_glitch(
 
     let step = ((t * 16.0).floor() as u32) % 16;
     let chroma_dx = ((1.2 + 4.5 * burst) * inten * (w as f32 / 256.0)).clamp(1.0, 14.0);
-    let scan_phase = (t * h as f32 * 0.25) as i32;
+    // Keep scanline scroll an exact multiple of 3 so CRT scanlines loop seamlessly at any height.
+    let scan_cycles = ((h / 12).max(1) * 3) as f32;
+    let scan_phase = (t * scan_cycles).floor() as i32;
     let a_mult = (accent[3] as f32 / 255.0).clamp(0.2, 1.0);
 
     // Pick 3 horizontal glitch slice bands active during bursts
     let mut bands = [(0u32, 0u32, 0.0f32); 3];
     for (idx, band) in bands.iter_mut().enumerate() {
         let bh = hash_u32(step.wrapping_mul(747796405) ^ (idx as u32).wrapping_mul(2891336453));
-        let y0 = ((bh & 0xFFFF) as u32 * h) >> 16;
+        let y0 = (((bh & 0xFFFF) as u64 * h as u64) >> 16) as u32;
         let height = ((h as f32 * (0.04 + 0.07 * (((bh >> 16) & 0xFF) as f32 / 255.0))) as u32)
             .clamp(2, h / 4);
         let dir = if (bh >> 24) & 1 == 0 { 1.0 } else { -1.0 };
@@ -757,8 +759,11 @@ fn hash_u32(mut x: u32) -> u32 {
     x
 }
 
-/// Tileable 2D value noise with integer grid period `period` (guarantees exact seamless loops!).
-fn periodic_value_noise(x: f32, y: f32, period: i32) -> f32 {
+/// Tileable 2D value noise with independent integer periods `(period_x, period_y)`
+/// (guarantees exact seamless loops across both axes).
+fn periodic_value_noise(x: f32, y: f32, period_x: i32, period_y: i32) -> f32 {
+    let px = period_x.max(1);
+    let py = period_y.max(1);
     let xi = x.floor() as i32;
     let yi = y.floor() as i32;
     let xf = x - xi as f32;
@@ -767,9 +772,14 @@ fn periodic_value_noise(x: f32, y: f32, period: i32) -> f32 {
     let v = yf * yf * (3.0 - 2.0 * yf);
 
     let grid = |gx: i32, gy: i32| -> f32 {
-        let wx = gx.rem_euclid(period) as u32;
-        let wy = gy.rem_euclid(period) as u32;
-        let h = hash_u32(wx.wrapping_mul(374761393) ^ wy.wrapping_mul(668265263) ^ (period as u32));
+        let wx = gx.rem_euclid(px) as u32;
+        let wy = gy.rem_euclid(py) as u32;
+        let h = hash_u32(
+            wx.wrapping_mul(374761393)
+                ^ wy.wrapping_mul(668265263)
+                ^ (px as u32).wrapping_mul(2246822519)
+                ^ (py as u32),
+        );
         (h & 0xFFFF) as f32 / 65535.0
     };
 
@@ -987,6 +997,18 @@ fn draw_glow_disc(
     strength: f32,
 ) {
     let (w, h) = img.dimensions();
+    if w == 0
+        || h == 0
+        || !cx.is_finite()
+        || !cy.is_finite()
+        || !radius.is_finite()
+        || cx + radius < 0.0
+        || cy + radius < 0.0
+        || cx - radius >= w as f32
+        || cy - radius >= h as f32
+    {
+        return;
+    }
     let x0 = (cx - radius).floor().max(0.0) as u32;
     let y0 = (cy - radius).floor().max(0.0) as u32;
     let x1 = (cx + radius).ceil().min((w - 1) as f32) as u32;
@@ -1025,6 +1047,19 @@ fn draw_glow_segment(
 ) {
     let (w, h) = img.dimensions();
     let pad = glow_w.ceil();
+    if w == 0
+        || h == 0
+        || !p0.0.is_finite()
+        || !p0.1.is_finite()
+        || !p1.0.is_finite()
+        || !p1.1.is_finite()
+        || p0.0.max(p1.0) + pad < 0.0
+        || p0.1.max(p1.1) + pad < 0.0
+        || p0.0.min(p1.0) - pad >= w as f32
+        || p0.1.min(p1.1) - pad >= h as f32
+    {
+        return;
+    }
     let min_x = (p0.0.min(p1.0) - pad).floor().max(0.0) as u32;
     let max_x = (p0.0.max(p1.0) + pad).ceil().min((w - 1) as f32) as u32;
     let min_y = (p0.1.min(p1.1) - pad).floor().max(0.0) as u32;
@@ -1101,11 +1136,13 @@ mod tests {
         img
     }
 
+    type FxShaderFn = fn(&RgbaImage, [u8; 4], f32, f32) -> RgbaImage;
+
     #[test]
     fn all_procedural_fx_preserve_dims_and_animate_across_phases() {
         let base = sample_circle_token();
         let accent = [255, 120, 30, 235];
-        let effects: [(&str, fn(&RgbaImage, [u8; 4], f32, f32) -> RgbaImage); 9] = [
+        let effects: [(&str, FxShaderFn); 10] = [
             ("heartbeat", apply_heartbeat_rage),
             ("ghost", apply_ethereal_ghost),
             ("mirror", |b, _, t, i| apply_mirror_image(b, t, i)),
@@ -1115,6 +1152,7 @@ mod tests {
             ("frost", apply_frost_aura),
             ("runes", apply_arcane_runes),
             ("shockwave", apply_shockwave_ring),
+            ("glitch", apply_hologram_glitch),
         ];
 
         for (name, f) in effects {
@@ -1127,18 +1165,28 @@ mod tests {
                 b.as_raw(),
                 "{name} produced identical frames at t=0.12 and t=0.58"
             );
-        }
 
-        let g0 = apply_hologram_glitch(&base, [0, 245, 255, 235], 0.22, 1.0);
-        let g1 = apply_hologram_glitch(&base, [0, 245, 255, 235], 0.50, 1.0);
-        assert_eq!(g0.dimensions(), (64, 64));
-        assert_ne!(g0.as_raw(), g1.as_raw(), "glitch must animate");
+            // Seamless loop verification: phase 0.0 and phase 1.0 must match within <= 1 LSB (f32 trig rounding)
+            let f0 = f(&base, accent, 0.0, 1.0);
+            let f1 = f(&base, accent, 1.0, 1.0);
+            let max_diff = f0
+                .as_raw()
+                .iter()
+                .zip(f1.as_raw().iter())
+                .map(|(&p0, &p1)| p0.abs_diff(p1))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_diff <= 1,
+                "{name} loop seam discontinuity between t=0.0 and t=1.0 (max channel diff={max_diff})"
+            );
+        }
     }
 
     #[test]
     fn periodic_noise_loops_exactly_at_period_boundary() {
-        let a = periodic_value_noise(1.75, 2.35, 6);
-        let b = periodic_value_noise(1.75 + 6.0, 2.35 + 6.0, 6);
+        let a = periodic_value_noise(1.75, 2.35, 6, 3);
+        let b = periodic_value_noise(1.75 + 6.0, 2.35 + 3.0, 6, 3);
         assert!((a - b).abs() < 1e-6);
     }
 }

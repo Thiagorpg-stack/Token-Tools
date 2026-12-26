@@ -597,7 +597,7 @@ fn has_opaque_outside_inscribed_circle(img: &RgbaImage) -> bool {
     false
 }
 
-fn anim_out_size(comp: &TokenComposition) -> (u32, u32) {
+pub fn anim_out_size(comp: &TokenComposition) -> (u32, u32) {
     let ow = comp.overlay_width.max(1);
     let oh = comp.overlay_height.max(1);
     if comp.clip_portrait {
@@ -943,11 +943,11 @@ where
             static_overlay
         };
         let delay = if p_slice.len() >= o_slice.len() && has_anim_p {
-            p_slice[idx % p_slice.len()].1.max(20)
+            p_slice[idx % p_slice.len()].1.max(16)
         } else if has_anim_o {
-            o_slice[idx % o_slice.len()].1.max(20)
+            o_slice[idx % o_slice.len()].1.max(16)
         } else {
-            spec.frame_delay_ms().max(20)
+            spec.frame_delay_ms().max(16)
         };
 
         let img = if apply_procedural_over_media {
@@ -1180,7 +1180,8 @@ pub fn encode_animated_webp_with_quality(
         return Err("Cannot encode empty animation".to_string());
     }
     let (w, h) = frames[0].0.dimensions();
-    if w == 0 || h == 0 || w > 16384 || h > 16384 {
+    let max_dim = if quality >= 100 { 16384 } else { 16383 };
+    if w == 0 || h == 0 || w > max_dim || h > max_dim {
         return Err(format!("Unsupported WebP animation dimensions: {w}x{h}"));
     }
 
@@ -1291,11 +1292,6 @@ pub fn encode_animated_apng(frames: &[(RgbaImage, u32)]) -> Result<Vec<u8>, Stri
         encoder
             .set_blend_op(png::BlendOp::Source)
             .map_err(|e| format!("APNG blend_op error: {e}"))?;
-
-        let first_delay = frames[0].1.clamp(16, u16::MAX as u32) as u16;
-        encoder
-            .set_frame_delay(first_delay, 1000)
-            .map_err(|e| format!("APNG initial delay error: {e}"))?;
 
         let mut writer = encoder
             .write_header()
