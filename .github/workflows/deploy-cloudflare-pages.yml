@@ -41,6 +41,12 @@ jobs:
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@v2
 
+      - name: Run workspace unit & integration tests
+        run: cargo test --workspace
+
+      - name: Run workspace clippy
+        run: cargo clippy --workspace --all-targets
+
       - name: Verify wasm32 workspace compilation
         run: cargo check --target wasm32-unknown-unknown --workspace
 
@@ -50,9 +56,8 @@ jobs:
           set -euo pipefail
           ARCHIVE="trunk-x86_64-unknown-linux-gnu.tar.gz"
           BASE_URL="https://github.com/trunk-rs/trunk/releases/download/v${TRUNK_VERSION}"
+          EXPECTED="755255661b7742c87dcf7f966d71c5b0b36cc45ab937305f3a5d297c46f5e797"
           curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "/tmp/${ARCHIVE}"
-          curl -fsSL "${BASE_URL}/${ARCHIVE}.sha256" -o "/tmp/${ARCHIVE}.sha256"
-          EXPECTED="$(awk '{print $1}' "/tmp/${ARCHIVE}.sha256")"
           echo "${EXPECTED}  /tmp/${ARCHIVE}" | sha256sum -c -
           mkdir -p "${HOME}/.local/bin"
           tar -xzf "/tmp/${ARCHIVE}" -C "${HOME}/.local/bin"
@@ -62,7 +67,7 @@ jobs:
 
       - name: Build optimized WebAssembly release bundle
         working-directory: crates/tokentool-app
-        run: trunk build --release --public-url "./"
+        run: trunk build --cargo-profile wasm-release --public-url "./"
 
       - name: Prepare Cloudflare Pages headers & verify bundle
         shell: bash
@@ -70,6 +75,7 @@ jobs:
           set -euo pipefail
           rm -f dist-web/.trunk-lock
           test -f dist-web/index.html
+          test -f dist-web/ai_worker.js
           test -f dist-web/logo.svg
           test -f dist-web/tokentool.ico
           test -f dist-web/apple-touch-icon.png
@@ -80,6 +86,9 @@ jobs:
             X-Content-Type-Options: nosniff
             X-Frame-Options: SAMEORIGIN
             Referrer-Policy: no-referrer
+            Permissions-Policy: camera=(), microphone=(), geolocation=()
+            Strict-Transport-Security: max-age=31536000; includeSubDomains
+            Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob: https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src 'self' https: data: blob:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'
 
           /index.html
             Cache-Control: public, max-age=0, must-revalidate
@@ -90,6 +99,9 @@ jobs:
 
           /*.js
             Cache-Control: public, max-age=31536000, immutable
+
+          /ai_worker.js
+            Cache-Control: public, max-age=0, must-revalidate
           EOF
 
       - name: Upload dist-web artifact
@@ -114,14 +126,13 @@ jobs:
 
       - name: Deploy to Cloudflare Pages
         if: steps.cf_check.outputs.ready == 'true'
-        uses: cloudflare/wrangler-action@v3
-        with:
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: >-
-            pages deploy dist-web
-            --project-name=${{ vars.CLOUDFLARE_PAGES_PROJECT || 'tokentool' }}
-            --branch=${{ github.head_ref || github.ref_name }}
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CF_PROJECT: ${{ vars.CLOUDFLARE_PAGES_PROJECT || 'tokentool' }}
+          CF_BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: npx --yes wrangler@3 pages deploy dist-web --project-name="${CF_PROJECT}" --branch="${CF_BRANCH}"
 
       - name: Cloudflare Pages setup instructions (when secrets are not configured)
         if: steps.cf_check.outputs.ready != 'true'

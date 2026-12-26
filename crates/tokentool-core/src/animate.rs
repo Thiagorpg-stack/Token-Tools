@@ -4,12 +4,14 @@
 
 use crate::compositor::{compose_token_for_export_with_masks, gaussian_blur_rgba, render_transformed_layer};
 use crate::model::{LayerTransform, LoadedOverlay, PortraitMasks, TokenComposition};
+use crate::overlay::atomic_write_bytes;
 use image::{GrayImage, Luma, Rgba, RgbaImage};
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::io::Cursor;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const MAX_GIF_DIM: u32 = 4096;
 const MAX_GIF_PIXELS: u64 = 16_000_000;
@@ -94,6 +96,63 @@ impl TokenAnimationSpec {
     }
 }
 
+fn has_opaque_outside_inscribed_circle(img: &RgbaImage) -> bool {
+    let (w, h) = img.dimensions();
+    if w < 8 || h < 8 {
+        return false;
+    }
+    let cx = w as f32 * 0.5;
+    let cy = h as f32 * 0.5;
+    let r_sq = (w.min(h) as f32 * 0.49).powi(2);
+    let step = (w.max(h) / 64).max(1);
+    let mut y = 0;
+    while y < h {
+        let dy = y as f32 + 0.5 - cy;
+        let mut x = 0;
+        while x < w {
+            let dx = x as f32 + 0.5 - cx;
+            if dx * dx + dy * dy > r_sq && img.get_pixel(x, y)[3] > 24 {
+                return true;
+            }
+            x += step;
+        }
+        y += step;
+    }
+    false
+}
+
+fn anim_out_size(comp: &TokenComposition) -> (u32, u32) {
+    let ow = comp.overlay_width.max(1);
+    let oh = comp.overlay_height.max(1);
+    if comp.clip_portrait {
+        (ow, oh)
+    } else {
+        // Leave headroom for unclipped portraits during animation frames.
+        (((ow as f32) * 1.25).ceil() as u32, ((oh as f32) * 1.25).ceil() as u32)
+    }
+}
+
+fn apply_effect_over_base(base: &RgbaImage, spec: &TokenAnimationSpec, t: f32) -> RgbaImage {
+    let angle_tau = t * std::f32::consts::TAU;
+    let intensity = if spec.intensity.is_finite() {
+        spec.intensity.clamp(0.1, 2.0)
+    } else {
+        1.0
+    };
+    match spec.effect {
+        TokenAnimationEffect::PulseAura => {
+            let pulse = 0.35 + 0.65 * (0.5 + 0.5 * angle_tau.sin());
+            apply_pulse_aura(base, spec.accent_color, pulse * intensity)
+        }
+        TokenAnimationEffect::ShimmerSweep => {
+            let mut img = base.clone();
+            apply_shimmer_sweep(&mut img, spec.accent_color, t, intensity);
+            img
+        }
+        _ => base.clone(),
+    }
+}
+
 /// Render a single frame at normalized phase `phase` in `[0.0, 1.0)` for live preview or export.
 pub fn render_animation_frame(
     comp: &TokenComposition,
@@ -104,25 +163,38 @@ pub fn render_animation_frame(
     spec: &TokenAnimationSpec,
     phase: f32,
 ) -> RgbaImage {
+    let safe_phase = if phase.is_finite() { phase } else { 0.0 };
     let t = if spec.reverse {
-        (1.0 - phase.rem_euclid(1.0)).rem_euclid(1.0)
+        (1.0 - safe_phase.rem_euclid(1.0)).rem_euclid(1.0)
     } else {
-        phase.rem_euclid(1.0)
+        safe_phase.rem_euclid(1.0)
     };
     let angle_tau = t * std::f32::consts::TAU;
-    let intensity = spec.intensity.clamp(0.1, 2.0);
+    let intensity = if spec.intensity.is_finite() {
+        spec.intensity.clamp(0.1, 2.0)
+    } else {
+        1.0
+    };
 
     let mut frame_comp = comp.clone();
     // Keep constant canvas dimensions across all animation frames!
     frame_comp.auto_crop_export = false;
-    let out_size = (frame_comp.overlay_width.max(1), frame_comp.overlay_height.max(1));
+    let out_size = anim_out_size(&frame_comp);
 
     match spec.effect {
         TokenAnimationEffect::SpinOverlay => {
             if let Some(ov) = overlay {
                 let mut rotated_ov = ov.clone();
+                // Scale non-circular overlays (hex, square, diamond, shield) slightly inward so
+                // corners are never chopped off while spinning at 45 degrees!
+                let rot_scale = if has_opaque_outside_inscribed_circle(&ov.overlay_rgba) {
+                    (1.0 / std::f64::consts::SQRT_2).max(0.72)
+                } else {
+                    1.0
+                };
                 let rot_tf = LayerTransform {
                     rotation_deg: (t * 360.0) as f64,
+                    scale: rot_scale,
                     ..LayerTransform::default()
                 };
                 rotated_ov.overlay_rgba = render_transformed_layer(
@@ -179,7 +251,7 @@ pub fn render_animation_frame(
             }
         }
         TokenAnimationEffect::HueCycleOverlay => {
-            let shift = ((t * 360.0 + 180.0) % 360.0) - 180.0;
+            let shift = ((frame_comp.overlay_tint.hue_shift_deg + t * 360.0 + 180.0).rem_euclid(360.0)) - 180.0;
             frame_comp.overlay_tint.hue_shift_deg = shift;
             // OverlayTint.saturation is an additive shift in -1.0..=1.0 (0.0 = original).
             frame_comp.overlay_tint.saturation =
@@ -208,7 +280,7 @@ pub fn render_animation_frame(
                 out_size,
             )
         }
-        TokenAnimationEffect::PulseAura => {
+        TokenAnimationEffect::PulseAura | TokenAnimationEffect::ShimmerSweep => {
             let base = compose_token_for_export_with_masks(
                 &frame_comp,
                 overlay,
@@ -217,20 +289,7 @@ pub fn render_animation_frame(
                 masks,
                 out_size,
             );
-            let pulse = 0.35 + 0.65 * (0.5 + 0.5 * angle_tau.sin());
-            apply_pulse_aura(&base, spec.accent_color, pulse * intensity)
-        }
-        TokenAnimationEffect::ShimmerSweep => {
-            let mut base = compose_token_for_export_with_masks(
-                &frame_comp,
-                overlay,
-                background,
-                portrait,
-                masks,
-                out_size,
-            );
-            apply_shimmer_sweep(&mut base, spec.accent_color, t, intensity);
-            base
+            apply_effect_over_base(&base, spec, t)
         }
     }
 }
@@ -244,21 +303,90 @@ pub fn render_animation_frames(
     masks: Option<&PortraitMasks>,
     spec: &TokenAnimationSpec,
 ) -> Vec<(RgbaImage, u32)> {
+    render_animation_frames_with_progress(
+        comp,
+        overlay,
+        background,
+        portrait,
+        masks,
+        spec,
+        None,
+        |_, _| {},
+    )
+    .unwrap_or_default()
+}
+
+/// Render all frames with pre-composed base optimization (for PulseAura/ShimmerSweep),
+/// optional cancellation flag, and progress callback `(done, total)`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_animation_frames_with_progress<F>(
+    comp: &TokenComposition,
+    overlay: Option<&LoadedOverlay>,
+    background: Option<&RgbaImage>,
+    portrait: Option<&RgbaImage>,
+    masks: Option<&PortraitMasks>,
+    spec: &TokenAnimationSpec,
+    cancel: Option<&AtomicBool>,
+    mut on_progress: F,
+) -> Result<Vec<(RgbaImage, u32)>, String>
+where
+    F: FnMut(u32, u32),
+{
     let count = spec.frame_count.clamp(2, 120);
     let delay = spec.frame_delay_ms();
-    let render_one = |i: u32| {
-        let phase = i as f32 / count as f32;
-        let img = render_animation_frame(comp, overlay, background, portrait, masks, spec, phase);
-        (img, delay)
+
+    // Fast path: pre-compose base image once for pixel-post-effect loops (PulseAura / ShimmerSweep).
+    let precomposed_base = if matches!(
+        spec.effect,
+        TokenAnimationEffect::PulseAura | TokenAnimationEffect::ShimmerSweep
+    ) {
+        let mut frame_comp = comp.clone();
+        frame_comp.auto_crop_export = false;
+        let out_size = anim_out_size(&frame_comp);
+        Some(compose_token_for_export_with_masks(
+            &frame_comp,
+            overlay,
+            background,
+            portrait,
+            masks,
+            out_size,
+        ))
+    } else {
+        None
     };
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        (0..count).into_par_iter().map(render_one).collect()
+
+    let render_idx = |i: u32| -> (RgbaImage, u32) {
+        let raw_phase = i as f32 / count as f32;
+        if let Some(ref base) = precomposed_base {
+            let t = if spec.reverse {
+                (1.0 - raw_phase.rem_euclid(1.0)).rem_euclid(1.0)
+            } else {
+                raw_phase.rem_euclid(1.0)
+            };
+            (apply_effect_over_base(base, spec, t), delay)
+        } else {
+            let img = render_animation_frame(comp, overlay, background, portrait, masks, spec, raw_phase);
+            (img, delay)
+        }
+    };
+
+    let mut out = Vec::with_capacity(count as usize);
+    let chunk_size = 8u32;
+    let mut done = 0u32;
+    while done < count {
+        if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+            return Err("Animation render cancelled".to_string());
+        }
+        let end = (done + chunk_size).min(count);
+        #[cfg(not(target_arch = "wasm32"))]
+        let chunk: Vec<(RgbaImage, u32)> = (done..end).into_par_iter().map(render_idx).collect();
+        #[cfg(target_arch = "wasm32")]
+        let chunk: Vec<(RgbaImage, u32)> = (done..end).map(render_idx).collect();
+        out.extend(chunk);
+        done = end;
+        on_progress(done, count);
     }
-    #[cfg(target_arch = "wasm32")]
-    {
-        (0..count).map(render_one).collect()
-    }
+    Ok(out)
 }
 
 /// Composite an animated portrait sequence (e.g. decoded from an animated `.gif`) through
@@ -270,27 +398,52 @@ pub fn composite_animated_portrait_frames(
     portrait_frames: &[(RgbaImage, u32)],
     masks: Option<&PortraitMasks>,
 ) -> Vec<(RgbaImage, u32)> {
+    composite_animated_portrait_frames_with_effect(
+        comp,
+        overlay,
+        background,
+        portrait_frames,
+        masks,
+        None,
+    )
+}
+
+/// Composite an animated portrait sequence with an optional procedural loop effect layered on top.
+pub fn composite_animated_portrait_frames_with_effect(
+    comp: &TokenComposition,
+    overlay: Option<&LoadedOverlay>,
+    background: Option<&RgbaImage>,
+    portrait_frames: &[(RgbaImage, u32)],
+    masks: Option<&PortraitMasks>,
+    effect_spec: Option<&TokenAnimationSpec>,
+) -> Vec<(RgbaImage, u32)> {
+    let total = portrait_frames.len().max(1) as f32;
     let mut frame_comp = comp.clone();
     frame_comp.auto_crop_export = false;
-    let out_size = (frame_comp.overlay_width.max(1), frame_comp.overlay_height.max(1));
-    let render_one = |(p_img, delay): &(RgbaImage, u32)| {
-        let out = compose_token_for_export_with_masks(
-            &frame_comp,
-            overlay,
-            background,
-            Some(p_img),
-            masks,
-            out_size,
-        );
+    let out_size = anim_out_size(&frame_comp);
+    let render_one = |(idx, (p_img, delay)): (usize, &(RgbaImage, u32))| {
+        let out = if let Some(spec) = effect_spec {
+            let phase = idx as f32 / total;
+            render_animation_frame(&frame_comp, overlay, background, Some(p_img), masks, spec, phase)
+        } else {
+            compose_token_for_export_with_masks(
+                &frame_comp,
+                overlay,
+                background,
+                Some(p_img),
+                masks,
+                out_size,
+            )
+        };
         (out, (*delay).max(20))
     };
     #[cfg(not(target_arch = "wasm32"))]
     {
-        portrait_frames.par_iter().map(render_one).collect()
+        portrait_frames.par_iter().enumerate().map(render_one).collect()
     }
     #[cfg(target_arch = "wasm32")]
     {
-        portrait_frames.iter().map(render_one).collect()
+        portrait_frames.iter().enumerate().map(render_one).collect()
     }
 }
 
@@ -343,6 +496,14 @@ pub fn decode_gif_frames(bytes: &[u8]) -> Result<Vec<(RgbaImage, u32)>, String> 
         let top = frame.top as u32;
         let fw = frame.width as u32;
         let fh = frame.height as u32;
+        if fw > MAX_GIF_DIM
+            || fh > MAX_GIF_DIM
+            || (fw as u64).saturating_mul(fh as u64) > MAX_GIF_PIXELS
+        {
+            return Err(format!(
+                "GIF sub-frame {fw}x{fh} exceeds safety limit ({MAX_GIF_DIM}px)"
+            ));
+        }
         let fw_usize = fw as usize;
         for y in 0..fh {
             let Some(dy) = top.checked_add(y) else {
@@ -376,7 +537,11 @@ pub fn decode_gif_frames(bytes: &[u8]) -> Result<Vec<(RgbaImage, u32)>, String> 
             }
         }
 
-        let delay_ms = (frame.delay as u32 * 10).max(30);
+        let delay_ms = if frame.delay == 0 {
+            100
+        } else {
+            (frame.delay as u32 * 10).max(30)
+        };
         frames.push((canvas.clone(), delay_ms));
 
         match frame.dispose {
@@ -409,9 +574,13 @@ pub fn decode_gif_frames(bytes: &[u8]) -> Result<Vec<(RgbaImage, u32)>, String> 
     Ok(frames)
 }
 
-/// Encode `(RgbaImage, delay_ms)` frames into a standards-compliant lossless **Animated WebP**
-/// (`RIFF` / `WEBP` / `VP8X` / `ANIM` / `ANMF` + `VP8L`), compressing frames in parallel via `rayon`.
-pub fn encode_animated_webp(frames: &[(RgbaImage, u32)]) -> Result<Vec<u8>, String> {
+/// Encode `(RgbaImage, delay_ms)` frames into a standards-compliant **Animated WebP**
+/// (`RIFF` / `WEBP` / `VP8X` / `ANIM` / `ANMF`) using `zenwebp` lossy VP8+alpha (`quality < 100`)
+/// or lossless VP8L (`quality >= 100`).
+pub fn encode_animated_webp_with_quality(
+    frames: &[(RgbaImage, u32)],
+    quality: u8,
+) -> Result<Vec<u8>, String> {
     if frames.is_empty() {
         return Err("Cannot encode empty animation".to_string());
     }
@@ -420,67 +589,49 @@ pub fn encode_animated_webp(frames: &[(RgbaImage, u32)]) -> Result<Vec<u8>, Stri
         return Err(format!("Unsupported WebP animation dimensions: {w}x{h}"));
     }
 
-    // Lossless VP8L frame encoding (parallel via rayon on native, sequential on wasm32)
-    let encode_frame = |(img, delay_ms): &(RgbaImage, u32)| -> Result<(Vec<u8>, u32), String> {
-        let resized = if img.dimensions() == (w, h) {
-            img.clone()
-        } else {
-            image::imageops::resize(img, w, h, image::imageops::FilterType::Lanczos3)
-        };
-        let mut single_webp = Vec::new();
-        let enc = image_webp::WebPEncoder::new(&mut single_webp);
-        enc.encode(resized.as_raw(), w, h, image_webp::ColorType::Rgba8)
-            .map_err(|e| format!("WebP VP8L frame encode error: {e:?}"))?;
-        let vp8l_chunk = extract_vp8l_chunk(&single_webp)?;
-        Ok((vp8l_chunk, (*delay_ms).max(16)))
+    let cfg = zenwebp::mux::AnimationConfig {
+        loop_count: zenwebp::decoder::LoopCount::Forever,
+        minimize_size: true,
+        ..Default::default()
     };
-    #[cfg(not(target_arch = "wasm32"))]
-    let encoded_vp8l_chunks: Result<Vec<(Vec<u8>, u32)>, String> =
-        frames.par_iter().map(encode_frame).collect();
-    #[cfg(target_arch = "wasm32")]
-    let encoded_vp8l_chunks: Result<Vec<(Vec<u8>, u32)>, String> =
-        frames.iter().map(encode_frame).collect();
-    let encoded_vp8l_chunks = encoded_vp8l_chunks?;
 
-    let mut body = Vec::new();
+    let mut anim = zenwebp::mux::AnimationEncoder::new(w, h, cfg)
+        .map_err(|e| format!("WebP animation init error: {e}"))?;
+    let frame_cfg = if quality >= 100 {
+        zenwebp::EncoderConfig::new_lossless()
+    } else {
+        zenwebp::EncoderConfig::new_lossy().with_quality(quality.clamp(1, 99) as f32)
+    };
 
-    // 1. VP8X Extended Header (10 bytes payload)
-    body.extend_from_slice(b"VP8X");
-    body.extend_from_slice(&10u32.to_le_bytes());
-    body.push(0x02 | 0x10); // ANIM (bit 1) + ALPHA (bit 4)
-    body.extend_from_slice(&[0u8; 3]); // reserved
-    body.extend_from_slice(&u24_le(w - 1));
-    body.extend_from_slice(&u24_le(h - 1));
-
-    // 2. ANIM Global Animation Chunk (6 bytes payload)
-    body.extend_from_slice(b"ANIM");
-    body.extend_from_slice(&6u32.to_le_bytes());
-    body.extend_from_slice(&[0u8, 0, 0, 0]); // transparent BGRA background
-    body.extend_from_slice(&0u16.to_le_bytes()); // infinite loop
-
-    // 3. ANMF Per-Frame Chunks
-    for (vp8l_chunk, delay_ms) in &encoded_vp8l_chunks {
-        let anmf_payload_len = 16 + vp8l_chunk.len();
-        body.extend_from_slice(b"ANMF");
-        body.extend_from_slice(&(anmf_payload_len as u32).to_le_bytes());
-        body.extend_from_slice(&[0u8; 3]); // frame_x / 2 = 0
-        body.extend_from_slice(&[0u8; 3]); // frame_y / 2 = 0
-        body.extend_from_slice(&u24_le(w - 1));
-        body.extend_from_slice(&u24_le(h - 1));
-        body.extend_from_slice(&u24_le((*delay_ms).min(0x00FF_FFFF)));
-        body.push(0x01 | 0x02); // Disposal = Background (1), Blend = DoNotBlend (2)
-        body.extend_from_slice(vp8l_chunk);
-        if anmf_payload_len % 2 != 0 {
-            body.push(0);
-        }
+    let mut timestamp_ms = 0u32;
+    let mut last_dur = 40u32;
+    for (img, delay_ms) in frames {
+        let dur = (*delay_ms).max(16);
+        let resized = if img.dimensions() == (w, h) {
+            None
+        } else {
+            Some(image::imageops::resize(
+                img,
+                w,
+                h,
+                image::imageops::FilterType::Lanczos3,
+            ))
+        };
+        let src = resized.as_ref().unwrap_or(img);
+        anim.add_frame(src.as_raw(), zenwebp::PixelLayout::Rgba8, timestamp_ms, &frame_cfg)
+            .map_err(|e| format!("WebP animation frame encode error: {e}"))?;
+        timestamp_ms = timestamp_ms.saturating_add(dur);
+        last_dur = dur;
     }
 
-    let mut out = Vec::with_capacity(12 + body.len());
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&((4 + body.len()) as u32).to_le_bytes());
-    out.extend_from_slice(b"WEBP");
-    out.extend_from_slice(&body);
-    Ok(out)
+    anim.finalize(last_dur)
+        .map_err(|e| format!("WebP animation finalize error: {e}"))
+}
+
+/// Encode `(RgbaImage, delay_ms)` frames into a compact high-quality lossy **Animated WebP**
+/// (quality `82`, full RGBA alpha). Use `encode_animated_webp_with_quality(..., 100)` for lossless.
+pub fn encode_animated_webp(frames: &[(RgbaImage, u32)]) -> Result<Vec<u8>, String> {
+    encode_animated_webp_with_quality(frames, 82)
 }
 
 /// Encode `(RgbaImage, delay_ms)` frames into a looping transparent **Animated GIF**.
@@ -523,83 +674,96 @@ pub fn encode_animated_token_bytes(
     frames: &[(RgbaImage, u32)],
     format: AnimatedOutputFormat,
 ) -> Result<Vec<u8>, String> {
+    encode_animated_token_bytes_with_quality(frames, format, 82)
+}
+
+/// Encode an animated `.webp` (with quality `1..=100`, where `100` = lossless) or `.gif` to bytes.
+pub fn encode_animated_token_bytes_with_quality(
+    frames: &[(RgbaImage, u32)],
+    format: AnimatedOutputFormat,
+    webp_quality: u8,
+) -> Result<Vec<u8>, String> {
     match format {
-        AnimatedOutputFormat::AnimatedWebp => encode_animated_webp(frames),
+        AnimatedOutputFormat::AnimatedWebp => encode_animated_webp_with_quality(frames, webp_quality),
         AnimatedOutputFormat::AnimatedGif => encode_animated_gif(frames),
     }
 }
 
-/// Convenience helper: render and write an animated `.webp` or `.gif` directly to disk.
+/// Convenience helper: render and write an animated `.webp` or `.gif` directly to disk atomically.
 pub fn write_animated_token_file(
     frames: &[(RgbaImage, u32)],
     format: AnimatedOutputFormat,
     path: &Path,
 ) -> Result<(), String> {
-    let bytes = encode_animated_token_bytes(frames, format)?;
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-    }
-    std::fs::write(path, bytes).map_err(|e| e.to_string())
+    write_animated_token_file_with_quality(frames, format, 82, path)
 }
 
-fn extract_vp8l_chunk(single_webp: &[u8]) -> Result<Vec<u8>, String> {
-    if single_webp.len() < 12 || &single_webp[0..4] != b"RIFF" || &single_webp[8..12] != b"WEBP" {
-        return Err("Invalid single-frame WebP container".to_string());
-    }
-    let mut off = 12usize;
-    while off + 8 <= single_webp.len() {
-        let tag = &single_webp[off..off + 4];
-        let len = u32::from_le_bytes(single_webp[off + 4..off + 8].try_into().unwrap()) as usize;
-        let padded = len + (len % 2);
-        let end = off + 8 + padded;
-        if end > single_webp.len() {
-            break;
-        }
-        if tag == b"VP8L" {
-            return Ok(single_webp[off..end].to_vec());
-        }
-        off = end;
-    }
-    Err("VP8L chunk not found in single-frame lossless WebP".to_string())
-}
-
-#[inline]
-fn u24_le(v: u32) -> [u8; 3] {
-    let b = v.to_le_bytes();
-    [b[0], b[1], b[2]]
+/// Convenience helper: render and write an animated `.webp` (with quality) or `.gif` atomically.
+pub fn write_animated_token_file_with_quality(
+    frames: &[(RgbaImage, u32)],
+    format: AnimatedOutputFormat,
+    webp_quality: u8,
+    path: &Path,
+) -> Result<(), String> {
+    let bytes = encode_animated_token_bytes_with_quality(frames, format, webp_quality)?;
+    atomic_write_bytes(path, &bytes).map_err(|e| e.to_string())
 }
 
 fn apply_pulse_aura(base: &RgbaImage, accent: [u8; 4], strength: f32) -> RgbaImage {
     let (w, h) = base.dimensions();
+    if w < 8 || h < 8 {
+        return base.clone();
+    }
+    let max_pad = (w.min(h) / 5).max(2);
+    let pad = ((w.min(h) as f32) * 0.08 * (0.8 + 0.35 * strength.clamp(0.0, 2.0)))
+        .ceil()
+        .clamp(2.0, max_pad as f32) as u32;
+    let inner_w = (w - pad * 2).max(1);
+    let inner_h = (h - pad * 2).max(1);
+    let scaled_base = image::imageops::resize(
+        base,
+        inner_w,
+        inner_h,
+        image::imageops::FilterType::CatmullRom,
+    );
     let mut silhouette = RgbaImage::from_pixel(w, h, Rgba([0, 0, 0, 0]));
     let a_scale = (accent[3] as f32 / 255.0) * strength.clamp(0.0, 1.8);
-    for (src, dst) in base.pixels().zip(silhouette.pixels_mut()) {
-        if src[3] > 20 {
-            *dst = Rgba([
-                accent[0],
-                accent[1],
-                accent[2],
-                ((src[3] as f32) * a_scale).round().clamp(0.0, 255.0) as u8,
-            ]);
+    for y in 0..inner_h {
+        for x in 0..inner_w {
+            let src = scaled_base.get_pixel(x, y);
+            if src[3] > 20 {
+                silhouette.put_pixel(
+                    x + pad,
+                    y + pad,
+                    Rgba([
+                        accent[0],
+                        accent[1],
+                        accent[2],
+                        ((src[3] as f32) * a_scale).round().clamp(0.0, 255.0) as u8,
+                    ]),
+                );
+            }
         }
     }
-    let sigma = ((w.min(h) as f32) * 0.032 * (0.7 + 0.5 * strength)).clamp(2.0, 24.0);
+    let sigma = (pad as f32 * 0.95).clamp(1.5, 22.0);
     let mut out = gaussian_blur_rgba(&silhouette, sigma);
-    // Composite crisp token over the pulsing halo + slight additive inner rim shimmer
-    for (d, s) in out.pixels_mut().zip(base.pixels()) {
-        let sa = s[3] as f32 / 255.0;
-        let da = d[3] as f32 / 255.0;
-        let out_a = sa + da * (1.0 - sa);
-        if out_a <= 1e-6 {
-            continue;
+    // Composite crisp scaled token centered over the unclipped pulsing halo while preserving exact (w, h)
+    for y in 0..inner_h {
+        for x in 0..inner_w {
+            let s = scaled_base.get_pixel(x, y);
+            let d = out.get_pixel_mut(x + pad, y + pad);
+            let sa = s[3] as f32 / 255.0;
+            let da = d[3] as f32 / 255.0;
+            let out_a = sa + da * (1.0 - sa);
+            if out_a <= 1e-6 {
+                continue;
+            }
+            for c in 0..3 {
+                let blended = (s[c] as f32 * sa + d[c] as f32 * da * (1.0 - sa)) / out_a;
+                d[c] = blended.round().clamp(0.0, 255.0) as u8;
+            }
+            d[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
         }
-        for c in 0..3 {
-            let blended = (s[c] as f32 * sa + d[c] as f32 * da * (1.0 - sa)) / out_a;
-            d[c] = blended.round().clamp(0.0, 255.0) as u8;
-        }
-        d[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
     }
     out
 }

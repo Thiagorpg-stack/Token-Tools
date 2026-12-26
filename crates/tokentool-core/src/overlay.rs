@@ -13,14 +13,119 @@ pub const SUPPORTED_RASTER_EXTENSIONS: &[&str] = &["png", "gif", "jpg", "jpeg", 
 pub const MAX_IMAGE_DIM: u32 = 16_384;
 pub const MAX_IMAGE_PIXELS: u64 = 64_000_000;
 pub const MAX_DECODE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_OVERLAY_FILE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_PSD_LAYERS: usize = 512;
 
-fn safe_image_limits() -> image::Limits {
+pub fn safe_image_limits() -> image::Limits {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_IMAGE_DIM);
     limits.max_image_height = Some(MAX_IMAGE_DIM);
     limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
     limits
+}
+
+/// Read a file with a strict upper bound checked both via metadata and streaming `.take()`.
+pub fn read_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, OverlayError> {
+    use std::io::Read;
+    let file = fs::File::open(path).map_err(|source| OverlayError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let meta = file.metadata().map_err(|source| OverlayError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if meta.len() > max_bytes {
+        return Err(OverlayError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("File size {} exceeds safety limit ({max_bytes} bytes)", meta.len()),
+            ),
+        });
+    }
+    let cap = meta.len().min(16 * 1024 * 1024) as usize;
+    let mut buf = Vec::with_capacity(cap);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|source| OverlayError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(OverlayError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("File exceeded safety limit ({max_bytes} bytes)"),
+            ),
+        });
+    }
+    Ok(buf)
+}
+
+/// Write `bytes` atomically to `path` via a unique sibling temporary file + rename/replace.
+pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if !parent.as_os_str().is_empty() && parent != Path::new(".") {
+        fs::create_dir_all(parent)?;
+    }
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let base = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let tmp_path = parent.join(format!(".{base}.{pid}.{seq}.tmp"));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        f.write_all(bytes)?;
+        let _ = f.sync_all();
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    match fs::rename(&tmp_path, path) {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            // Windows does not always allow overwriting an existing file with plain MoveFile;
+            // use a short retry loop + safe backup swap without deleting the destination first.
+            #[cfg(windows)]
+            {
+                let bak_path = parent.join(format!(".{base}.{pid}.{seq}.bak"));
+                let _ = fs::remove_file(&bak_path);
+                if path.exists() && fs::rename(path, &bak_path).is_ok() {
+                    match fs::rename(&tmp_path, path) {
+                        Ok(()) => {
+                            let _ = fs::remove_file(&bak_path);
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            let _ = fs::rename(&bak_path, path);
+                            let _ = fs::remove_file(&tmp_path);
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+            let _ = fs::remove_file(&tmp_path);
+            Err(first_err)
+        }
+    }
 }
 
 /// Fixed magenta tolerance in 0..=255 integer channel space (fixing Java v2.2.1's 0..1 float bug).
@@ -164,10 +269,7 @@ pub fn load_overlay_from_bytes(
 
 /// Load a PSD or raster overlay into its `(overlay_rgba, mask_alpha)` planes.
 pub fn load_overlay(path: &Path) -> Result<LoadedOverlay, OverlayError> {
-    let bytes = fs::read(path).map_err(|source| OverlayError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    let bytes = read_file_bounded(path, MAX_OVERLAY_FILE_BYTES)?;
     let name = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -195,32 +297,33 @@ pub fn load_psd_overlay_bytes(
     // on 575x575) and empty 0x0 layers (e.g., `Blank.psd`), keeping native PSD file layer order:
     //   file layer[0] = Mask layer (opaque = cut out, alpha == 0 = keep interior)
     //   file layer[1] = Overlay frame/base artwork
-    if let Some((w, h, layers)) = decode_psd_8bit_rgb_layers(bytes) {
-        let mut mask_alpha = GrayImage::from_pixel(w, h, Luma([0u8]));
-        let overlay_rgba = if layers.len() >= 2 {
-            for y in 0..h {
-                for x in 0..w {
-                    mask_alpha.put_pixel(x, y, Luma([layers[0].get_pixel(x, y)[3]]));
+    match decode_psd_8bit_rgb_layers(bytes, path)? {
+        Some((w, h, layers)) => {
+            let mut mask_alpha = GrayImage::from_pixel(w, h, Luma([0u8]));
+            let overlay_rgba = if layers.len() >= 2 {
+                for y in 0..h {
+                    for x in 0..w {
+                        mask_alpha.put_pixel(x, y, Luma([layers[0].get_pixel(x, y)[3]]));
+                    }
                 }
-            }
-            layers[1].clone()
-        } else if layers.len() == 1 {
-            layers[0].clone()
-        } else {
-            return load_psd_overlay_fallback(bytes, path, name, file_type_label);
-        };
-        return Ok(LoadedOverlay {
-            overlay_rgba,
-            mask_alpha,
-            source_format: OverlaySourceFormat::Psd,
-            native_width: w,
-            native_height: h,
-            name,
-            file_type_label,
-        });
+                layers[1].clone()
+            } else if layers.len() == 1 {
+                layers[0].clone()
+            } else {
+                return load_psd_overlay_fallback(bytes, path, name, file_type_label);
+            };
+            Ok(LoadedOverlay {
+                overlay_rgba,
+                mask_alpha,
+                source_format: OverlaySourceFormat::Psd,
+                native_width: w,
+                native_height: h,
+                name,
+                file_type_label,
+            })
+        }
+        None => load_psd_overlay_fallback(bytes, path, name, file_type_label),
     }
-
-    load_psd_overlay_fallback(bytes, path, name, file_type_label)
 }
 
 fn load_psd_overlay_fallback(
@@ -265,7 +368,7 @@ fn load_psd_overlay_fallback(
     let overlay_rgba = if layers.len() >= 2 {
         let mask_layer_rgba = layers[layers.len() - 1].rgba();
         if mask_layer_rgba.len() == (w as usize) * (h as usize) * 4 {
-            for (i, chunk) in mask_layer_rgba.chunks_exact(4).enumerate() {
+            for (i, chunk) in mask_layer_rgba.as_chunks::<4>().0.iter().enumerate() {
                 let x = (i as u32) % w;
                 let y = (i as u32) / w;
                 mask_alpha.put_pixel(x, y, Luma([chunk[3]]));
@@ -303,50 +406,88 @@ fn load_psd_overlay_fallback(
 
 /// Exact Adobe-spec 8-bit RGB PSD layer decoder (Raw + PackBits RLE), preserving native
 /// bottom-to-top PSD file order and strictly clipping layer rectangles to `(0..w, 0..h)`.
-fn decode_psd_8bit_rgb_layers(bytes: &[u8]) -> Option<(u32, u32, Vec<RgbaImage>)> {
+/// Returns `Ok(None)` only for unsupported modes/bit-depths/ZIP codecs that may safely fall back;
+/// returns `Err(...)` immediately on safety limit violations or truncated/malformed structures so
+/// the fallback parser can never bypass limits.
+fn decode_psd_8bit_rgb_layers(
+    bytes: &[u8],
+    path: &Path,
+) -> Result<Option<(u32, u32, Vec<RgbaImage>)>, OverlayError> {
+    let psd_err = |msg: String| OverlayError::PsdDecode {
+        path: path.to_path_buf(),
+        message: msg,
+    };
     if bytes.len() < 26 || &bytes[0..4] != b"8BPS" {
-        return None;
+        return Err(psd_err("Invalid PSD signature".to_string()));
     }
-    let version = read_u16_be(bytes, 4)?;
+    let version = read_u16_be(bytes, 4).ok_or_else(|| psd_err("Truncated PSD version".into()))?;
     if version != 1 {
-        return None;
+        return Ok(None);
     }
-    let height = read_u32_be(bytes, 14)?;
-    let width = read_u32_be(bytes, 18)?;
-    let depth = read_u16_be(bytes, 22)?;
-    let color_mode = read_u16_be(bytes, 24)?;
-    // Handle 8-bit RGB PSDs directly; delegate exotic bit depths/modes to `psd` fallback.
-    if depth != 8
-        || color_mode != 3
-        || width == 0
+    let height = read_u32_be(bytes, 14).ok_or_else(|| psd_err("Truncated PSD height".into()))?;
+    let width = read_u32_be(bytes, 18).ok_or_else(|| psd_err("Truncated PSD width".into()))?;
+    let depth = read_u16_be(bytes, 22).ok_or_else(|| psd_err("Truncated PSD depth".into()))?;
+    let color_mode =
+        read_u16_be(bytes, 24).ok_or_else(|| psd_err("Truncated PSD color mode".into()))?;
+    if width == 0
         || height == 0
         || width > MAX_IMAGE_DIM
         || height > MAX_IMAGE_DIM
         || (width as u64).saturating_mul(height as u64) > MAX_IMAGE_PIXELS
     {
-        return None;
+        return Err(psd_err(format!("PSD dimensions {width}x{height} exceed safety limit")));
+    }
+    // Handle 8-bit RGB PSDs directly; delegate exotic bit depths/modes to `psd` fallback.
+    if depth != 8 || color_mode != 3 {
+        return Ok(None);
     }
 
     let mut off = 26usize;
-    let color_mode_len = read_u32_be(bytes, off)? as usize;
-    off = off.checked_add(4)?.checked_add(color_mode_len)?;
-    let image_res_len = read_u32_be(bytes, off)? as usize;
-    off = off.checked_add(4)?.checked_add(image_res_len)?;
-    let layer_mask_len = read_u32_be(bytes, off)? as usize;
-    off = off.checked_add(4)?;
+    let color_mode_len = read_u32_be(bytes, off)
+        .ok_or_else(|| psd_err("Truncated PSD color mode length".into()))?
+        as usize;
+    off = off
+        .checked_add(4)
+        .and_then(|v| v.checked_add(color_mode_len))
+        .ok_or_else(|| psd_err("PSD color mode section overflow".into()))?;
+    let image_res_len = read_u32_be(bytes, off)
+        .ok_or_else(|| psd_err("Truncated PSD image resources length".into()))?
+        as usize;
+    off = off
+        .checked_add(4)
+        .and_then(|v| v.checked_add(image_res_len))
+        .ok_or_else(|| psd_err("PSD image resources section overflow".into()))?;
+    let layer_mask_len = read_u32_be(bytes, off)
+        .ok_or_else(|| psd_err("Truncated PSD layer mask length".into()))?
+        as usize;
+    off = off
+        .checked_add(4)
+        .ok_or_else(|| psd_err("PSD layer mask section overflow".into()))?;
     if layer_mask_len == 0 {
-        return None;
+        return Ok(None);
     }
-    let layer_info_len = read_u32_be(bytes, off)? as usize;
-    off = off.checked_add(4)?;
+    let layer_info_len = read_u32_be(bytes, off)
+        .ok_or_else(|| psd_err("Truncated PSD layer info length".into()))?
+        as usize;
+    off = off
+        .checked_add(4)
+        .ok_or_else(|| psd_err("PSD layer info section overflow".into()))?;
     if layer_info_len == 0 {
-        return None;
+        return Ok(None);
     }
-    let raw_count = read_i16_be(bytes, off)?;
-    off = off.checked_add(2)?;
+    let raw_count =
+        read_i16_be(bytes, off).ok_or_else(|| psd_err("Truncated PSD layer count".into()))?;
+    off = off
+        .checked_add(2)
+        .ok_or_else(|| psd_err("PSD layer count overflow".into()))?;
     let layer_count = raw_count.unsigned_abs() as usize;
-    if layer_count == 0 || layer_count > MAX_PSD_LAYERS {
-        return None;
+    if layer_count == 0 {
+        return Ok(None);
+    }
+    if layer_count > MAX_PSD_LAYERS {
+        return Err(psd_err(format!(
+            "PSD layer count {layer_count} exceeds safety limit ({MAX_PSD_LAYERS})"
+        )));
     }
 
     struct RawLayerMeta {
@@ -360,33 +501,53 @@ fn decode_psd_8bit_rgb_layers(bytes: &[u8]) -> Option<(u32, u32, Vec<RgbaImage>)
 
     let mut metas = Vec::with_capacity(layer_count);
     for _ in 0..layer_count {
-        let top = read_i32_be(bytes, off)?;
-        let left = read_i32_be(bytes, off + 4)?;
-        let bottom = read_i32_be(bytes, off + 8)?;
-        let right = read_i32_be(bytes, off + 12)?;
-        let nch = read_u16_be(bytes, off + 16)? as usize;
+        let top = read_i32_be(bytes, off)
+            .ok_or_else(|| psd_err("Truncated PSD layer record".into()))?;
+        let left = read_i32_be(bytes, off + 4)
+            .ok_or_else(|| psd_err("Truncated PSD layer record".into()))?;
+        let bottom = read_i32_be(bytes, off + 8)
+            .ok_or_else(|| psd_err("Truncated PSD layer record".into()))?;
+        let right = read_i32_be(bytes, off + 12)
+            .ok_or_else(|| psd_err("Truncated PSD layer record".into()))?;
+        let nch = read_u16_be(bytes, off + 16)
+            .ok_or_else(|| psd_err("Truncated PSD layer channels".into()))?
+            as usize;
         if nch > 64 {
-            return None;
+            return Err(psd_err(format!(
+                "PSD layer channel count {nch} exceeds safety limit (64)"
+            )));
         }
-        off = off.checked_add(18)?;
+        off = off
+            .checked_add(18)
+            .ok_or_else(|| psd_err("PSD layer header overflow".into()))?;
 
         let mut channels = Vec::with_capacity(nch);
         for _ in 0..nch {
-            let cid = read_i16_be(bytes, off)?;
-            let clen = read_u32_be(bytes, off + 2)? as usize;
-            off = off.checked_add(6)?;
+            let cid = read_i16_be(bytes, off)
+                .ok_or_else(|| psd_err("Truncated PSD channel id".into()))?;
+            let clen = read_u32_be(bytes, off + 2)
+                .ok_or_else(|| psd_err("Truncated PSD channel len".into()))?
+                as usize;
+            off = off
+                .checked_add(6)
+                .ok_or_else(|| psd_err("PSD channel entry overflow".into()))?;
             channels.push((cid, clen));
         }
 
         // 4 blend sig + 4 blend key + 1 opacity + 1 clipping + 1 flags + 1 filler + 4 extra_len
-        if off.checked_add(16)? > bytes.len() {
-            return None;
+        if off.checked_add(16).map(|e| e > bytes.len()).unwrap_or(true) {
+            return Err(psd_err("Truncated PSD layer metadata".into()));
         }
         let opacity = bytes[off + 8];
-        let extra_len = read_u32_be(bytes, off + 12)? as usize;
-        off = off.checked_add(16)?.checked_add(extra_len)?;
+        let extra_len = read_u32_be(bytes, off + 12)
+            .ok_or_else(|| psd_err("Truncated PSD layer extra length".into()))?
+            as usize;
+        off = off
+            .checked_add(16)
+            .and_then(|v| v.checked_add(extra_len))
+            .ok_or_else(|| psd_err("PSD layer extra length overflow".into()))?;
         if off > bytes.len() {
-            return None;
+            return Err(psd_err("PSD layer extra data out of bounds".into()));
         }
 
         metas.push(RawLayerMeta {
@@ -406,14 +567,20 @@ fn decode_psd_8bit_rgb_layers(bytes: &[u8]) -> Option<(u32, u32, Vec<RgbaImage>)
         let lw_i64 = (meta.right as i64).saturating_sub(meta.left as i64);
         let lh_i64 = (meta.bottom as i64).saturating_sub(meta.top as i64);
         if lw_i64 > MAX_IMAGE_DIM as i64 || lh_i64 > MAX_IMAGE_DIM as i64 {
-            return None;
+            return Err(psd_err(format!(
+                "PSD layer dimensions {lw_i64}x{lh_i64} exceed safety limit"
+            )));
         }
         let lw = lw_i64.max(0) as usize;
         let lh = lh_i64.max(0) as usize;
-        let pixel_count = lw.checked_mul(lh)?;
-        if (pixel_count as u64) > MAX_IMAGE_PIXELS {
-            return None;
+        let pixel_count_u64 = (lw as u64).saturating_mul(lh as u64);
+        if pixel_count_u64 > MAX_IMAGE_PIXELS {
+            return Err(psd_err(format!(
+                "PSD layer pixel count {pixel_count_u64} exceeds safety limit"
+            )));
         }
+        let pixel_count = usize::try_from(pixel_count_u64)
+            .map_err(|_| psd_err("PSD layer pixel count overflow".into()))?;
 
         let mut ch_r: Option<Vec<u8>> = None;
         let mut ch_g: Option<Vec<u8>> = None;
@@ -421,9 +588,11 @@ fn decode_psd_8bit_rgb_layers(bytes: &[u8]) -> Option<(u32, u32, Vec<RgbaImage>)
         let mut ch_a: Option<Vec<u8>> = None;
 
         for (cid, clen) in meta.channels {
-            let end = off.checked_add(clen)?;
+            let end = off
+                .checked_add(clen)
+                .ok_or_else(|| psd_err("PSD channel offset overflow".into()))?;
             if end > bytes.len() {
-                return None;
+                return Err(psd_err("PSD channel data truncated".into()));
             }
             let cdata = &bytes[off..end];
             off = end;
@@ -431,39 +600,50 @@ fn decode_psd_8bit_rgb_layers(bytes: &[u8]) -> Option<(u32, u32, Vec<RgbaImage>)
             if pixel_count == 0 || clen < 2 {
                 continue;
             }
-            if !matches!(cid, -1 | 0 | 1 | 2) {
+            if !matches!(cid, -1..=2) {
                 continue;
             }
 
-            let compression = read_u16_be(cdata, 0)?;
+            let compression = read_u16_be(cdata, 0)
+                .ok_or_else(|| psd_err("Truncated PSD compression header".into()))?;
             let decoded = match compression {
                 0 => {
                     let payload = &cdata[2..];
                     if payload.len() < pixel_count {
-                        return None;
+                        return Err(psd_err("Truncated raw PSD channel data".into()));
                     }
                     payload[..pixel_count].to_vec()
                 }
                 1 => {
                     // Per-row PackBits RLE: `lh` big-endian u16 row byte counts followed by row streams.
-                    let table_end = 2usize.checked_add(lh.checked_mul(2)?)?;
+                    let table_end = 2usize
+                        .checked_add(lh.checked_mul(2).ok_or_else(|| psd_err("PSD RLE table overflow".into()))?)
+                        .ok_or_else(|| psd_err("PSD RLE table overflow".into()))?;
                     if table_end > cdata.len() {
-                        return None;
+                        return Err(psd_err("Truncated PSD RLE row table".into()));
                     }
                     // Pre-verify row byte table fits inside `cdata` before allocating the full pixel buffer.
                     let mut total_rle_bytes = table_end;
                     for row in 0..lh {
-                        let rlen = read_u16_be(cdata, 2 + row * 2)? as usize;
-                        total_rle_bytes = total_rle_bytes.checked_add(rlen)?;
+                        let rlen = read_u16_be(cdata, 2 + row * 2)
+                            .ok_or_else(|| psd_err("Truncated PSD RLE row count".into()))?
+                            as usize;
+                        total_rle_bytes = total_rle_bytes
+                            .checked_add(rlen)
+                            .ok_or_else(|| psd_err("PSD RLE total length overflow".into()))?;
                         if total_rle_bytes > cdata.len() {
-                            return None;
+                            return Err(psd_err("PSD RLE row lengths exceed channel size".into()));
                         }
                     }
                     let mut out = Vec::with_capacity(pixel_count);
                     let mut roff = table_end;
                     for row in 0..lh {
-                        let rlen = read_u16_be(cdata, 2 + row * 2)? as usize;
-                        let rend = roff.checked_add(rlen)?;
+                        let rlen = read_u16_be(cdata, 2 + row * 2)
+                            .ok_or_else(|| psd_err("Truncated PSD RLE row count".into()))?
+                            as usize;
+                        let rend = roff
+                            .checked_add(rlen)
+                            .ok_or_else(|| psd_err("PSD RLE offset overflow".into()))?;
                         let row_start = out.len();
                         decode_packbits_row(&cdata[roff..rend], lw, &mut out);
                         if out.len() < row_start + lw {
@@ -475,7 +655,7 @@ fn decode_psd_8bit_rgb_layers(bytes: &[u8]) -> Option<(u32, u32, Vec<RgbaImage>)
                     }
                     out
                 }
-                _ => return None, // Let `psd` crate fallback handle ZIP or other codecs
+                _ => return Ok(None), // Let `psd` crate fallback handle ZIP or other codecs
             };
 
             match cid {
@@ -517,17 +697,17 @@ fn decode_psd_8bit_rgb_layers(bytes: &[u8]) -> Option<(u32, u32, Vec<RgbaImage>)
         images.push(img);
     }
 
-    Some((width, height, images))
+    Ok(Some((width, height, images)))
 }
 
 fn decode_packbits_row(src: &[u8], expected_len: usize, out: &mut Vec<u8>) {
     let mut i = 0usize;
-    let target = out.len() + expected_len;
+    let target = out.len().saturating_add(expected_len);
     while i < src.len() && out.len() < target {
         let header = src[i] as i8;
         i += 1;
         if header >= 0 {
-            let count = (header as usize) + 1;
+            let count = ((header as usize) + 1).min(target.saturating_sub(out.len()));
             let end = (i + count).min(src.len());
             out.extend_from_slice(&src[i..end]);
             i = end;
@@ -609,14 +789,14 @@ pub fn load_raster_overlay_bytes(
         }
     }
 
-    let uses_magenta_key = border_magenta * 100 >= border_total * 2
-        || (border_trans * 100 < border_total * 5
-            && img
+    let uses_magenta_key = (border_magenta as u64) * 100 >= (border_total as u64) * 2
+        || ((border_trans as u64) * 100 < (border_total as u64) * 5
+            && (img
                 .pixels()
                 .filter(|&&px| is_magenta_rgba(px, MAGENTA_COLOR_THRESHOLD))
-                .count()
+                .count() as u64)
                 * 100
-                >= (w as usize * h as usize));
+                >= (w as u64) * (h as u64));
 
     if uses_magenta_key {
         for y in 0..h {
@@ -680,7 +860,7 @@ fn compute_exterior_transparency_mask(img: &RgbaImage) -> Option<GrayImage> {
             border_trans += 1;
         }
     }
-    if border_trans * 100 < border_total * 5 {
+    if (border_trans as u64) * 100 < (border_total as u64) * 5 {
         return None;
     }
 
@@ -748,51 +928,73 @@ fn compute_exterior_transparency_mask(img: &RgbaImage) -> Option<GrayImage> {
     let center_idx = (hu / 2) * wu + (wu / 2);
 
     // If the ring has decorative gaps/notches that let BFS leak into a transparent center,
-    // seal micro-gaps with small morphological dilation of the wall so the interior stays protected!
+    // seal micro-gaps with separable O(N*r) morphological dilation (horizontal + vertical pass).
     if !base_wall[center_idx] && exterior[center_idx] {
-        for dilate_r in [2i32, 4, 8] {
-            let mut sealed = vec![false; n];
-            let wi = w as i32;
-            let hi = h as i32;
-            for y in 0..hi {
-                for x in 0..wi {
-                    let idx = (y * wi + x) as usize;
-                    if !base_wall[idx] {
-                        continue;
+        let mut tmp_horiz = vec![false; n];
+        let mut sealed = vec![false; n];
+        for dilate_r in [2usize, 4, 8] {
+            // Horizontal box dilation via running count
+            for y in 0..hu {
+                let row = y * wu;
+                let mut count = 0usize;
+                let init_end = dilate_r.min(wu.saturating_sub(1));
+                for x in 0..=init_end {
+                    if base_wall[row + x] {
+                        count += 1;
                     }
-                    let y0 = (y - dilate_r).max(0);
-                    let y1 = (y + dilate_r).min(hi - 1);
-                    let x0 = (x - dilate_r).max(0);
-                    let x1 = (x + dilate_r).min(wi - 1);
-                    for ny in y0..=y1 {
-                        let row = (ny * wi) as usize;
-                        for nx in x0..=x1 {
-                            sealed[row + nx as usize] = true;
-                        }
+                }
+                for x in 0..wu {
+                    tmp_horiz[row + x] = count > 0;
+                    if x >= dilate_r && base_wall[row + x - dilate_r] {
+                        count -= 1;
+                    }
+                    if x + dilate_r + 1 < wu && base_wall[row + x + dilate_r + 1] {
+                        count += 1;
+                    }
+                }
+            }
+            // Vertical box dilation via running count
+            for x in 0..wu {
+                let mut count = 0usize;
+                let init_end = dilate_r.min(hu.saturating_sub(1));
+                for y in 0..=init_end {
+                    if tmp_horiz[y * wu + x] {
+                        count += 1;
+                    }
+                }
+                for y in 0..hu {
+                    sealed[y * wu + x] = count > 0;
+                    if y >= dilate_r && tmp_horiz[(y - dilate_r) * wu + x] {
+                        count -= 1;
+                    }
+                    if y + dilate_r + 1 < hu && tmp_horiz[(y + dilate_r + 1) * wu + x] {
+                        count += 1;
                     }
                 }
             }
             let cand = run_bfs(&sealed);
             if !cand[center_idx] {
                 let mut refined = cand;
+                let mut next = vec![false; n];
                 for _ in 0..dilate_r {
-                    let prev = refined.clone();
+                    next.copy_from_slice(&refined);
                     for y in 0..hu {
                         let row = y * wu;
                         for x in 0..wu {
                             let idx = row + x;
-                            if prev[idx] || base_wall[idx] {
+                            if refined[idx] || base_wall[idx] {
                                 continue;
                             }
-                            let touches = (x > 0 && prev[idx - 1])
-                                || (x + 1 < wu && prev[idx + 1])
-                                || (y > 0 && prev[idx - wu])
-                                || (y + 1 < hu && prev[idx + wu]);
+                            let touches = (x > 0 && refined[idx - 1])
+                                || (x + 1 < wu && refined[idx + 1])
+                                || (y > 0 && refined[idx - wu])
+                                || (y + 1 < hu && refined[idx + wu]);
                             if touches {
-                                refined[idx] = true;
+                                next[idx] = true;
                             }
                         }
                     }
+                    std::mem::swap(&mut refined, &mut next);
                 }
                 exterior = refined;
                 break;
@@ -804,24 +1006,26 @@ fn compute_exterior_transparency_mask(img: &RgbaImage) -> Option<GrayImage> {
     // and decorative spikes (like Tormenta20 crimson thorns) never leak 1px of rectangular portrait!
     let tuck_px = ((w.min(h) / 180) as usize).clamp(1, 3);
     let mut final_mask = exterior;
+    let mut next_mask = vec![false; n];
     for _ in 0..tuck_px {
-        let prev = final_mask.clone();
+        next_mask.copy_from_slice(&final_mask);
         for y in 0..hu {
             let row = y * wu;
             for x in 0..wu {
                 let idx = row + x;
-                if prev[idx] || !base_wall[idx] {
+                if final_mask[idx] || !base_wall[idx] {
                     continue;
                 }
-                let touches_ext = (x > 0 && prev[idx - 1])
-                    || (x + 1 < wu && prev[idx + 1])
-                    || (y > 0 && prev[idx - wu])
-                    || (y + 1 < hu && prev[idx + wu]);
+                let touches_ext = (x > 0 && final_mask[idx - 1])
+                    || (x + 1 < wu && final_mask[idx + 1])
+                    || (y > 0 && final_mask[idx - wu])
+                    || (y + 1 < hu && final_mask[idx + wu]);
                 if touches_ext {
-                    final_mask[idx] = true;
+                    next_mask[idx] = true;
                 }
             }
         }
+        std::mem::swap(&mut final_mask, &mut next_mask);
     }
 
     let mut out_raw = vec![0u8; n];
@@ -863,16 +1067,18 @@ impl OverlayThumbCache {
     fn cache_key(path: &Path) -> Option<String> {
         let meta = fs::metadata(path).ok()?;
         let len = meta.len();
-        let mtime = meta
+        let (secs, nanos) = meta
             .modified()
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+            .map(|d| (d.as_secs(), d.subsec_nanos()))
+            .unwrap_or((0, 0));
         let mut hasher = Md5::new();
         hasher.update(path.to_string_lossy().as_bytes());
         hasher.update(len.to_le_bytes());
-        hasher.update(mtime.to_le_bytes());
+        hasher.update(secs.to_le_bytes());
+        hasher.update(nanos.to_le_bytes());
+        hasher.update(THUMB_SIZE.to_le_bytes());
         Some(hex::encode(hasher.finalize()))
     }
 
@@ -880,14 +1086,56 @@ impl OverlayThumbCache {
         if let Some(key) = Self::cache_key(path) {
             let cached = self.cache_dir.join(format!("{key}.png"));
             if cached.is_file() {
-                if let Ok(img) = image::open(&cached) {
-                    return Ok(img.to_rgba8());
+                if let Ok(img) = open_rgba_image(&cached) {
+                    return Ok(img);
                 }
             }
             let thumb = load_overlay_thumbnail(path, THUMB_SIZE)?;
-            let _ = thumb.save(&cached);
+            let mut png_bytes = Vec::new();
+            use image::ImageEncoder;
+            if image::codecs::png::PngEncoder::new(std::io::Cursor::new(&mut png_bytes))
+                .write_image(
+                    thumb.as_raw(),
+                    thumb.width(),
+                    thumb.height(),
+                    image::ExtendedColorType::Rgba8,
+                )
+                .is_ok()
+            {
+                let _ = atomic_write_bytes(&cached, &png_bytes);
+            }
             return Ok(thumb);
         }
         load_overlay_thumbnail(path, THUMB_SIZE)
+    }
+
+    /// Remove cached thumbnail PNGs older than `max_age_secs` (and stale `.tmp` files).
+    pub fn prune_orphans(&self, max_age_secs: u64) -> usize {
+        let Ok(entries) = fs::read_dir(&self.cache_dir) else {
+            return 0;
+        };
+        let now = std::time::SystemTime::now();
+        let mut removed = 0usize;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_file() {
+                continue;
+            }
+            let is_tmp = p.extension().and_then(|e| e.to_str()) == Some("tmp");
+            let is_old = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| now.duration_since(t).ok())
+                .map(|d| d.as_secs() >= max_age_secs)
+                .unwrap_or(false);
+            if (is_tmp || is_old) && fs::remove_file(&p).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
     }
 }

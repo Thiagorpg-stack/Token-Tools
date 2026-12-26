@@ -6,17 +6,20 @@ use egui::{Color32, RichText, Sense, Stroke, TextureHandle, Ui, Vec2};
 use image::RgbaImage;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-
-const MAX_CACHED_PDF_PAGES: usize = 12;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 #[cfg(target_arch = "wasm32")]
 use tokentool_core::encode_image_bytes;
 #[cfg(not(target_arch = "wasm32"))]
 use tokentool_core::write_image_file;
 use tokentool_core::OutputImageFormat;
-use tokentool_pdf::{ExtractedPdfImage, PageRenderResult, PdfDocumentHandle};
+use tokentool_pdf::{ExtractedPdfImage, PdfDocumentHandle};
+
+#[cfg(target_arch = "wasm32")]
+const MAX_CACHED_PDF_PAGES: usize = 3;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_CACHED_PDF_PAGES: usize = 12;
 
 pub enum PdfViewerAction {
     SetPortrait(RgbaImage, String),
@@ -25,9 +28,12 @@ pub enum PdfViewerAction {
 }
 
 struct PageLoadResult {
+    load_gen: u64,
     page_index: usize,
-    render: Result<PageRenderResult, String>,
+    render_img: Result<RgbaImage, String>,
+    note: Option<String>,
     images: Vec<ExtractedPdfImage>,
+    skipped_unsupported: usize,
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -40,6 +46,27 @@ enum SaveAllProgress {
 enum FolderPickResult {
     SavePage(Option<PathBuf>),
     SaveAll(Option<PathBuf>),
+}
+
+#[cfg(target_arch = "wasm32")]
+struct WebSaveAllJob {
+    next_page: usize,
+    total_pages: usize,
+    seen_hashes: std::collections::HashSet<u64>,
+    raw_entries: Vec<u8>,
+    count: usize,
+    cancel: Arc<AtomicBool>,
+}
+
+fn downscale_tile_thumb(img: &RgbaImage) -> RgbaImage {
+    let (w, h) = img.dimensions();
+    if w <= 128 && h <= 128 {
+        return img.clone();
+    }
+    let scale = 128.0 / w.max(h).max(1) as f32;
+    let nw = ((w as f32 * scale).round() as u32).max(1);
+    let nh = ((h as f32 * scale).round() as u32).max(1);
+    image::imageops::resize(img, nw, nh, image::imageops::FilterType::Triangle)
 }
 
 pub struct PdfViewerState {
@@ -55,13 +82,15 @@ pub struct PdfViewerState {
     pub min_dim_input: String,
     pub last_export_dir: Option<PathBuf>,
 
-    page_renders: HashMap<usize, PageRenderResult>,
+    page_notes: HashMap<usize, Option<String>>,
     page_errors: HashMap<usize, String>,
     page_textures: HashMap<usize, TextureHandle>,
+    page_pending_imgs: HashMap<usize, RgbaImage>,
     page_images: HashMap<usize, Vec<ExtractedPdfImage>>,
     tile_textures: HashMap<String, TextureHandle>,
     page_lru: VecDeque<usize>,
 
+    load_gen: u64,
     load_rx: Option<Receiver<PageLoadResult>>,
     loading_page: Option<usize>,
     page_cancel: Arc<AtomicBool>,
@@ -69,12 +98,15 @@ pub struct PdfViewerState {
     save_all_rx: Option<Receiver<SaveAllProgress>>,
     save_all_cancel: Arc<AtomicBool>,
     save_all_status: Option<(usize, usize)>,
+    #[cfg(target_arch = "wasm32")]
+    web_save_all_job: Option<WebSaveAllJob>,
 
     folder_rx: Receiver<FolderPickResult>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     folder_tx: Sender<FolderPickResult>,
     picking_folder: bool,
 
+    scroll_accum_y: f32,
     status: Option<String>,
 }
 
@@ -100,26 +132,35 @@ impl PdfViewerState {
             title,
             page_count,
             current_page: 0,
-            page_jump_input: if page_count > 0 { "1".to_string() } else { "0".to_string() },
+            page_jump_input: if page_count > 0 {
+                "1".to_string()
+            } else {
+                "0".to_string()
+            },
             save_format,
             min_dimension,
             min_dim_input: min_dimension.to_string(),
             last_export_dir,
-            page_renders: HashMap::new(),
+            page_notes: HashMap::new(),
             page_errors: HashMap::new(),
             page_textures: HashMap::new(),
+            page_pending_imgs: HashMap::new(),
             page_images: HashMap::new(),
             tile_textures: HashMap::new(),
             page_lru: VecDeque::new(),
+            load_gen: 0,
             load_rx: None,
             loading_page: None,
             page_cancel: Arc::new(AtomicBool::new(false)),
             save_all_rx: None,
             save_all_cancel: Arc::new(AtomicBool::new(false)),
             save_all_status: None,
+            #[cfg(target_arch = "wasm32")]
+            web_save_all_job: None,
             folder_rx,
             folder_tx,
             picking_folder: false,
+            scroll_accum_y: 0.0,
             status: (page_count == 0).then(|| "Error: PDF contains 0 pages".to_string()),
         };
         if page_count > 0 {
@@ -152,26 +193,35 @@ impl PdfViewerState {
             title,
             page_count,
             current_page: 0,
-            page_jump_input: if page_count > 0 { "1".to_string() } else { "0".to_string() },
+            page_jump_input: if page_count > 0 {
+                "1".to_string()
+            } else {
+                "0".to_string()
+            },
             save_format,
             min_dimension,
             min_dim_input: min_dimension.to_string(),
             last_export_dir,
-            page_renders: HashMap::new(),
+            page_notes: HashMap::new(),
             page_errors: HashMap::new(),
             page_textures: HashMap::new(),
+            page_pending_imgs: HashMap::new(),
             page_images: HashMap::new(),
             tile_textures: HashMap::new(),
             page_lru: VecDeque::new(),
+            load_gen: 0,
             load_rx: None,
             loading_page: None,
             page_cancel: Arc::new(AtomicBool::new(false)),
             save_all_rx: None,
             save_all_cancel: Arc::new(AtomicBool::new(false)),
             save_all_status: None,
+            #[cfg(target_arch = "wasm32")]
+            web_save_all_job: None,
             folder_rx,
             folder_tx,
             picking_folder: false,
+            scroll_accum_y: 0.0,
             status: (page_count == 0).then(|| "Error: PDF contains 0 pages".to_string()),
         };
         if page_count > 0 {
@@ -190,7 +240,8 @@ impl PdfViewerState {
                     self.page_lru.push_back(evict);
                     break;
                 }
-                self.page_renders.remove(&evict);
+                self.page_notes.remove(&evict);
+                self.page_pending_imgs.remove(&evict);
                 self.page_textures.remove(&evict);
                 self.page_errors.remove(&evict);
                 if let Some(imgs) = self.page_images.remove(&evict) {
@@ -204,23 +255,28 @@ impl PdfViewerState {
 
     fn load_page_sync_from_handle(&mut self, doc: &PdfDocumentHandle, clamped: usize) {
         let cancel = AtomicBool::new(false);
-        let render = doc.render_page(clamped, 144.0).map_err(|e| e.to_string());
-        let mut images = doc.extract_page_images(clamped, &cancel).unwrap_or_default();
-        images.sort_by(|a, b| {
-            let area_a = (a.width as u64) * (a.height as u64);
-            let area_b = (b.width as u64) * (b.height as u64);
-            area_b.cmp(&area_a)
-        });
-        match render {
-            Ok(r) => {
+        match doc.load_page_render_and_images(clamped, 144.0, &cancel) {
+            Ok((render, mut images, skipped_unsupported)) => {
+                images.sort_by(|a, b| {
+                    let area_a = (a.width as u64) * (a.height as u64);
+                    let area_b = (b.width as u64) * (b.height as u64);
+                    area_b.cmp(&area_a)
+                });
                 self.page_errors.remove(&clamped);
-                self.page_renders.insert(clamped, r);
+                self.page_notes.insert(clamped, render.note);
+                self.page_pending_imgs.insert(clamped, render.image);
+                self.page_images.insert(clamped, images);
+                if skipped_unsupported > 0 {
+                    self.status = Some(format!(
+                        "Warning: skipped {skipped_unsupported} unsupported image stream(s) on this page."
+                    ));
+                }
             }
             Err(e) => {
-                self.page_errors.insert(clamped, e);
+                self.page_errors.insert(clamped, e.to_string());
+                self.page_images.insert(clamped, Vec::new());
             }
         }
-        self.page_images.insert(clamped, images);
         self.touch_lru_and_evict(clamped);
     }
 
@@ -237,7 +293,9 @@ impl PdfViewerState {
         self.current_page = clamped;
         self.page_jump_input = (clamped + 1).to_string();
 
-        if (self.page_renders.contains_key(&clamped) || self.page_errors.contains_key(&clamped))
+        if (self.page_textures.contains_key(&clamped)
+            || self.page_pending_imgs.contains_key(&clamped)
+            || self.page_errors.contains_key(&clamped))
             && self.page_images.contains_key(&clamped)
         {
             self.touch_lru_and_evict(clamped);
@@ -249,7 +307,6 @@ impl PdfViewerState {
             let _ = ctx;
             let doc = self.doc.clone();
             self.load_page_sync_from_handle(&doc, clamped);
-            return;
         }
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -257,26 +314,50 @@ impl PdfViewerState {
             self.page_cancel.store(true, Ordering::Relaxed);
             let cancel = Arc::new(AtomicBool::new(false));
             self.page_cancel = cancel.clone();
+            self.load_gen = self.load_gen.wrapping_add(1);
+            let load_gen = self.load_gen;
             self.loading_page = Some(clamped);
 
-            // Reuse the already-parsed Arc<PdfDocumentHandle> instead of re-opening the PDF on every page turn!
             let doc = self.doc.clone();
             let (tx, rx) = mpsc::channel();
             self.load_rx = Some(rx);
 
             std::thread::spawn(move || {
-                let render = doc.render_page(clamped, 144.0).map_err(|e| e.to_string());
-                let mut images = doc.extract_page_images(clamped, &cancel).unwrap_or_default();
-                images.sort_by(|a, b| {
-                    let area_a = (a.width as u64) * (a.height as u64);
-                    let area_b = (b.width as u64) * (b.height as u64);
-                    area_b.cmp(&area_a)
-                });
-                let res = PageLoadResult {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    match doc.load_page_render_and_images(clamped, 144.0, &cancel) {
+                        Ok((render, mut images, skipped_unsupported)) => {
+                            images.sort_by(|a, b| {
+                                let area_a = (a.width as u64) * (a.height as u64);
+                                let area_b = (b.width as u64) * (b.height as u64);
+                                area_b.cmp(&area_a)
+                            });
+                            PageLoadResult {
+                                load_gen,
+                                page_index: clamped,
+                                render_img: Ok(render.image),
+                                note: render.note,
+                                images,
+                                skipped_unsupported,
+                            }
+                        }
+                        Err(e) => PageLoadResult {
+                            load_gen,
+                            page_index: clamped,
+                            render_img: Err(e.to_string()),
+                            note: None,
+                            images: Vec::new(),
+                            skipped_unsupported: 0,
+                        },
+                    }
+                }))
+                .unwrap_or_else(|_| PageLoadResult {
+                    load_gen,
                     page_index: clamped,
-                    render,
-                    images,
-                };
+                    render_img: Err("Unexpected error rendering PDF page".to_string()),
+                    note: None,
+                    images: Vec::new(),
+                    skipped_unsupported: 0,
+                });
                 let _ = tx.send(res);
                 if let Some(c) = ctx {
                     c.request_repaint();
@@ -298,12 +379,14 @@ impl PdfViewerState {
         self.save_all_status = Some((0, self.page_count));
 
         std::thread::spawn(move || {
-            let result = doc
-                .save_all_images(&out_dir, fmt, min_dim, &cancel, |cur, total| {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                doc.save_all_images(&out_dir, fmt, min_dim, &cancel, |cur, total| {
                     let _ = tx.send(SaveAllProgress::Page(cur, total));
                     ctx.request_repaint();
                 })
-                .map_err(|e| e.to_string());
+                .map_err(|e| e.to_string())
+            }))
+            .unwrap_or_else(|_| Err("Unexpected error exporting PDF images".to_string()));
             let _ = tx.send(SaveAllProgress::Done(result));
             ctx.request_repaint();
         });
@@ -319,51 +402,79 @@ impl PdfViewerState {
         let ctx = ui.ctx().clone();
         let mut actions = Vec::new();
 
-        // Poll page loader
+        // Poll page loader (with generation guard & disconnect handling)
         if let Some(ref rx) = self.load_rx {
-            if let Ok(done) = rx.try_recv() {
-                self.loading_page = None;
-                match done.render {
-                    Ok(render) => {
-                        let tex = rgba_to_texture(
-                            &ctx,
-                            &format!("pdf_page_{}", done.page_index),
-                            &render.image,
-                        );
-                        self.page_errors.remove(&done.page_index);
-                        self.page_textures.insert(done.page_index, tex);
-                        self.page_renders.insert(done.page_index, render);
+            match rx.try_recv() {
+                Ok(done) => {
+                    self.loading_page = None;
+                    if done.load_gen == self.load_gen && !self.page_cancel.load(Ordering::Relaxed) {
+                        match done.render_img {
+                            Ok(img) => {
+                                let tex = rgba_to_texture(
+                                    &ctx,
+                                    &format!("pdf_page_{}", done.page_index),
+                                    &img,
+                                );
+                                self.page_errors.remove(&done.page_index);
+                                self.page_textures.insert(done.page_index, tex);
+                                self.page_notes.insert(done.page_index, done.note);
+                            }
+                            Err(e) => {
+                                self.page_errors.insert(done.page_index, e);
+                            }
+                        }
+                        for img in &done.images {
+                            let thumb = downscale_tile_thumb(&img.image);
+                            let tex =
+                                rgba_to_texture(&ctx, &format!("pdf_tile_{}", img.name), &thumb);
+                            self.tile_textures.insert(img.name.clone(), tex);
+                        }
+                        self.page_images.insert(done.page_index, done.images);
+                        if done.skipped_unsupported > 0 {
+                            self.status = Some(format!(
+                                "Warning: skipped {} unsupported image stream(s) on page {}.",
+                                done.skipped_unsupported,
+                                done.page_index + 1
+                            ));
+                        }
+                        self.touch_lru_and_evict(done.page_index);
                     }
-                    Err(e) => {
-                        self.page_errors.insert(done.page_index, e);
-                    }
+                    self.load_rx = None;
                 }
-                for img in &done.images {
-                    let tex = rgba_to_texture(&ctx, &format!("pdf_tile_{}", img.name), &img.image);
-                    self.tile_textures.insert(img.name.clone(), tex);
+                Err(TryRecvError::Disconnected) => {
+                    self.loading_page = None;
+                    self.load_rx = None;
+                    self.status = Some("Error: PDF worker terminated unexpectedly".to_string());
                 }
-                self.page_images.insert(done.page_index, done.images);
-                self.touch_lru_and_evict(done.page_index);
-                self.load_rx = None;
+                Err(TryRecvError::Empty) => {}
             }
         }
 
-        // Poll Save All task
+        // Poll Save All task (with disconnect handling)
         if let Some(ref rx) = self.save_all_rx {
             let mut done = false;
-            while let Ok(msg) = rx.try_recv() {
-                match msg {
-                    SaveAllProgress::Page(c, t) => {
+            loop {
+                match rx.try_recv() {
+                    Ok(SaveAllProgress::Page(c, t)) => {
                         self.save_all_status = Some((c, t));
                     }
-                    SaveAllProgress::Done(res) => {
+                    Ok(SaveAllProgress::Done(res)) => {
                         done = true;
                         self.save_all_status = None;
                         self.status = Some(match res {
                             Ok(n) => format!("Exported {n} unique image(s) from PDF."),
                             Err(e) => format!("Export error: {e}"),
                         });
+                        break;
                     }
+                    Err(TryRecvError::Disconnected) => {
+                        done = true;
+                        self.save_all_status = None;
+                        self.status =
+                            Some("Export error: PDF export worker disconnected.".to_string());
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
                 }
             }
             if done {
@@ -371,13 +482,135 @@ impl PdfViewerState {
             }
         }
 
-        // Ensure GPU textures exist for synchronously loaded pages (WebAssembly)
+        // Incremental WebAssembly "Download All ZIP" (1 page per frame, progress + Cancel)
+        #[cfg(target_arch = "wasm32")]
+        if let Some(mut job) = self.web_save_all_job.take() {
+            if job.cancel.load(Ordering::Relaxed) {
+                self.save_all_status = None;
+                self.status = Some("PDF ZIP export cancelled.".to_string());
+            } else {
+                use std::hash::{Hash, Hasher};
+                if let Ok(imgs) = self
+                    .doc
+                    .extract_page_images(job.next_page, &job.cancel)
+                {
+                    for item in imgs {
+                        if item.width < self.min_dimension || item.height < self.min_dimension {
+                            continue;
+                        }
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        item.image.dimensions().hash(&mut h);
+                        for b in item.image.as_raw().iter().step_by(31) {
+                            b.hash(&mut h);
+                        }
+                        if !job.seen_hashes.insert(h.finish()) {
+                            continue;
+                        }
+                        if let Ok(bytes) = encode_image_bytes(&item.image, self.save_format) {
+                            let fname = format!(
+                                "{}.{}",
+                                tokentool_core::clean_file_name(&item.name),
+                                self.save_format.extension()
+                            );
+                            let nb = fname.as_bytes();
+                            job.raw_entries
+                                .extend_from_slice(&(nb.len() as u32).to_le_bytes());
+                            job.raw_entries.extend_from_slice(nb);
+                            job.raw_entries
+                                .extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                            job.raw_entries.extend_from_slice(&bytes);
+                            job.count += 1;
+                        }
+                    }
+                }
+                job.next_page += 1;
+                if job.next_page >= job.total_pages {
+                    use std::io::Write;
+                    let mut cur = std::io::Cursor::new(Vec::new());
+                    let zip_res = (|| -> Result<(), String> {
+                        let mut zip = zip::ZipWriter::new(&mut cur);
+                        let opts = zip::write::SimpleFileOptions::default()
+                            .compression_method(zip::CompressionMethod::Stored);
+                        let mut pos = 0usize;
+                        let raw = &job.raw_entries;
+                        let mut used = std::collections::HashSet::new();
+                        while pos + 8 <= raw.len() {
+                            let nlen = u32::from_le_bytes([
+                                raw[pos],
+                                raw[pos + 1],
+                                raw[pos + 2],
+                                raw[pos + 3],
+                            ]) as usize;
+                            pos += 4;
+                            if pos + nlen + 4 > raw.len() {
+                                break;
+                            }
+                            let mut fname =
+                                String::from_utf8_lossy(&raw[pos..pos + nlen]).into_owned();
+                            pos += nlen;
+                            let blen = u32::from_le_bytes([
+                                raw[pos],
+                                raw[pos + 1],
+                                raw[pos + 2],
+                                raw[pos + 3],
+                            ]) as usize;
+                            pos += 4;
+                            if pos + blen > raw.len() {
+                                break;
+                            }
+                            let data = &raw[pos..pos + blen];
+                            pos += blen;
+                            if !used.insert(fname.to_ascii_lowercase()) {
+                                fname = format!("{}_{fname}", used.len());
+                                used.insert(fname.to_ascii_lowercase());
+                            }
+                            zip.start_file(fname, opts).map_err(|e| e.to_string())?;
+                            zip.write_all(data).map_err(|e| e.to_string())?;
+                        }
+                        zip.finish().map_err(|e| e.to_string())?;
+                        Ok(())
+                    })();
+                    self.save_all_status = None;
+                    if job.count == 0 {
+                        self.status = Some("No matching images found in PDF.".to_string());
+                    } else {
+                        match zip_res {
+                            Ok(()) => {
+                                let zname = "pdf_all_images.zip";
+                                match tokentool_platform::download_bytes(
+                                    zname,
+                                    "application/zip",
+                                    cur.get_ref(),
+                                ) {
+                                    Ok(()) => {
+                                        self.status = Some(format!(
+                                            "Downloaded {} unique image(s) ({zname})",
+                                            job.count
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        self.status = Some(format!("ZIP download failed: {e}"));
+                                    }
+                                }
+                            }
+                            Err(e) => self.status = Some(format!("PDF ZIP failed: {e}")),
+                        }
+                    }
+                } else {
+                    self.save_all_status = Some((job.next_page, job.total_pages));
+                    self.web_save_all_job = Some(job);
+                    ctx.request_repaint();
+                }
+            }
+        }
+
+        // Ensure GPU textures exist for synchronously loaded pages, then drop CPU page RgbaImage!
         if !self.page_textures.contains_key(&self.current_page) {
-            if let Some(render) = self.page_renders.get(&self.current_page) {
+            if let Some(img) = self.page_pending_imgs.remove(&self.current_page) {
                 let tex = rgba_to_texture(
                     &ctx,
                     &format!("pdf_page_{}", self.current_page),
-                    &render.image,
+                    &img,
                 );
                 self.page_textures.insert(self.current_page, tex);
             }
@@ -385,7 +618,8 @@ impl PdfViewerState {
         if let Some(imgs) = self.page_images.get(&self.current_page) {
             for img in imgs {
                 if !self.tile_textures.contains_key(&img.name) {
-                    let tex = rgba_to_texture(&ctx, &format!("pdf_tile_{}", img.name), &img.image);
+                    let thumb = downscale_tile_thumb(&img.image);
+                    let tex = rgba_to_texture(&ctx, &format!("pdf_tile_{}", img.name), &thumb);
                     self.tile_textures.insert(img.name.clone(), tex);
                 }
             }
@@ -399,7 +633,8 @@ impl PdfViewerState {
                 FolderPickResult::SavePage(Some(dir)) => {
                     self.last_export_dir = Some(dir.clone());
                     if let Some(imgs) = self.page_images.get(&self.current_page) {
-                        let mut count = 0;
+                        let mut count = 0usize;
+                        let mut failed = 0usize;
                         for item in imgs {
                             if item.width >= self.min_dimension
                                 && item.height >= self.min_dimension
@@ -409,12 +644,17 @@ impl PdfViewerState {
                                     item.name,
                                     self.save_format.extension()
                                 ));
-                                if write_image_file(&item.image, self.save_format, &p).is_ok() {
-                                    count += 1;
+                                match write_image_file(&item.image, self.save_format, &p) {
+                                    Ok(()) => count += 1,
+                                    Err(_) => failed += 1,
                                 }
                             }
                         }
-                        self.status = Some(format!("Saved {count} image(s) from page."));
+                        self.status = Some(if failed > 0 {
+                            format!("Saved {count} image(s) from page ({failed} failed).")
+                        } else {
+                            format!("Saved {count} image(s) from page.")
+                        });
                     }
                 }
                 FolderPickResult::SaveAll(Some(dir)) => {
@@ -447,7 +687,7 @@ impl PdfViewerState {
         egui::Frame::NONE
             .inner_margin(egui::Margin::symmetric(8, 6))
             .show(ui, |ui| {
-                // Page Navigation Row (wide non-wrapping counter)
+                // Page Navigation Row
                 ui.horizontal(|ui| {
                     if widgets::icon_button(
                         ui,
@@ -550,19 +790,29 @@ impl PdfViewerState {
                     })
                     .response;
 
+                // Smooth scroll accumulator (±40 px per page turn)
                 if page_resp.hovered() && !busy_saving {
-                    let scroll = ctx.input(|i| i.raw_scroll_delta);
-                    if scroll.y > 1.0 && self.current_page > 0 {
-                        self.request_page(self.current_page - 1, Some(ctx.clone()));
-                    } else if scroll.y < -1.0 && self.current_page + 1 < self.page_count {
-                        self.request_page(self.current_page + 1, Some(ctx.clone()));
+                    let scroll_y = ctx.input(|i| i.raw_scroll_delta.y);
+                    if scroll_y.abs() > 0.01 {
+                        self.scroll_accum_y += scroll_y;
+                        if self.scroll_accum_y >= 40.0 {
+                            self.scroll_accum_y = 0.0;
+                            if self.current_page > 0 {
+                                self.request_page(self.current_page - 1, Some(ctx.clone()));
+                            }
+                        } else if self.scroll_accum_y <= -40.0 {
+                            self.scroll_accum_y = 0.0;
+                            if self.current_page + 1 < self.page_count {
+                                self.request_page(self.current_page + 1, Some(ctx.clone()));
+                            }
+                        }
                     }
+                } else {
+                    self.scroll_accum_y = 0.0;
                 }
 
-                if let Some(render) = self.page_renders.get(&self.current_page) {
-                    if let Some(ref note) = render.note {
-                        ui.label(RichText::new(note).size(10.0).color(theme::STATUS_WARN));
-                    }
+                if let Some(Some(ref note)) = self.page_notes.get(&self.current_page) {
+                    ui.label(RichText::new(note).size(10.0).color(theme::STATUS_WARN));
                 }
                 if let Some(ref st) = self.status {
                     ui.label(RichText::new(st).size(10.0).color(theme::status_color(st)));
@@ -645,11 +895,16 @@ impl PdfViewerState {
                                                 );
                                                 #[cfg(not(target_arch = "wasm32"))]
                                                 if resp.drag_started() {
-                                                    let tmp = std::env::temp_dir().join(format!(
-                                                        "{}.{}",
-                                                        tokentool_core::clean_file_name(&item.name),
-                                                        self.save_format.extension()
-                                                    ));
+                                                    let tmp =
+                                                        crate::state::transfer_temp_dir().join(
+                                                            format!(
+                                                                "{}.{}",
+                                                                tokentool_core::clean_file_name(
+                                                                    &item.name
+                                                                ),
+                                                                self.save_format.extension()
+                                                            ),
+                                                        );
                                                     if write_image_file(
                                                         &item.image,
                                                         self.save_format,
@@ -657,11 +912,14 @@ impl PdfViewerState {
                                                     )
                                                     .is_ok()
                                                     {
-                                                        let _ =
+                                                        let drag_res =
                                                             tokentool_platform::start_file_drag(
-                                                                &[tmp],
+                                                                std::slice::from_ref(&tmp),
                                                                 Some(&item.image),
                                                             );
+                                                        if !matches!(drag_res, Ok(true)) {
+                                                            let _ = std::fs::remove_file(&tmp);
+                                                        }
                                                     }
                                                 }
                                                 #[cfg(target_arch = "wasm32")]
@@ -762,7 +1020,7 @@ impl PdfViewerState {
                                 {
                                     let mut zip = zip::ZipWriter::new(&mut cur);
                                     let opts = zip::write::SimpleFileOptions::default()
-                                        .compression_method(zip::CompressionMethod::Deflated);
+                                        .compression_method(zip::CompressionMethod::Stored);
                                     for item in imgs {
                                         if item.width >= self.min_dimension
                                             && item.height >= self.min_dimension
@@ -787,12 +1045,21 @@ impl PdfViewerState {
                                 }
                                 if count > 0 {
                                     let zname = format!("pdf_page_{}.zip", self.current_page + 1);
-                                    let _ = tokentool_platform::download_bytes(
+                                    match tokentool_platform::download_bytes(
                                         &zname,
                                         "application/zip",
                                         cur.get_ref(),
-                                    );
-                                    self.status = Some(format!("Downloaded {count} image(s) ({zname})"));
+                                    ) {
+                                        Ok(()) => {
+                                            self.status = Some(format!(
+                                                "Downloaded {count} image(s) ({zname})"
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            self.status =
+                                                Some(format!("ZIP download failed: {e}"));
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -808,6 +1075,26 @@ impl PdfViewerState {
                                 ctx_c.request_repaint();
                             });
                         }
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    if widgets::desktop_button(ui, i18n.t("Download All ZIP"), false)
+                        .on_hover_text(i18n.t("Extract unique images from every page of this PDF"))
+                        .clicked()
+                        && !busy_saving
+                        && self.page_count > 0
+                    {
+                        let cancel = Arc::new(AtomicBool::new(false));
+                        self.save_all_cancel = Arc::clone(&cancel);
+                        self.save_all_status = Some((0, self.page_count));
+                        self.web_save_all_job = Some(WebSaveAllJob {
+                            next_page: 0,
+                            total_pages: self.page_count,
+                            seen_hashes: std::collections::HashSet::new(),
+                            raw_entries: Vec::new(),
+                            count: 0,
+                            cancel,
+                        });
+                        ctx.request_repaint();
                     }
                     #[cfg(not(target_arch = "wasm32"))]
                     if widgets::desktop_button(ui, i18n.t("Save All"), false)

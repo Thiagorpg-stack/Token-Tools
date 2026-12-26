@@ -169,16 +169,21 @@ pub fn scrub_bar_f32(
         let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
         if enter || te.lost_focus() {
             if !esc {
-                if let Ok(parsed) = buf.trim().parse::<f32>() {
-                    let clamped = parsed.clamp(min, max);
-                    if (clamped - *value).abs() > 1e-6 {
-                        *value = clamped;
-                        changed = true;
+                let normalized = buf.trim().replace(',', ".");
+                if let Ok(parsed) = normalized.parse::<f32>() {
+                    if parsed.is_finite() {
+                        let clamped = parsed.clamp(min, max);
+                        if (clamped - *value).abs() > 1e-6 {
+                            *value = clamped;
+                            changed = true;
+                        }
                     }
                 }
             }
+            te.surrender_focus();
             ui.ctx().data_mut(|d| d.remove_temp::<String>(edit_id));
         } else if esc {
+            te.surrender_focus();
             ui.ctx().data_mut(|d| d.remove_temp::<String>(edit_id));
         } else {
             ui.ctx().data_mut(|d| d.insert_temp(edit_id, buf));
@@ -250,7 +255,8 @@ pub fn scrub_bar_f32(
     changed
 }
 
-/// Graphite/Blender-style horizontal fill-bar numeric scrubber (`u32`).
+/// Graphite/Blender-style horizontal fill-bar numeric scrubber (`u32`) with fractional drag
+/// accumulator so slow drags advance smoothly across integer steps.
 pub fn scrub_bar_u32(
     ui: &mut Ui,
     id_salt: &str,
@@ -259,22 +265,38 @@ pub fn scrub_bar_u32(
     range: RangeInclusive<u32>,
     suffix: &str,
 ) -> bool {
-    let mut fval = *value as f32;
-    let changed = scrub_bar_f32(
+    let min = *range.start();
+    let max = *range.end();
+    let acc_id = ui.make_persistent_id((id_salt, "u32_frac_acc"));
+    let mut fval = ui
+        .ctx()
+        .data_mut(|d| d.get_temp::<f32>(acc_id))
+        .unwrap_or(*value as f32);
+    // Sync accumulator if value was changed externally
+    if (fval.round() as i64 - *value as i64).abs() > 0 {
+        fval = *value as f32;
+    }
+    let _ = scrub_bar_f32(
         ui,
         id_salt,
         label,
         &mut fval,
-        (*range.start() as f32)..=(*range.end() as f32),
+        (min as f32)..=(max as f32),
         suffix,
         0,
     );
-    let rounded = fval.round().clamp(*range.start() as f32, *range.end() as f32) as u32;
+    let rounded = fval.round().clamp(min as f32, max as f32) as u32;
+    let is_dragging = ui.ctx().input(|i| i.pointer.any_down());
+    if is_dragging {
+        ui.ctx().data_mut(|d| d.insert_temp(acc_id, fval));
+    } else {
+        ui.ctx().data_mut(|d| d.remove_temp::<f32>(acc_id));
+    }
     if rounded != *value {
         *value = rounded;
         true
     } else {
-        changed
+        false
     }
 }
 
@@ -314,6 +336,7 @@ pub fn primary_button(ui: &mut Ui, label: &str) -> Response {
 }
 
 /// Square icon-only toolbar button with Spectrum monochrome silhouette tinting.
+#[allow(clippy::too_many_arguments)]
 pub fn icon_button(
     ui: &mut Ui,
     icons: &mut IconAtlas,

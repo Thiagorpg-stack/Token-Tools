@@ -8,7 +8,11 @@ use tokentool_core::storage::is_newer_version;
 const JIMAGE_MAGIC: u32 = 0xCAFE_DADA;
 const COMPRESSED_MAGIC: u32 = 0xCAFE_FAFA;
 const OVERLAY_PREFIX: &str = "net/rptools/tokentool/overlays/";
+const MAX_JIMAGE_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_JIMAGE_ENTRY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_JIMAGE_EXTRACT_FILES: usize = 2048;
+const MAX_JIMAGE_EXTRACT_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_JIMAGE_ATTRS: usize = 16;
 const MAX_DECOMPRESS_ROUNDS: usize = 8;
 
 #[derive(Debug, Error)]
@@ -153,24 +157,27 @@ fn parse_jimage(
         let mut p = loff;
         let mut attrs = [0usize; 8];
         let mut present = [false; 8];
-        while p < loc_size {
+        let mut attr_count = 0usize;
+        while p < loc_size && attr_count < MAX_JIMAGE_ATTRS {
             let b = locations[p];
             p += 1;
             if b == 0 {
                 break;
             }
+            attr_count += 1;
             let kind = (b >> 3) as usize;
             let len = ((b & 0x7) + 1) as usize;
             if p + len > loc_size {
                 break;
             }
-            let mut val = 0usize;
+            let mut val = 0u64;
             for &byte in &locations[p..p + len] {
-                val = (val << 8) | (byte as usize);
+                val = (val << 8) | (byte as u64);
             }
             p += len;
             if kind < 8 {
-                attrs[kind] = val;
+                attrs[kind] = usize::try_from(val)
+                    .map_err(|_| JImageError::InvalidFormat("attribute value overflow".into()))?;
                 present[kind] = true;
             }
         }
@@ -250,8 +257,39 @@ fn extract_entry_bytes(
     }
 }
 
+fn is_windows_reserved_name(segment: &str) -> bool {
+    let stem = segment.split('.').next().unwrap_or(segment).trim_end();
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 /// Safely join a relative slash-separated JImage path inside `target_dir`, blocking `..`,
-/// backslashes, drive prefixes (`C:/...`), root prefixes, and empty/null segments (CRIT-SEC-02).
+/// backslashes, drive prefixes (`C:/...`), root prefixes, reserved Windows names, trailing
+/// dots/spaces, symlinks, and empty/null segments (CRIT-SEC-02).
 fn safe_join_rel(target_dir: &Path, dest_rel: &str) -> Option<PathBuf> {
     if dest_rel.is_empty() || dest_rel.contains('\\') || dest_rel.contains('\0') {
         return None;
@@ -259,13 +297,26 @@ fn safe_join_rel(target_dir: &Path, dest_rel: &str) -> Option<PathBuf> {
     let mut out = target_dir.to_path_buf();
     let mut count = 0usize;
     for part in dest_rel.split('/') {
-        if part.is_empty() || part == "." || part == ".." || part.contains(':') {
+        if part.is_empty()
+            || part == "."
+            || part == ".."
+            || part.contains(':')
+            || part.ends_with('.')
+            || part.ends_with(' ')
+            || is_windows_reserved_name(part)
+        {
             return None;
         }
         let mut comps = Path::new(part).components();
         match (comps.next(), comps.next()) {
             (Some(std::path::Component::Normal(os)), None) => {
                 out.push(os);
+                // Reject symlinks anywhere along the resolved target path
+                if let Ok(meta) = fs::symlink_metadata(&out) {
+                    if meta.file_type().is_symlink() {
+                        return None;
+                    }
+                }
                 count += 1;
             }
             _ => return None,
@@ -278,17 +329,30 @@ fn safe_join_rel(target_dir: &Path, dest_rel: &str) -> Option<PathBuf> {
     }
 }
 
+fn read_jimage_bounded(jimage_path: &Path) -> Result<Vec<u8>, JImageError> {
+    tokentool_core::read_file_bounded(jimage_path, MAX_JIMAGE_FILE_BYTES)
+        .map_err(|e| JImageError::InvalidFormat(e.to_string()))
+}
+
 /// Extract a single file from the `net.rptools.tokentool` module inside a JDK JImage.
 pub fn extract_jimage_entry(
     jimage_path: &Path,
     rel_path: &str,
 ) -> Result<Option<Vec<u8>>, JImageError> {
-    let data = fs::read(jimage_path)?;
-    let (str_base, str_size, res_base, entries) = parse_jimage(&data, "net.rptools.tokentool")?;
+    let data = read_jimage_bounded(jimage_path)?;
+    extract_jimage_entry_from_bytes(&data, rel_path)
+}
+
+/// Extract a single file from an already-loaded JImage byte buffer (avoids reading 100MB 3x).
+pub fn extract_jimage_entry_from_bytes(
+    data: &[u8],
+    rel_path: &str,
+) -> Result<Option<Vec<u8>>, JImageError> {
+    let (str_base, str_size, res_base, entries) = parse_jimage(data, "net.rptools.tokentool")?;
     let strings = &data[str_base..str_base + str_size];
     for e in entries {
         if e.rel_path == rel_path && e.module == "net.rptools.tokentool" {
-            let bytes = extract_entry_bytes(&data, res_base, strings, &e)?;
+            let bytes = extract_entry_bytes(data, res_base, strings, &e)?;
             return Ok(Some(bytes));
         }
     }
@@ -301,13 +365,17 @@ pub fn extract_overlays_from_jimage(
     target_dir: &Path,
     since_version: &str,
 ) -> Result<usize, JImageError> {
-    let data = fs::read(jimage_path)?;
+    let data = read_jimage_bounded(jimage_path)?;
     let (str_base, str_size, res_base, entries) = parse_jimage(&data, "net.rptools.tokentool")?;
     let strings = &data[str_base..str_base + str_size];
     fs::create_dir_all(target_dir)?;
 
     let mut installed = 0usize;
+    let mut total_bytes = 0u64;
     for e in entries {
+        if installed >= MAX_JIMAGE_EXTRACT_FILES {
+            break;
+        }
         if !e.rel_path.starts_with(OVERLAY_PREFIX) || e.rel_path.ends_with('/') {
             continue;
         }
@@ -332,10 +400,16 @@ pub fn extract_overlays_from_jimage(
         let Some(dest_path) = safe_join_rel(target_dir, dest_rel) else {
             continue;
         };
+        let bytes = extract_entry_bytes(&data, res_base, strings, &e)?;
+        total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+        if total_bytes > MAX_JIMAGE_EXTRACT_TOTAL_BYTES {
+            return Err(JImageError::InvalidFormat(
+                "total extracted JImage overlay size exceeds safety limit".into(),
+            ));
+        }
         if let Some(parent) = dest_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let bytes = extract_entry_bytes(&data, res_base, strings, &e)?;
         fs::write(&dest_path, bytes)?;
         installed += 1;
     }

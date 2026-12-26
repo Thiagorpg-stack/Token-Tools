@@ -1,7 +1,11 @@
-use crate::jimage::{extract_jimage_entry, extract_overlays_from_jimage};
-use image::{GrayImage, Luma, Rgba, RgbaImage};
+use crate::jimage::extract_overlays_from_jimage;
+#[cfg(not(target_arch = "wasm32"))]
+use image::{GrayImage, Luma};
+use image::{Rgba, RgbaImage};
 use std::path::{Path, PathBuf};
-use tokentool_core::{LoadedOverlay, OverlaySourceFormat};
+use tokentool_core::LoadedOverlay;
+#[cfg(not(target_arch = "wasm32"))]
+use tokentool_core::OverlaySourceFormat;
 
 /// Locate an installed TokenTool Java runtime JImage (`runtime/lib/modules`) if available.
 /// Never searches CWD or high ancestor paths to prevent untrusted JImage hijacking (CRIT-SEC-02).
@@ -51,20 +55,24 @@ pub fn builtin_overlay_pack_specs(size: u32) -> Vec<(&'static str, &'static str,
         specs.push((category, label, spec));
     }
 
-    let mut silver = ProceduralFrameSpec::default();
-    silver.name = "Silver_Ring".to_string();
-    silver.size = size;
-    silver.primary_color = [218, 224, 232, 255];
-    silver.secondary_color = [96, 106, 122, 255];
+    let silver = ProceduralFrameSpec {
+        name: "Silver_Ring".to_string(),
+        size,
+        primary_color: [218, 224, 232, 255],
+        secondary_color: [96, 106, 122, 255],
+        ..ProceduralFrameSpec::default()
+    };
     specs.push(("Round", "Silver Ring", silver));
 
-    let mut diamond = ProceduralFrameSpec::default();
-    diamond.name = "Crimson_Diamond".to_string();
-    diamond.size = size;
-    diamond.shape = FrameShape::Diamond;
-    diamond.fill_style = FrameFillStyle::MetallicBevel;
-    diamond.primary_color = [212, 62, 62, 255];
-    diamond.secondary_color = [92, 18, 24, 255];
+    let diamond = ProceduralFrameSpec {
+        name: "Crimson_Diamond".to_string(),
+        size,
+        shape: FrameShape::Diamond,
+        fill_style: FrameFillStyle::MetallicBevel,
+        primary_color: [212, 62, 62, 255],
+        secondary_color: [92, 18, 24, 255],
+        ..ProceduralFrameSpec::default()
+    };
     specs.push(("Square", "Crimson Diamond", diamond));
 
     // --- 2. Extra Pack: Fantasy Metals (4) ---
@@ -458,15 +466,38 @@ pub fn restore_default_overlays(target_dir: &Path) -> Result<usize, String> {
     Ok(total)
 }
 
+/// Generate a single 512px starter overlay lazily on demand (used by Web HD upgrade).
+pub fn web_starter_overlay_hd(index: usize, size: u32) -> Option<(String, String, LoadedOverlay)> {
+    let specs = builtin_overlay_pack_specs(size);
+    let (cat, label, spec) = specs.into_iter().nth(index)?;
+    Some((
+        cat.to_string(),
+        label.to_string(),
+        tokentool_core::generate_procedural_overlay(&spec),
+    ))
+}
+
+/// Read the installed Java TokenTool JImage only once per process when extracting default assets.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_jimage_cached(jimg: &Path) -> Option<&'static [u8]> {
+    static CACHE: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| tokentool_core::read_file_bounded(jimg, 512 * 1024 * 1024).ok())
+        .as_deref()
+}
+
 /// Load the default demo portrait (prefers original CC portrait from JImage, falls back to procedural art).
 pub fn default_demo_portrait() -> RgbaImage {
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(jimg) = discover_installed_jimage() {
-        if let Ok(Some(bytes)) = extract_jimage_entry(
-            &jimg,
-            "net/rptools/tokentool/image/creative_commons_portrait.png",
-        ) {
-            if let Ok(img) = image::load_from_memory(&bytes) {
-                return img.to_rgba8();
+        if let Some(jbytes) = read_jimage_cached(&jimg) {
+            if let Ok(Some(bytes)) = crate::jimage::extract_jimage_entry_from_bytes(
+                jbytes,
+                "net/rptools/tokentool/image/creative_commons_portrait.png",
+            ) {
+                if let Ok(img) = tokentool_core::decode_rgba_from_bytes(&bytes) {
+                    return img;
+                }
             }
         }
     }
@@ -474,7 +505,7 @@ pub fn default_demo_portrait() -> RgbaImage {
 }
 
 /// Load the default demo overlay (prefers seeded `Round/Gold_Bevel_Ring.psd` or `Gear, Chrome.psd`,
-/// falling back to a procedural gold bevel ring).
+/// falling back to an anti-aliased procedural gold bevel ring).
 pub fn default_demo_overlay(overlays_dir: &Path) -> LoadedOverlay {
     let gold_seeded = overlays_dir.join("Round").join("Gold_Bevel_Ring.psd");
     if gold_seeded.is_file() {
@@ -491,40 +522,43 @@ pub fn default_demo_overlay(overlays_dir: &Path) -> LoadedOverlay {
             return ov;
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(jimg) = discover_installed_jimage() {
-        let ov_bytes = extract_jimage_entry(
-            &jimg,
-            "net/rptools/tokentool/image/gear-chrome-no-mask.png",
-        )
-        .ok()
-        .flatten();
-        let mask_bytes =
-            extract_jimage_entry(&jimg, "net/rptools/tokentool/image/gear-chrome-mask.png")
-                .ok()
-                .flatten();
-        if let (Some(ob), Some(mb)) = (ov_bytes, mask_bytes) {
-            if let (Ok(oi), Ok(mi)) = (
-                image::load_from_memory(&ob),
-                image::load_from_memory(&mb),
-            ) {
-                let overlay_rgba = oi.to_rgba8();
-                let mi_rgba = mi.to_rgba8();
-                let (w, h) = overlay_rgba.dimensions();
-                let mut mask_alpha = GrayImage::from_pixel(w, h, Luma([0]));
-                for y in 0..h.min(mi_rgba.height()) {
-                    for x in 0..w.min(mi_rgba.width()) {
-                        mask_alpha.put_pixel(x, y, Luma([mi_rgba.get_pixel(x, y)[3]]));
+        if let Some(jbytes) = read_jimage_cached(&jimg) {
+            let ov_bytes = crate::jimage::extract_jimage_entry_from_bytes(
+                jbytes,
+                "net/rptools/tokentool/image/gear-chrome-no-mask.png",
+            )
+            .ok()
+            .flatten();
+            let mask_bytes = crate::jimage::extract_jimage_entry_from_bytes(
+                jbytes,
+                "net/rptools/tokentool/image/gear-chrome-mask.png",
+            )
+            .ok()
+            .flatten();
+            if let (Some(ob), Some(mb)) = (ov_bytes, mask_bytes) {
+                if let (Ok(overlay_rgba), Ok(mi_rgba)) = (
+                    tokentool_core::decode_rgba_from_bytes(&ob),
+                    tokentool_core::decode_rgba_from_bytes(&mb),
+                ) {
+                    let (w, h) = overlay_rgba.dimensions();
+                    let mut mask_alpha = GrayImage::from_pixel(w, h, Luma([0]));
+                    for y in 0..h.min(mi_rgba.height()) {
+                        for x in 0..w.min(mi_rgba.width()) {
+                            mask_alpha.put_pixel(x, y, Luma([mi_rgba.get_pixel(x, y)[3]]));
+                        }
                     }
+                    return LoadedOverlay {
+                        overlay_rgba,
+                        mask_alpha,
+                        source_format: OverlaySourceFormat::Psd,
+                        native_width: w,
+                        native_height: h,
+                        name: "Gear, Chrome".to_string(),
+                        file_type_label: "Built-in Overlay".to_string(),
+                    };
                 }
-                return LoadedOverlay {
-                    overlay_rgba,
-                    mask_alpha,
-                    source_format: OverlaySourceFormat::Psd,
-                    native_width: w,
-                    native_height: h,
-                    name: "Gear, Chrome".to_string(),
-                    file_type_label: "Built-in Overlay".to_string(),
-                };
             }
         }
     }
@@ -532,49 +566,10 @@ pub fn default_demo_overlay(overlays_dir: &Path) -> LoadedOverlay {
 }
 
 fn procedural_ring_overlay() -> LoadedOverlay {
-    let size = 256u32;
-    let c = size as f32 * 0.5;
-    let outer_r = 124.0f32;
-    let inner_r = 104.0f32;
-    let mut ov = RgbaImage::from_pixel(size, size, Rgba([0, 0, 0, 0]));
-    let mut mask = GrayImage::from_pixel(size, size, Luma([0]));
-
-    for y in 0..size {
-        for x in 0..size {
-            let dx = x as f32 + 0.5 - c;
-            let dy = y as f32 + 0.5 - c;
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist > outer_r {
-                mask.put_pixel(x, y, Luma([255]));
-            } else if dist >= inner_r {
-                // Beveled metallic gold/steel ring
-                let t = (dist - inner_r) / (outer_r - inner_r);
-                let shade = (1.0 - (t - 0.45).abs() * 1.6).clamp(0.25, 1.0);
-                let light = ((-dx - dy) / (outer_r * 1.4)).clamp(-0.3, 0.35);
-                let v = (shade + light).clamp(0.15, 1.0);
-                ov.put_pixel(
-                    x,
-                    y,
-                    Rgba([
-                        (212.0 * v) as u8,
-                        (182.0 * v) as u8,
-                        (120.0 * v) as u8,
-                        255,
-                    ]),
-                );
-            }
-        }
-    }
-
-    LoadedOverlay {
-        overlay_rgba: ov,
-        mask_alpha: mask,
-        source_format: OverlaySourceFormat::Raster,
-        native_width: size,
-        native_height: size,
-        name: "Metallic Ring (Default)".to_string(),
-        file_type_label: "Built-in Ring".to_string(),
-    }
+    let mut spec = tokentool_core::ProceduralFrameSpec::preset_gold_bevel();
+    spec.size = 256;
+    spec.name = "Metallic Ring (Default)".to_string();
+    tokentool_core::generate_procedural_overlay(&spec)
 }
 
 fn procedural_demo_portrait() -> RgbaImage {

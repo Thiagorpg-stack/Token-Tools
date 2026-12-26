@@ -115,7 +115,7 @@ fn test_compose_normal_vs_send_to_back_and_effects() {
             if x < 4 && y < 4 {
                 mask.put_pixel(x, y, Luma([255]));
             }
-            if x >= 24 && x < 40 && y >= 24 && y < 40 {
+            if (24..40).contains(&x) && (24..40).contains(&y) {
                 ov_rgba.put_pixel(x, y, Rgba([255, 0, 0, 255]));
             }
         }
@@ -132,12 +132,14 @@ fn test_compose_normal_vs_send_to_back_and_effects() {
     let portrait = RgbaImage::from_pixel(64, 64, Rgba([0, 0, 255, 255]));
 
     // Normal: Overlay on top of Portrait -> center pixel is RED
-    let mut comp = TokenComposition::default();
-    comp.overlay_width = 64;
-    comp.overlay_height = 64;
-    comp.portrait_transform = LayerTransform::default();
-    comp.overlay_use_as_base = false;
-    comp.clip_portrait = true;
+    let mut comp = TokenComposition {
+        overlay_width: 64,
+        overlay_height: 64,
+        portrait_transform: LayerTransform::default(),
+        overlay_use_as_base: false,
+        clip_portrait: true,
+        ..TokenComposition::default()
+    };
     let normal = compose_token_for_export(&comp, Some(&overlay), None, Some(&portrait), (64, 64));
     assert_eq!(normal.dimensions(), (64, 64));
     assert_eq!(normal.get_pixel(0, 0)[3], 0, "masked corner should be transparent");
@@ -214,7 +216,7 @@ fn test_overlay_hsl_tinting_and_inner_shadow() {
     // Silver ring border (top/bottom/left/right 8px)
     for y in 0..64 {
         for x in 0..64 {
-            if x < 8 || x >= 56 || y < 8 || y >= 56 {
+            if !(8..56).contains(&x) || !(8..56).contains(&y) {
                 ov_rgba.put_pixel(x, y, Rgba([190, 190, 190, 255]));
             }
         }
@@ -243,11 +245,13 @@ fn test_overlay_hsl_tinting_and_inner_shadow() {
         file_type_label: "PSD".into(),
     };
     let white_portrait = RgbaImage::from_pixel(64, 64, Rgba([255, 255, 255, 255]));
-    let mut comp = TokenComposition::default();
-    comp.overlay_width = 64;
-    comp.overlay_height = 64;
-    comp.portrait_transform = LayerTransform::default();
-    comp.overlay_tint = tint;
+    let comp = TokenComposition {
+        overlay_width: 64,
+        overlay_height: 64,
+        portrait_transform: LayerTransform::default(),
+        overlay_tint: tint,
+        ..TokenComposition::default()
+    };
     let out = compose_token(&comp, Some(&overlay), None, Some(&white_portrait), (64, 64));
     let near_edge = out.get_pixel(10, 10).0;
     let center = out.get_pixel(32, 32).0;
@@ -264,14 +268,16 @@ fn test_portrait_tone_grading_and_flip() {
             portrait.put_pixel(x, y, c);
         }
     }
-    let mut comp = TokenComposition::default();
-    comp.overlay_width = 32;
-    comp.overlay_height = 32;
-    comp.portrait_transform = LayerTransform {
-        flip_x: true,
-        ..LayerTransform::default()
+    let mut comp = TokenComposition {
+        overlay_width: 32,
+        overlay_height: 32,
+        portrait_transform: LayerTransform {
+            flip_x: true,
+            ..LayerTransform::default()
+        },
+        auto_crop_export: false,
+        ..TokenComposition::default()
     };
-    comp.auto_crop_export = false;
 
     let flipped = compose_token(&comp, None, None, Some(&portrait), (32, 32));
     // After flip_x, left side should now be blue!
@@ -314,12 +320,14 @@ fn test_popout_frame_break_renders_over_overlay_and_outside_clip() {
     // Paint center-top pop-out region (x=24..40, y=0..24) breaking OVER the red frame!
     fill_mask_polygon(pm, &[(24.0, 0.0), (40.0, 0.0), (40.0, 24.0), (24.0, 24.0)], 255);
 
-    let mut comp = TokenComposition::default();
-    comp.overlay_width = 64;
-    comp.overlay_height = 64;
-    comp.portrait_transform = LayerTransform::default();
-    comp.clip_portrait = true;
-    comp.auto_crop_export = false;
+    let comp = TokenComposition {
+        overlay_width: 64,
+        overlay_height: 64,
+        portrait_transform: LayerTransform::default(),
+        clip_portrait: true,
+        auto_crop_export: false,
+        ..TokenComposition::default()
+    };
 
     let out = compose_token_with_masks(&comp, Some(&overlay), None, Some(&portrait), Some(&masks), (64, 64));
     // Working canvas is padded by 16px on each side (96x96) when pop-out is active:
@@ -359,10 +367,12 @@ fn test_auto_corner_bg_removal_magic_wand_brush_and_polygon() {
 #[test]
 fn test_badge_rendering_and_swarm_multi_variants() {
     let mut img = RgbaImage::from_pixel(128, 128, Rgba([40, 80, 120, 255]));
-    let mut badge = TokenBadge::default();
-    badge.enabled = true;
-    badge.text = "7".into();
-    badge.corner = BadgeCorner::BottomRight;
+    let badge = TokenBadge {
+        enabled: true,
+        text: "7".into(),
+        corner: BadgeCorner::BottomRight,
+        ..TokenBadge::default()
+    };
     draw_token_badge(&mut img, &badge);
     // Bottom-right region around badge center should now be crimson badge bg or white text, not original blue
     let p = img.get_pixel(110, 110).0;
@@ -395,6 +405,25 @@ fn test_badge_rendering_and_swarm_multi_variants() {
     assert_eq!(paths.len(), 4);
     assert!(tmp_dir.join("Goblin_1.png").is_file());
     assert!(tmp_dir.join("Goblin_4.png").is_file());
+    // Exporting a second swarm into the same directory must deduplicate rather than overwrite
+    let paths2 = export_swarm_variants(
+        &comp,
+        None,
+        None,
+        Some(&port),
+        None,
+        (64, 64),
+        &tmp_dir,
+        "Goblin",
+        OutputImageFormat::Png,
+        2,
+        false,
+        true,
+    )
+    .expect("swarm export dedup");
+    assert_eq!(paths2.len(), 2);
+    assert!(tmp_dir.join("Goblin_1_2.png").is_file());
+    assert!(tmp_dir.join("Goblin_2_2.png").is_file());
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
@@ -454,10 +483,12 @@ fn test_parallel_batch_export_dir_and_zip() {
 #[test]
 fn test_foundry_dynamic_ring_and_style_preset_roundtrip() {
     let portrait = RgbaImage::from_pixel(100, 100, Rgba([200, 120, 60, 255]));
-    let mut comp = TokenComposition::default();
-    comp.overlay_width = 256;
-    comp.overlay_height = 256;
-    comp.portrait_transform = LayerTransform::fit_to_frame(100, 100, 256, 256, false);
+    let comp = TokenComposition {
+        overlay_width: 256,
+        overlay_height: 256,
+        portrait_transform: LayerTransform::fit_to_frame(100, 100, 256, 256, false),
+        ..TokenComposition::default()
+    };
 
     let foundry = compose_foundry_dynamic_subject(&comp, &portrait, None, 256, 0.80);
     assert_eq!(foundry.dimensions(), (256, 256));
@@ -482,9 +513,11 @@ fn test_procedural_frame_studio_all_shapes_and_psd_roundtrip() {
     };
 
     for shape in FrameShape::ALL {
-        let mut spec = ProceduralFrameSpec::default();
-        spec.shape = shape;
-        spec.size = 128;
+        let spec = ProceduralFrameSpec {
+            shape,
+            size: 128,
+            ..ProceduralFrameSpec::default()
+        };
         let ov = generate_procedural_overlay(&spec);
         assert_eq!(ov.native_width, 128);
         assert_eq!(ov.native_height, 128);
@@ -573,7 +606,7 @@ fn test_smart_auto_frame_full_body_centers_head() {
             let dy_h = y as f32 - 62.0;
             if dx_h * dx_h + dy_h * dy_h <= 28.0 * 28.0 {
                 img.put_pixel(x, y, Rgba([220, 170, 130, 255]));
-            } else if y >= 92 && y <= 365 && x >= 62 && x <= 138 {
+            } else if (92..=365).contains(&y) && (62..=138).contains(&x) {
                 img.put_pixel(x, y, Rgba([45, 58, 92, 255]));
             }
         }
@@ -624,9 +657,11 @@ fn test_animated_token_webp_and_gif_roundtrip() {
     let ov = generate_procedural_overlay(&ov_spec);
     let portrait = RgbaImage::from_pixel(64, 64, Rgba([65, 110, 185, 255]));
 
-    let mut comp = TokenComposition::default();
-    comp.overlay_width = 64;
-    comp.overlay_height = 64;
+    let comp = TokenComposition {
+        overlay_width: 64,
+        overlay_height: 64,
+        ..TokenComposition::default()
+    };
 
     // Test every procedural animation effect renders cleanly
     for eff in TokenAnimationEffect::ALL {
@@ -698,11 +733,13 @@ fn test_transparent_png_ring_auto_masking_and_tormenta_overlays() {
 
     // Composing a solid portrait with this ring MUST leave outer corners 100% transparent!
     let portrait = RgbaImage::from_pixel(128, 128, Rgba([40, 180, 90, 255]));
-    let mut comp = TokenComposition::default();
-    comp.portrait_transform = LayerTransform::default();
-    comp.overlay_width = 128;
-    comp.overlay_height = 128;
-    comp.auto_crop_export = false;
+    let comp = TokenComposition {
+        portrait_transform: LayerTransform::default(),
+        overlay_width: 128,
+        overlay_height: 128,
+        auto_crop_export: false,
+        ..TokenComposition::default()
+    };
     let tok = compose_token(&comp, Some(&ov), None, Some(&portrait), (128, 128));
     assert_eq!(tok.get_pixel(0, 0)[3], 0, "portrait must NOT bleed into top-left corner outside ring");
     assert_eq!(tok.get_pixel(127, 0)[3], 0, "portrait must NOT bleed into top-right corner outside ring");
@@ -752,11 +789,15 @@ fn test_auto_popout_preserves_side_ring_and_breaks_top_arch() {
         }
     }
 
-    let mut comp = TokenComposition::default();
-    comp.portrait_transform = LayerTransform::default();
-    comp.overlay_width = 128;
-    comp.overlay_height = 128;
-    comp.portrait_transform.translate_y = -18.0;
+    let comp = TokenComposition {
+        portrait_transform: LayerTransform {
+            translate_y: -18.0,
+            ..LayerTransform::default()
+        },
+        overlay_width: 128,
+        overlay_height: 128,
+        ..TokenComposition::default()
+    };
 
     let (em, pop) = compute_auto_popout_mask(&port, None, &comp);
     // Top of head (x=64, y=10 -> canvas y=-8) should be popped out (> 200)
@@ -810,10 +851,12 @@ fn test_smart_cutout_pocket_speck_cleanup_and_foundry_circular_clip() {
 
     // 2. Foundry Dynamic Ring on a full-bleed solid portrait MUST clip cleanly to Foundry's circular ring!
     let solid = RgbaImage::from_pixel(256, 256, Rgba([160, 40, 45, 255]));
-    let mut comp = TokenComposition::default();
-    comp.overlay_width = 256;
-    comp.overlay_height = 256;
-    comp.portrait_transform = LayerTransform::default();
+    let comp = TokenComposition {
+        overlay_width: 256,
+        overlay_height: 256,
+        portrait_transform: LayerTransform::default(),
+        ..TokenComposition::default()
+    };
     let ring_out = compose_foundry_dynamic_subject(&comp, &solid, None, 256, 0.80);
     // Center inside circle (r = 102.4) must be opaque
     assert_eq!(ring_out.get_pixel(128, 128)[3], 255, "center inside Foundry ring must be opaque");
@@ -839,10 +882,12 @@ fn test_p0_security_and_bug_regressions() {
 
     // 2. Diamond / Hexagon / Octagon tips must stay intact inside the canvas (BUG-09)
     for shape in [FrameShape::Diamond, FrameShape::Hexagon, FrameShape::Octagon] {
-        let mut spec = ProceduralFrameSpec::default();
-        spec.shape = shape;
-        spec.size = 128;
-        spec.drop_shadow = false;
+        let spec = ProceduralFrameSpec {
+            shape,
+            size: 128,
+            drop_shadow: false,
+            ..ProceduralFrameSpec::default()
+        };
         let ov = generate_procedural_overlay(&spec);
         // Very top/bottom/left/right border pixels must be masked exterior (no clipped open holes!)
         assert_eq!(ov.mask_alpha.get_pixel(64, 0)[0], 255, "{shape:?} top edge must be masked exterior");
@@ -852,15 +897,19 @@ fn test_p0_security_and_bug_regressions() {
     }
 
     // 3. SpinOverlay rotates mask_alpha alongside overlay_rgba (BUG-10)
-    let mut dspec = ProceduralFrameSpec::default();
-    dspec.shape = FrameShape::Diamond;
-    dspec.size = 128;
+    let dspec = ProceduralFrameSpec {
+        shape: FrameShape::Diamond,
+        size: 128,
+        ..ProceduralFrameSpec::default()
+    };
     let diamond = generate_procedural_overlay(&dspec);
     let solid_port = RgbaImage::from_pixel(128, 128, Rgba([50, 180, 90, 255]));
-    let mut comp = TokenComposition::default();
-    comp.overlay_width = 128;
-    comp.overlay_height = 128;
-    comp.portrait_transform = LayerTransform::default();
+    let comp = TokenComposition {
+        overlay_width: 128,
+        overlay_height: 128,
+        portrait_transform: LayerTransform::default(),
+        ..TokenComposition::default()
+    };
     let anim_spec = TokenAnimationSpec {
         effect: TokenAnimationEffect::SpinOverlay,
         ..TokenAnimationSpec::default()
@@ -925,18 +974,25 @@ fn test_p0_security_and_bug_regressions() {
 #[test]
 fn test_p1_compositor_quality_foundry_and_batch_masks() {
     // 1. Inner shadow must NOT leak outside the clipped border exterior (BUG-09)
-    let mut spec = ProceduralFrameSpec::default();
-    spec.size = 128;
-    spec.drop_shadow = false;
+    let spec = ProceduralFrameSpec {
+        size: 128,
+        drop_shadow: false,
+        ..ProceduralFrameSpec::default()
+    };
     let ov = generate_procedural_overlay(&spec);
     let portrait = RgbaImage::from_pixel(128, 128, Rgba([240, 240, 240, 255]));
-    let mut comp = TokenComposition::default();
-    comp.overlay_width = 128;
-    comp.overlay_height = 128;
-    comp.portrait_transform = LayerTransform::default();
-    comp.overlay_tint.inner_shadow_opacity = 0.85;
-    comp.overlay_tint.inner_shadow_blur = 6.0;
-    comp.auto_crop_export = false;
+    let comp = TokenComposition {
+        overlay_width: 128,
+        overlay_height: 128,
+        portrait_transform: LayerTransform::default(),
+        overlay_tint: OverlayTint {
+            inner_shadow_opacity: 0.85,
+            inner_shadow_blur: 6.0,
+            ..OverlayTint::default()
+        },
+        auto_crop_export: false,
+        ..TokenComposition::default()
+    };
     let out = compose_token(&comp, Some(&ov), None, Some(&portrait), (128, 128));
     // Corners (0,0) and (127,127) are outside the circular frame and must remain strictly transparent!
     assert_eq!(out.get_pixel(0, 0)[3], 0, "top-left exterior must not leak inner shadow");
@@ -955,11 +1011,13 @@ fn test_p1_compositor_quality_foundry_and_batch_masks() {
         file_type_label: "PSD".into(),
     };
     let solid = RgbaImage::from_pixel(32, 32, Rgba([200, 100, 50, 255]));
-    let mut c32 = TokenComposition::default();
-    c32.overlay_width = 32;
-    c32.overlay_height = 32;
-    c32.portrait_transform = LayerTransform::default();
-    c32.auto_crop_export = false;
+    let c32 = TokenComposition {
+        overlay_width: 32,
+        overlay_height: 32,
+        portrait_transform: LayerTransform::default(),
+        auto_crop_export: false,
+        ..TokenComposition::default()
+    };
     let clipped = compose_token(&c32, Some(&soft_ov), None, Some(&solid), (32, 32));
     let mid_alpha = clipped.get_pixel(16, 16)[3];
     assert!(
@@ -974,12 +1032,17 @@ fn test_p1_compositor_quality_foundry_and_batch_masks() {
             center_dot.put_pixel(x, y, Rgba([255, 220, 180, 255]));
         }
     }
-    let mut glow_comp = TokenComposition::default();
-    glow_comp.overlay_width = 64;
-    glow_comp.overlay_height = 64;
-    glow_comp.portrait_transform = LayerTransform::default();
-    glow_comp.portrait_effects.glow_level = 1.0;
-    glow_comp.auto_crop_export = false;
+    let glow_comp = TokenComposition {
+        overlay_width: 64,
+        overlay_height: 64,
+        portrait_transform: LayerTransform::default(),
+        portrait_effects: PortraitEffects {
+            glow_level: 1.0,
+            ..PortraitEffects::default()
+        },
+        auto_crop_export: false,
+        ..TokenComposition::default()
+    };
     let glowed = compose_token(&glow_comp, None, None, Some(&center_dot), (64, 64));
     assert_eq!(glowed.get_pixel(0, 0)[3], 0, "transparent corner must stay transparent under glow");
 
@@ -1008,10 +1071,12 @@ fn test_p1_compositor_quality_foundry_and_batch_masks() {
             popout_mask: None,
         }),
     };
-    let mut bcomp = TokenComposition::default();
-    bcomp.overlay_width = 64;
-    bcomp.overlay_height = 64;
-    bcomp.auto_crop_export = false;
+    let bcomp = TokenComposition {
+        overlay_width: 64,
+        overlay_height: 64,
+        auto_crop_export: false,
+        ..TokenComposition::default()
+    };
     let written = run_batch_export(
         &[item],
         &bcomp,
@@ -1026,4 +1091,309 @@ fn test_p1_compositor_quality_foundry_and_batch_masks() {
     assert_eq!(rendered.get_pixel(2, 2)[3], 0, "batch export must apply erase_mask");
     assert_eq!(rendered.get_pixel(32, 32)[3], 255, "batch export must preserve non-erased subject");
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_phase6_security_webp_naming_dedup_bg_and_compositor() {
+    use std::io::Write;
+
+    // 1. Malicious .ttproj (path traversal entry + corrupt manifest / images) must be rejected safely
+    {
+        let mut cur = std::io::Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut cur);
+            let opts = zip::write::SimpleFileOptions::default();
+            z.start_file("../evil.txt", opts).unwrap();
+            z.write_all(b"pwn").unwrap();
+            z.start_file("manifest.toml", opts).unwrap();
+            z.write_all(b"version = 1\nnot valid toml === [" ).unwrap();
+            z.finish().unwrap();
+        }
+        assert!(decode_project_bytes(cur.get_ref()).is_err());
+
+        // Valid manifest but mismatched/corrupt portrait.png
+        let mut cur2 = std::io::Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut cur2);
+            let opts = zip::write::SimpleFileOptions::default();
+            z.start_file("../escape.png", opts).unwrap();
+            z.write_all(b"x").unwrap();
+            z.start_file("manifest.toml", opts).unwrap();
+            let man = toml::to_string(&ProjectManifest {
+                version: 1,
+                token_name: "evil".into(),
+                portrait_display_name: "evil".into(),
+                grid_base_px: 100,
+                composition: TokenComposition::default(),
+                overlay_name: None,
+            })
+            .unwrap();
+            z.write_all(man.as_bytes()).unwrap();
+            z.start_file("portrait.png", opts).unwrap();
+            z.write_all(b"corrupt-png-bytes").unwrap();
+            z.finish().unwrap();
+        }
+        assert!(decode_project_bytes(cur2.get_ref()).is_err());
+    }
+
+    // 2. PSD fallback rejection: invalid bytes or PNG disguised as .psd must fail
+    {
+        assert!(load_overlay_from_bytes("bad", "psd", b"not a psd").is_err());
+        let png_img = RgbaImage::from_pixel(16, 16, Rgba([200, 100, 50, 255]));
+        let mut png_bytes = Vec::new();
+        png_img
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+        assert!(
+            load_overlay_from_bytes("disguised", "psd", &png_bytes).is_err(),
+            "PNG bytes labeled .psd must be rejected, not silently decoded as raster"
+        );
+    }
+
+    // 3. zenwebp lossy (q75) < lossless (q100) with transparent alpha preserved
+    {
+        let mut grad = RgbaImage::from_pixel(128, 128, Rgba([0, 0, 0, 0]));
+        let mut rng: u32 = 0x1234_5678;
+        for y in 16..112u32 {
+            for x in 16..112u32 {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                let n1 = ((rng >> 24) as i32 - 128) / 8;
+                let n2 = (((rng >> 16) & 0xFF) as i32 - 128) / 8;
+                let r = ((x as i32 * 2) + (y as i32 / 2) + n1).clamp(0, 255) as u8;
+                let g = ((y as i32 * 2) + (x as i32 / 3) + n2).clamp(0, 255) as u8;
+                let b = (180 - (x as i32 + y as i32) / 2 + n1).clamp(0, 255) as u8;
+                grad.put_pixel(x, y, Rgba([r, g, b, 255]));
+            }
+        }
+        let lossy =
+            encode_image_bytes_with_quality(&grad, OutputImageFormat::Webp, 75).expect("lossy webp");
+        let lossless = encode_image_bytes_with_quality(&grad, OutputImageFormat::Webp, 100)
+            .expect("lossless webp");
+        assert!(
+            lossy.len() < lossless.len(),
+            "lossy ({}) should be smaller than lossless ({})",
+            lossy.len(),
+            lossless.len()
+        );
+        let dec_l = image::load_from_memory(&lossy).expect("decode lossy webp").to_rgba8();
+        let dec_ll = image::load_from_memory(&lossless).expect("decode lossless webp").to_rgba8();
+        assert_eq!(dec_l.get_pixel(0, 0)[3], 0, "lossy corner alpha must stay 0");
+        assert_eq!(dec_l.get_pixel(64, 64)[3], 255, "lossy center alpha must stay 255");
+        assert_eq!(dec_ll.get_pixel(0, 0)[3], 0, "lossless corner alpha must stay 0");
+        assert_eq!(dec_ll.get_pixel(64, 64)[3], 255, "lossless center alpha must stay 255");
+
+        let frames = vec![(grad.clone(), 80), (grad, 80)];
+        let anim_lossy = encode_animated_webp_with_quality(&frames, 75).expect("anim lossy");
+        let anim_ll = encode_animated_webp_with_quality(&frames, 100).expect("anim lossless");
+        assert!(
+            anim_lossy.len() < anim_ll.len(),
+            "animated lossy ({}) should be smaller than lossless ({})",
+            anim_lossy.len(),
+            anim_ll.len()
+        );
+    }
+
+    // 4. naming.rs hardening: query/fragment, BiDi override, reserved names, 8-digit cap
+    {
+        assert_eq!(
+            search_url("https://example.com/art/Knight_Hero.webp?token=abc#top"),
+            "Knight_Hero"
+        );
+        let bidi = clean_file_name("hero\u{202E}gnp.txt");
+        assert!(!bidi.contains('\u{202E}'));
+        let ctrl = clean_file_name("gob\x00lin\x1f!");
+        assert!(!ctrl.chars().any(|c| c.is_control()));
+        let con = clean_file_name("CON");
+        assert_ne!(con.to_ascii_uppercase(), "CON");
+        let nul = clean_file_name("NUL.png");
+        assert!(!nul.to_ascii_uppercase().starts_with("NUL."));
+        let (stemmed, next_suf) = format_numbered_stem("Orc", "123456789012345");
+        assert!(stemmed.len() <= "Orc_".len() + 8, "stem too long: {stemmed}");
+        assert!(next_suf.len() <= 8, "suffix must be capped at 8 digits: {next_suf}");
+    }
+
+    // 5. Case-insensitive batch dedup (dir & zip)
+    {
+        let tmp_dir = std::env::temp_dir().join("tokentool_rs_case_dedup");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let items: Vec<BatchInputItem> = ["Hero", "hero", "HERO"]
+            .iter()
+            .map(|n| BatchInputItem {
+                name: (*n).to_string(),
+                portrait: RgbaImage::from_pixel(24, 24, Rgba([100, 120, 200, 255])),
+                transform: LayerTransform::default(),
+                masks: None,
+            })
+            .collect();
+        let comp = TokenComposition {
+            overlay_width: 32,
+            overlay_height: 32,
+            ..TokenComposition::default()
+        };
+        let out_dir = tmp_dir.join("out");
+        let n = run_batch_export(
+            &items,
+            &comp,
+            None,
+            None,
+            OutputImageFormat::Png,
+            &BatchOutputTarget::Directory(out_dir.clone()),
+        )
+        .expect("case-insensitive dir batch");
+        assert_eq!(n, 3);
+        let count = std::fs::read_dir(&out_dir).unwrap().filter_map(Result::ok).count();
+        assert_eq!(count, 3, "must produce 3 distinct files on case-insensitive FS");
+
+        let zip_path = tmp_dir.join("out.zip");
+        let nz = run_batch_export(
+            &items,
+            &comp,
+            None,
+            None,
+            OutputImageFormat::Png,
+            &BatchOutputTarget::ZipArchive(zip_path.clone()),
+        )
+        .expect("case-insensitive zip batch");
+        assert_eq!(nz, 3);
+        let z = zip::ZipArchive::new(std::fs::File::open(&zip_path).unwrap()).unwrap();
+        assert_eq!(z.len(), 3);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    // 6. bg_remove: 4-corner distinct gradient, alpha-aware Magic Wand, NaN/Inf safety
+    {
+        let mut img = RgbaImage::new(64, 64);
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                let dx = x as i32 - 32;
+                let dy = y as i32 - 32;
+                if dx * dx + dy * dy <= 10 * 10 {
+                    img.put_pixel(x, y, Rgba([255, 255, 0, 255]));
+                } else if y < 32 && x < 32 {
+                    img.put_pixel(x, y, Rgba([20, 40, 220, 255]));
+                } else if y < 32 && x >= 32 {
+                    img.put_pixel(x, y, Rgba([220, 40, 20, 255]));
+                } else if y >= 32 && x < 32 {
+                    img.put_pixel(x, y, Rgba([20, 200, 40, 255]));
+                } else {
+                    img.put_pixel(x, y, Rgba([200, 20, 200, 255]));
+                }
+            }
+        }
+        let em = auto_corner_remove_bg(&img, 12.0, f32::NAN);
+        assert_eq!(em.get_pixel(2, 2)[0], 255);
+        assert_eq!(em.get_pixel(61, 2)[0], 255);
+        assert_eq!(em.get_pixel(2, 61)[0], 255);
+        assert_eq!(em.get_pixel(61, 61)[0], 255);
+        assert_eq!(em.get_pixel(32, 32)[0], 0);
+
+        // Alpha-aware magic wand distinguishes transparent vs opaque identical RGB
+        let mut alpha_img = RgbaImage::from_pixel(32, 32, Rgba([100, 100, 100, 255]));
+        for y in 0..32 {
+            for x in 0..16 {
+                alpha_img.put_pixel(x, y, Rgba([100, 100, 100, 0]));
+            }
+        }
+        let mut wm = GrayImage::from_pixel(32, 32, Luma([0]));
+        magic_wand_mask_ex(&alpha_img, &mut wm, 4, 16, 10.0, true, true, f32::INFINITY, false, None);
+        assert_eq!(wm.get_pixel(4, 16)[0], 255, "transparent seed region selected");
+        assert_eq!(wm.get_pixel(24, 16)[0], 0, "opaque same-RGB region must NOT be selected");
+
+        paint_mask_stroke_shaped(
+            &mut wm,
+            (f32::NAN, 10.0),
+            (20.0, f32::INFINITY),
+            f32::NAN,
+            0.5,
+            255,
+            BrushShape::Diamond,
+        );
+    }
+
+    // 7. compositor: center_popout_in_grid symmetric ring centering & non-square Foundry linear popout
+    {
+        let mut ov_spec = ProceduralFrameSpec::preset_gold_bevel();
+        ov_spec.size = 64;
+        let ov = generate_procedural_overlay(&ov_spec);
+        let port = RgbaImage::from_pixel(64, 80, Rgba([40, 160, 220, 255]));
+        let mut masks = PortraitMasks::default();
+        let pm = masks.ensure_popout_mask(64, 80);
+        // Only pop out the very top edge
+        fill_mask_polygon(pm, &[(20.0, 0.0), (44.0, 0.0), (44.0, 16.0), (20.0, 16.0)], 255);
+
+        let comp = TokenComposition {
+            overlay_width: 64,
+            overlay_height: 64,
+            portrait_transform: LayerTransform {
+                translate_y: -16.0,
+                ..LayerTransform::default()
+            },
+            center_popout_in_grid: true,
+            auto_crop_export: true,
+            ..TokenComposition::default()
+        };
+        let centered = compose_token_for_export_with_masks(
+            &comp,
+            Some(&ov),
+            None,
+            Some(&port),
+            Some(&masks),
+            (64, 64),
+        );
+        assert!(centered.height() > 64, "centered pop-out must expand canvas symmetrically");
+        assert_eq!(
+            centered.get_pixel(centered.width() / 2, centered.height() - 1)[3],
+            0,
+            "symmetric padding should leave transparent headroom/margin on opposite side"
+        );
+
+        // Non-square Foundry dynamic ring with explicit half-alpha popout mask
+        let ns_comp = TokenComposition {
+            overlay_width: 96,
+            overlay_height: 64,
+            portrait_transform: LayerTransform::default(),
+            ..TokenComposition::default()
+        };
+        let mut f_masks = PortraitMasks::default();
+        let fpm = f_masks.ensure_popout_mask(64, 80);
+        fpm.fill(128);
+        let foundry =
+            compose_foundry_dynamic_subject(&ns_comp, &port, Some(&f_masks), 128, 0.80);
+        assert_eq!(foundry.dimensions(), (128, 128));
+        // Must not panic and center should stay visible
+        assert!(foundry.get_pixel(64, 64)[3] > 0);
+
+        // Rotated/flipped portrait upper-cutout detection in Foundry Dynamic Ring:
+        // Portrait has opaque top half & transparent bottom half, flipped vertically (`flip_y = true`)
+        // so the transparent cutout is now on TOP of the Foundry ring!
+        let mut half_cut = RgbaImage::from_pixel(64, 64, Rgba([0, 0, 0, 0]));
+        for y in 0..32 {
+            for x in 0..64 {
+                half_cut.put_pixel(x, y, Rgba([220, 60, 60, 255]));
+            }
+        }
+        for y in 32..60 {
+            for x in 16..48 {
+                half_cut.put_pixel(x, y, Rgba([220, 60, 60, 255]));
+            }
+        }
+        let flip_comp = TokenComposition {
+            overlay_width: 64,
+            overlay_height: 64,
+            portrait_transform: LayerTransform {
+                flip_y: true,
+                translate_y: -14.0,
+                ..LayerTransform::default()
+            },
+            ..TokenComposition::default()
+        };
+        let flipped_foundry =
+            compose_foundry_dynamic_subject(&flip_comp, &half_cut, None, 128, 0.72);
+        // Because flip_y moved the transparent cutout half to the top, upper pop-out headroom
+        // above the ring (around y=10) must be preserved rather than clipped to the ring!
+        assert!(
+            flipped_foundry.get_pixel(64, 12)[3] > 180,
+            "flip_y transparent upper cutout must allow Foundry upper arch pop-out"
+        );
+    }
 }

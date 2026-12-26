@@ -1,6 +1,44 @@
 use image::{GrayImage, Luma, Rgba, RgbaImage};
 use std::collections::VecDeque;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrushShape {
+    Circle,
+    Square,
+    Diamond,
+}
+
+impl BrushShape {
+    pub const ALL: &'static [Self] = &[Self::Circle, Self::Square, Self::Diamond];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Circle => "Circle",
+            Self::Square => "Square",
+            Self::Diamond => "Diamond",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PopOutRegion {
+    TopArch,
+    TopAndSides,
+    AllOutside,
+}
+
+impl PopOutRegion {
+    pub const ALL: &'static [Self] = &[Self::TopArch, Self::TopAndSides, Self::AllOutside];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TopArch => "Top Arch",
+            Self::TopAndSides => "Top & Sides",
+            Self::AllOutside => "All Outside",
+        }
+    }
+}
+
 /// Perceptual weighted color distance normalized to roughly `0.0..=100.0`.
 #[inline]
 fn color_distance_pct(a: [u8; 3], b: [u8; 3]) -> f32 {
@@ -34,20 +72,26 @@ fn sample_patch_rgb(img: &RgbaImage, cx: u32, cy: u32) -> Option<[u8; 3]> {
             }
         }
     }
-    if count == 0 {
-        None
-    } else {
-        Some([
-            (sum[0] / count) as u8,
-            (sum[1] / count) as u8,
-            (sum[2] / count) as u8,
-        ])
-    }
+    let r = sum[0].checked_div(count)? as u8;
+    let g = (sum[1] / count) as u8;
+    let b = (sum[2] / count) as u8;
+    Some([r, g, b])
 }
 
-/// 1-click Auto-Corner background removal (flood-fills from all 4 image corners).
+/// 1-click Auto-Corner background removal (flood-fills from all 4 image corners with edge-aware barrier).
 /// Returns an erase mask (`255` = erased background, `0` = preserved subject).
 pub fn auto_corner_remove_bg(img: &RgbaImage, tolerance: f32, feather_px: f32) -> GrayImage {
+    auto_corner_remove_bg_ex(img, tolerance, feather_px, true)
+}
+
+/// Extended Auto-Corner background removal with optional Sobel/step edge-aware contour barrier
+/// so flood-fill stops cleanly at character ink outlines instead of leaking into fur or armor.
+pub fn auto_corner_remove_bg_ex(
+    img: &RgbaImage,
+    tolerance: f32,
+    feather_px: f32,
+    edge_aware: bool,
+) -> GrayImage {
     let (w, h) = img.dimensions();
     let mut mask = GrayImage::from_pixel(w, h, Luma([0u8]));
     if w == 0 || h == 0 {
@@ -61,24 +105,36 @@ pub fn auto_corner_remove_bg(img: &RgbaImage, tolerance: f32, feather_px: f32) -
         (w - 1, h - 1),
     ];
 
-    let mut visited = vec![false; (w as usize) * (h as usize)];
-    let tol = tolerance.clamp(1.0, 95.0);
+    let mut visited = vec![0u8; (w as usize) * (h as usize)];
+    let tol = if tolerance.is_finite() {
+        tolerance.clamp(1.0, 95.0)
+    } else {
+        18.0
+    };
+    let feather_px = if feather_px.is_finite() {
+        feather_px.clamp(0.0, 64.0)
+    } else {
+        0.0
+    };
+    let step_tol = (tol * 0.72).max(9.0);
 
-    for (cx, cy) in corners {
+    for (ci, (cx, cy)) in corners.into_iter().enumerate() {
+        let tag = (ci + 1) as u8;
         let Some(seed_rgb) = sample_patch_rgb(img, cx, cy) else {
             continue;
         };
         let mut queue = VecDeque::new();
         let start_idx = (cy as usize) * (w as usize) + (cx as usize);
-        if visited[start_idx] {
+        if visited[start_idx] == tag || mask.get_pixel(cx, cy)[0] == 255 {
             continue;
         }
-        visited[start_idx] = true;
+        visited[start_idx] = tag;
         queue.push_back((cx, cy));
 
         while let Some((x, y)) = queue.pop_front() {
             let p = img.get_pixel(x, y).0;
-            if p[3] < 16 || color_distance_pct([p[0], p[1], p[2]], seed_rgb) <= tol {
+            let p_rgb = [p[0], p[1], p[2]];
+            if p[3] < 16 || color_distance_pct(p_rgb, seed_rgb) <= tol {
                 mask.put_pixel(x, y, Luma([255]));
                 let neighbors = [
                     (x.wrapping_sub(1), y, x > 0),
@@ -91,10 +147,18 @@ pub fn auto_corner_remove_bg(img: &RgbaImage, tolerance: f32, feather_px: f32) -
                         continue;
                     }
                     let nidx = (ny as usize) * (w as usize) + (nx as usize);
-                    if !visited[nidx] {
-                        visited[nidx] = true;
-                        queue.push_back((nx, ny));
+                    if visited[nidx] == tag {
+                        continue;
                     }
+                    let np = img.get_pixel(nx, ny).0;
+                    if edge_aware && p[3] >= 16 && np[3] >= 16 {
+                        let step_d = color_distance_pct(p_rgb, [np[0], np[1], np[2]]);
+                        if step_d > step_tol {
+                            continue;
+                        }
+                    }
+                    visited[nidx] = tag;
+                    queue.push_back((nx, ny));
                 }
             }
         }
@@ -110,6 +174,7 @@ pub fn auto_corner_remove_bg(img: &RgbaImage, tolerance: f32, feather_px: f32) -
 /// - `contiguous == true`: flood-fill contiguous matching pixels.
 /// - `contiguous == false`: match all pixels across the image within `tolerance`.
 /// - `erase == true`: writes `255` (erase); `false`: writes `0` (restore).
+#[allow(clippy::too_many_arguments)]
 pub fn magic_wand_mask(
     img: &RgbaImage,
     mask: &mut GrayImage,
@@ -120,14 +185,74 @@ pub fn magic_wand_mask(
     erase: bool,
     feather_px: f32,
 ) {
+    magic_wand_mask_ex(
+        img,
+        mask,
+        seed_x,
+        seed_y,
+        tolerance,
+        contiguous,
+        erase,
+        feather_px,
+        false,
+        None,
+    );
+}
+
+/// Extended Magic Wand supporting:
+/// - `edge_aware`: stops flood-fill from crossing strong character ink/outline contrast jumps
+/// - `clip_polygon`: optionally restricts selection strictly inside a user-drawn Lasso polygon
+#[allow(clippy::too_many_arguments)]
+pub fn magic_wand_mask_ex(
+    img: &RgbaImage,
+    mask: &mut GrayImage,
+    seed_x: u32,
+    seed_y: u32,
+    tolerance: f32,
+    contiguous: bool,
+    erase: bool,
+    feather_px: f32,
+    edge_aware: bool,
+    clip_polygon: Option<&[(f32, f32)]>,
+) {
     let (w, h) = img.dimensions();
     if seed_x >= w || seed_y >= h || mask.dimensions() != (w, h) {
         return;
     }
+
+    let allowed_region: Option<GrayImage> = clip_polygon.filter(|pts| pts.len() >= 3).map(|pts| {
+        let mut r = GrayImage::from_pixel(w, h, Luma([0u8]));
+        fill_mask_polygon(&mut r, pts, 255);
+        r
+    });
+    if let Some(ref region) = allowed_region {
+        if region.get_pixel(seed_x, seed_y)[0] == 0 {
+            return;
+        }
+    }
+
     let sp = img.get_pixel(seed_x, seed_y).0;
     let seed_rgb = [sp[0], sp[1], sp[2]];
-    let tol = tolerance.clamp(1.0, 95.0);
+    let seed_transparent = sp[3] < 16;
+    let tol = if tolerance.is_finite() {
+        tolerance.clamp(1.0, 95.0)
+    } else {
+        18.0
+    };
+    let feather_px = if feather_px.is_finite() {
+        feather_px.clamp(0.0, 64.0)
+    } else {
+        0.0
+    };
+    let step_tol = (tol * 0.72).max(8.5);
     let target = if erase { 255u8 } else { 0u8 };
+    let matches_seed = |p: [u8; 4]| -> bool {
+        if seed_transparent {
+            p[3] < 16
+        } else {
+            p[3] >= 16 && color_distance_pct([p[0], p[1], p[2]], seed_rgb) <= tol
+        }
+    };
 
     let mut delta = GrayImage::from_pixel(w, h, Luma([0u8]));
 
@@ -138,8 +263,14 @@ pub fn magic_wand_mask(
         queue.push_back((seed_x, seed_y));
 
         while let Some((x, y)) = queue.pop_front() {
+            if let Some(ref region) = allowed_region {
+                if region.get_pixel(x, y)[0] == 0 {
+                    continue;
+                }
+            }
             let p = img.get_pixel(x, y).0;
-            if color_distance_pct([p[0], p[1], p[2]], seed_rgb) <= tol {
+            let p_rgb = [p[0], p[1], p[2]];
+            if matches_seed(p) {
                 delta.put_pixel(x, y, Luma([255]));
                 let neighbors = [
                     (x.wrapping_sub(1), y, x > 0),
@@ -152,18 +283,35 @@ pub fn magic_wand_mask(
                         continue;
                     }
                     let nidx = (ny as usize) * (w as usize) + (nx as usize);
-                    if !visited[nidx] {
-                        visited[nidx] = true;
-                        queue.push_back((nx, ny));
+                    if visited[nidx] {
+                        continue;
                     }
+                    if let Some(ref region) = allowed_region {
+                        if region.get_pixel(nx, ny)[0] == 0 {
+                            continue;
+                        }
+                    }
+                    if edge_aware && !seed_transparent {
+                        let np = img.get_pixel(nx, ny).0;
+                        if np[3] < 16 || color_distance_pct(p_rgb, [np[0], np[1], np[2]]) > step_tol {
+                            continue;
+                        }
+                    }
+                    visited[nidx] = true;
+                    queue.push_back((nx, ny));
                 }
             }
         }
     } else {
         for y in 0..h {
             for x in 0..w {
+                if let Some(ref region) = allowed_region {
+                    if region.get_pixel(x, y)[0] == 0 {
+                        continue;
+                    }
+                }
                 let p = img.get_pixel(x, y).0;
-                if color_distance_pct([p[0], p[1], p[2]], seed_rgb) <= tol {
+                if matches_seed(p) {
                     delta.put_pixel(x, y, Luma([255]));
                 }
             }
@@ -195,13 +343,39 @@ pub fn paint_mask_stroke(
     hardness: f32,
     target_value: u8,
 ) {
-    let r = radius.max(1.0);
+    paint_mask_stroke_shaped(mask, p0, p1, radius, hardness, target_value, BrushShape::Circle);
+}
+
+/// Paint an anti-aliased brush stroke with selectable shape (`Circle`, `Square`, or `Diamond`).
+pub fn paint_mask_stroke_shaped(
+    mask: &mut GrayImage,
+    p0: (f32, f32),
+    p1: (f32, f32),
+    radius: f32,
+    hardness: f32,
+    target_value: u8,
+    shape: BrushShape,
+) {
+    if !p0.0.is_finite()
+        || !p0.1.is_finite()
+        || !p1.0.is_finite()
+        || !p1.1.is_finite()
+        || !radius.is_finite()
+    {
+        return;
+    }
+    let r = radius.clamp(0.75, 512.0);
+    let r_sq = r * r;
     let dx = p1.0 - p0.0;
     let dy = p1.1 - p0.1;
     let dist = (dx * dx + dy * dy).sqrt();
-    let step = (r * 0.25).max(1.0);
-    let steps = (dist / step).ceil().max(1.0) as u32;
-    let hard = hardness.clamp(0.0, 1.0);
+    let step = (r * 0.22).max(0.75);
+    let steps = (dist / step).ceil().clamp(1.0, 4096.0) as u32;
+    let hard = if hardness.is_finite() {
+        hardness.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
 
     let (w, h) = mask.dimensions();
     let wi = w as i32;
@@ -221,7 +395,17 @@ pub fn paint_mask_stroke(
             let py = y as f32 + 0.5 - cy;
             for x in x0..=x1 {
                 let px = x as f32 + 0.5 - cx;
-                let d = (px * px + py * py).sqrt() / r;
+                let d = match shape {
+                    BrushShape::Circle => {
+                        let d2 = px * px + py * py;
+                        if d2 >= r_sq {
+                            continue;
+                        }
+                        d2.sqrt() / r
+                    }
+                    BrushShape::Square => px.abs().max(py.abs()) / r,
+                    BrushShape::Diamond => (px.abs() + py.abs()) / r,
+                };
                 if d >= 1.0 {
                     continue;
                 }
@@ -240,6 +424,37 @@ pub fn paint_mask_stroke(
                 };
                 mask.put_pixel(x as u32, y as u32, Luma([next]));
             }
+        }
+    }
+}
+
+/// Polygon fill with optional smooth border feathering (works for Pop-Out, Clip, Eraser, and Restore lassos).
+pub fn fill_mask_polygon_feathered(
+    mask: &mut GrayImage,
+    points: &[(f32, f32)],
+    value: u8,
+    feather_px: f32,
+) {
+    let (w, h) = mask.dimensions();
+    if points.len() < 3 || w == 0 || h == 0 {
+        return;
+    }
+    if feather_px <= 0.1 {
+        fill_mask_polygon(mask, points, value);
+        return;
+    }
+    let mut delta = GrayImage::from_pixel(w, h, Luma([0u8]));
+    fill_mask_polygon(&mut delta, points, 255);
+    feather_mask_in_place(&mut delta, feather_px);
+    for (dst, src) in mask.as_mut().iter_mut().zip(delta.as_raw().iter()) {
+        if *src == 0 {
+            continue;
+        }
+        if value >= 128 {
+            *dst = (*dst).max(*src);
+        } else {
+            let a = *src as f32 / 255.0;
+            *dst = ((*dst as f32) * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
         }
     }
 }
@@ -278,12 +493,12 @@ pub fn fill_mask_polygon(mask: &mut GrayImage, points: &[(f32, f32)], value: u8)
             }
         }
         xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        for pair in xs.chunks_exact(2) {
-            if pair[1] < 0.0 || pair[0] >= w as f32 {
+        for &[x0, x1] in xs.as_chunks::<2>().0 {
+            if x1 < 0.0 || x0 >= w as f32 {
                 continue;
             }
-            let x_start = (pair[0].floor() as i32).clamp(0, w as i32 - 1);
-            let x_end = (pair[1].ceil() as i32).clamp(0, w as i32 - 1);
+            let x_start = (x0.floor() as i32).clamp(0, w as i32 - 1);
+            let x_end = (x1.ceil() as i32).clamp(0, w as i32 - 1);
             for x in x_start..=x_end {
                 mask.put_pixel(x as u32, y as u32, Luma([value]));
             }
@@ -373,8 +588,8 @@ pub fn apply_erase_mask(
                         }
                     }
                 }
-                if cnt > 0 {
-                    let avg_r = (sum[0] / cnt) as f32;
+                if let Some(avg_r_u) = sum[0].checked_div(cnt) {
+                    let avg_r = avg_r_u as f32;
                     let avg_g = (sum[1] / cnt) as f32;
                     let avg_b = (sum[2] / cnt) as f32;
                     let p_luma = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
@@ -413,6 +628,16 @@ pub fn compute_auto_popout_mask(
     portrait: &RgbaImage,
     existing_erase: Option<&GrayImage>,
     comp: &crate::model::TokenComposition,
+) -> (Option<GrayImage>, GrayImage) {
+    compute_auto_popout_mask_with_region(portrait, existing_erase, comp, PopOutRegion::TopArch)
+}
+
+/// Configurable 1-Click Auto Pop-Out supporting `TopArch`, `TopAndSides`, and `AllOutside`.
+pub fn compute_auto_popout_mask_with_region(
+    portrait: &RgbaImage,
+    existing_erase: Option<&GrayImage>,
+    comp: &crate::model::TokenComposition,
+    region: PopOutRegion,
 ) -> (Option<GrayImage>, GrayImage) {
     let (pw, ph) = portrait.dimensions();
     if pw == 0 || ph == 0 {
@@ -480,17 +705,46 @@ pub fn compute_auto_popout_mask(
             let nx = (dx / half_w) as f32;
             let ny = (dy / half_h) as f32;
 
-            // Parabolic arch curve:
-            //   - At center (nx = 0): transition at ny = -0.16 (safely inside upper ring opening)
-            //   - At sides (|nx| = 0.85): rises to ny = -0.68 (keeps left & right ring walls 100% intact!)
-            //   - Prevents hard horizontal slicing across left/right sides of the circular frame!
-            let arch_y = -0.16 - 0.72 * nx * nx;
-            let feather = 0.14f32;
-            if ny < arch_y + feather {
-                let t = ((arch_y + feather - ny) / (2.0 * feather)).clamp(0.0, 1.0);
-                // Smoothstep curve for invisible internal junction
-                let s = t * t * (3.0 - 2.0 * t);
-                let val = (s * 255.0).round().clamp(0.0, 255.0) as u8;
+            let val_opt: Option<u8> = match region {
+                PopOutRegion::TopArch => {
+                    // Parabolic arch curve: head/helmet/horns break top arch while side & bottom walls stay unbroken
+                    let arch_y = -0.16 - 0.72 * nx * nx;
+                    let feather = 0.14f32;
+                    if ny < arch_y + feather {
+                        let t = ((arch_y + feather - ny) / (2.0 * feather)).clamp(0.0, 1.0);
+                        let s = t * t * (3.0 - 2.0 * t);
+                        Some((s * 255.0).round().clamp(0.0, 255.0) as u8)
+                    } else {
+                        None
+                    }
+                }
+                PopOutRegion::TopAndSides => {
+                    // Top + Left/Right arms/weapons break over the ring while bottom-center waist stays tucked behind the rim
+                    let bottom_anchor = (ny - 0.34) - (nx.abs() - 0.56).max(0.0) * 1.45;
+                    let feather = 0.14f32;
+                    if bottom_anchor < feather {
+                        let t = ((feather - bottom_anchor) / (2.0 * feather)).clamp(0.0, 1.0);
+                        let s = t * t * (3.0 - 2.0 * t);
+                        Some((s * 255.0).round().clamp(0.0, 255.0) as u8)
+                    } else {
+                        None
+                    }
+                }
+                PopOutRegion::AllOutside => {
+                    // Everything protruding outside the inner ring radius pops cleanly in front of the frame
+                    let r = (nx * nx + ny * ny).sqrt();
+                    let cut = 0.74f32;
+                    let feather = 0.10f32;
+                    if r > cut - feather {
+                        let t = ((r - (cut - feather)) / (2.0 * feather)).clamp(0.0, 1.0);
+                        let s = t * t * (3.0 - 2.0 * t);
+                        Some((s * 255.0).round().clamp(0.0, 255.0) as u8)
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(val) = val_opt {
                 pop.put_pixel(px, py, Luma([val]));
             }
         }
@@ -501,6 +755,10 @@ pub fn compute_auto_popout_mask(
 
 /// Fast separable box/Gaussian feather on a single-channel mask.
 pub(crate) fn feather_mask_in_place(mask: &mut GrayImage, radius: f32) {
+    if !radius.is_finite() || radius <= 0.0 {
+        return;
+    }
+    let radius = radius.clamp(0.0, 128.0);
     let r = radius.ceil() as i32;
     if r <= 0 {
         return;
@@ -544,5 +802,76 @@ pub(crate) fn feather_mask_in_place(mask: &mut GrayImage, radius: f32) {
             }
             mask.put_pixel(x as u32, y as u32, Luma([acc.round().clamp(0.0, 255.0) as u8]));
         }
+    }
+}
+
+#[cfg(test)]
+mod v101_tests {
+    use super::*;
+    use crate::ai_bg::{postprocess_neural_mask, refine_cutout_with_hints};
+
+    #[test]
+    fn shaped_brushes_lasso_fence_and_popout_regions_work() {
+        // 1. Square vs Circle brush at corner (18, 18) with radius 10 centered at (10, 10)
+        let mut sq_mask = GrayImage::from_pixel(32, 32, Luma([0]));
+        let mut ci_mask = GrayImage::from_pixel(32, 32, Luma([0]));
+        paint_mask_stroke_shaped(&mut sq_mask, (10.0, 10.0), (10.0, 10.0), 10.0, 1.0, 255, BrushShape::Square);
+        paint_mask_stroke_shaped(&mut ci_mask, (10.0, 10.0), (10.0, 10.0), 10.0, 1.0, 255, BrushShape::Circle);
+        assert_eq!(sq_mask.get_pixel(18, 18)[0], 255);
+        assert_eq!(ci_mask.get_pixel(18, 18)[0], 0);
+
+        // 2. Diamond brush hits axis (18, 10) but not square corner (18, 18)
+        let mut di_mask = GrayImage::from_pixel(32, 32, Luma([0]));
+        paint_mask_stroke_shaped(&mut di_mask, (10.0, 10.0), (10.0, 10.0), 10.0, 1.0, 255, BrushShape::Diamond);
+        assert_eq!(di_mask.get_pixel(18, 10)[0], 255);
+        assert_eq!(di_mask.get_pixel(18, 18)[0], 0);
+
+        // 3. Feathered polygon fill supports both adding (255) and sending behind/restoring (0)
+        let poly = [(4.0, 4.0), (28.0, 4.0), (28.0, 28.0), (4.0, 28.0)];
+        let mut pmask = GrayImage::from_pixel(32, 32, Luma([0]));
+        fill_mask_polygon_feathered(&mut pmask, &poly, 255, 1.5);
+        assert_eq!(pmask.get_pixel(16, 16)[0], 255);
+        let inner = [(10.0, 10.0), (22.0, 10.0), (22.0, 22.0), (10.0, 22.0)];
+        fill_mask_polygon_feathered(&mut pmask, &inner, 0, 1.0);
+        assert_eq!(pmask.get_pixel(16, 16)[0], 0);
+        assert_eq!(pmask.get_pixel(6, 6)[0], 255);
+
+        // 4. Magic Wand with Lasso fence never touches pixels outside the fence
+        let img = RgbaImage::from_pixel(40, 40, Rgba([220, 220, 220, 255]));
+        let mut wmask = GrayImage::from_pixel(40, 40, Luma([0]));
+        let fence = [(2.0, 2.0), (18.0, 2.0), (18.0, 18.0), (2.0, 18.0)];
+        magic_wand_mask_ex(&img, &mut wmask, 10, 10, 20.0, true, true, 0.0, true, Some(&fence));
+        assert_eq!(wmask.get_pixel(10, 10)[0], 255);
+        assert_eq!(wmask.get_pixel(30, 30)[0], 0);
+
+        // 5. Postprocess neural mask & guided GrabCut refinement
+        let mut scene = RgbaImage::from_pixel(64, 64, Rgba([240, 240, 245, 255]));
+        let mut neural_fg = GrayImage::from_pixel(32, 32, Luma([0]));
+        for y in 16..48 {
+            for x in 16..48 {
+                scene.put_pixel(x, y, Rgba([120, 45, 35, 255]));
+            }
+        }
+        for y in 8..24 {
+            for x in 8..24 {
+                neural_fg.put_pixel(x, y, Luma([255]));
+            }
+        }
+        let erase = postprocess_neural_mask(&scene, &neural_fg, 0.5);
+        assert!(erase.get_pixel(2, 2)[0] > 200);
+        assert!(erase.get_pixel(32, 32)[0] < 30);
+
+        let refined = refine_cutout_with_hints(&scene, &erase, 0.5);
+        assert!(refined.get_pixel(2, 2)[0] > 200);
+        assert!(refined.get_pixel(32, 32)[0] < 30);
+
+        // 6. Configurable PopOutRegion variants
+        let comp = crate::model::TokenComposition::default();
+        let (_, pop_all) =
+            compute_auto_popout_mask_with_region(&scene, Some(&erase), &comp, PopOutRegion::AllOutside);
+        let (_, pop_sides) =
+            compute_auto_popout_mask_with_region(&scene, Some(&erase), &comp, PopOutRegion::TopAndSides);
+        assert_eq!(pop_all.dimensions(), (64, 64));
+        assert_eq!(pop_sides.dimensions(), (64, 64));
     }
 }

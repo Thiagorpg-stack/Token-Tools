@@ -329,5 +329,210 @@ fn test_printable_token_sheet_and_paper_standees_pdf() {
     let reloaded_s = PdfDocumentHandle::open(&standees_pdf).expect("reopen exported standees pdf");
     assert_eq!(reloaded_s.page_count(), 1);
 
+    // 3. A3 sheet with auto-numbered copies (1..10)
+    let items_a3 = vec![PrintSheetItem {
+        name: "Goblin".to_string(),
+        image: items_standees[0].image.clone(),
+        copies: 10,
+        size_mm: Some(50.8),
+    }];
+    let cfg_a3 = PrintSheetConfig {
+        mode: PrintLayoutMode::FlatTokens,
+        paper: PaperSize::A3,
+        number_copies: true,
+        ..PrintSheetConfig::default()
+    };
+    let a3_plan = compute_print_layout(&items_a3, &cfg_a3);
+    assert_eq!(a3_plan.page_count, 1, "10 x 2-inch tokens should fit on 1 A3 page");
+    assert_eq!(a3_plan.slots[0].copy_index, 1);
+    assert_eq!(a3_plan.slots[9].copy_index, 10);
+    let a3_pdf = tmp_dir.join("a3_numbered.pdf");
+    let (apages, aslots) =
+        export_printable_pdf(&items_a3, &cfg_a3, &a3_pdf).expect("export A3 numbered pdf");
+    assert_eq!(apages, 1);
+    assert_eq!(aslots, 10);
+    let reloaded_a3 = PdfDocumentHandle::open(&a3_pdf).expect("reopen A3 pdf");
+    assert_eq!(reloaded_a3.page_count(), 1);
+
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_pdf_decompression_bombs_and_inherited_resources() {
+    use image::{Rgba, RgbaImage};
+    use tokentool_pdf::{
+        compute_print_layout, export_printable_pdf_bytes, PaperSize, PrintSheetConfig,
+        PrintSheetItem,
+    };
+
+    // 1. Nested FlateDecode+FlateDecode bomb (small compressed payload expanding far past cap)
+    let mut bomb_doc = Document::with_version("1.5");
+    let pages_id = bomb_doc.new_object_id();
+    let zeroes = vec![0u8; 2 * 1024 * 1024];
+    let inner = zlib_compress(&zeroes);
+    let double_flate = zlib_compress(&inner);
+    let bomb_id = bomb_doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 1024,
+            "Height" => 512,
+            "ColorSpace" => "DeviceRGB",
+            "BitsPerComponent" => 8,
+            "Filter" => vec![Object::Name(b"FlateDecode".to_vec()), Object::Name(b"FlateDecode".to_vec())],
+        },
+        double_flate,
+    ));
+
+    // 2. RunLengthDecode bomb (127 -> repeat next byte 130 times; repeated many times)
+    let mut rle_data = Vec::new();
+    for _ in 0..5000 {
+        rle_data.push(129u8); // 257 - 129 = 128 repeats
+        rle_data.push(0xAAu8);
+    }
+    rle_data.push(128u8); // EOD
+    let rle_id = bomb_doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 2000,
+            "Height" => 2000,
+            "ColorSpace" => "DeviceGray",
+            "BitsPerComponent" => 8,
+            "Filter" => "RunLengthDecode",
+        },
+        rle_data,
+    ));
+
+    // 3. Invalid/malformed LZWDecode stream
+    let lzw_id = bomb_doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 1000,
+            "Height" => 1000,
+            "ColorSpace" => "DeviceGray",
+            "BitsPerComponent" => 8,
+            "Filter" => "LZWDecode",
+        },
+        vec![0x80u8; 256],
+    ));
+
+    // 4. Giant declared SMask JPEG mismatch
+    let tiny_jpg = make_jpeg_bytes(16, 16, [120, 60, 200]);
+    let giant_smask = bomb_doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 20000,
+            "Height" => 20000,
+            "ColorSpace" => "DeviceGray",
+            "BitsPerComponent" => 8,
+            "Filter" => "DCTDecode",
+        },
+        make_jpeg_bytes(16, 16, [255, 255, 255]),
+    ));
+    let smask_host = bomb_doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 16,
+            "Height" => 16,
+            "ColorSpace" => "DeviceRGB",
+            "BitsPerComponent" => 8,
+            "Filter" => "DCTDecode",
+            "SMask" => giant_smask,
+        },
+        tiny_jpg,
+    ));
+
+    // 5. Inherited /Resources from parent /Pages node (NOT on /Page!)
+    let inh_jpg_id = bomb_doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 40,
+            "Height" => 40,
+            "ColorSpace" => "DeviceRGB",
+            "BitsPerComponent" => 8,
+            "Filter" => "DCTDecode",
+        },
+        make_jpeg_bytes(40, 40, [40, 180, 240]),
+    ));
+    let page_id = bomb_doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+    });
+    bomb_doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+            "Resources" => dictionary! {
+                "XObject" => dictionary! {
+                    "BombFlate" => bomb_id,
+                    "BombRle" => rle_id,
+                    "BombLzw" => lzw_id,
+                    "GiantSmask" => smask_host,
+                    "InheritedOk" => inh_jpg_id,
+                }
+            },
+        }),
+    );
+    let cat_id = bomb_doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    bomb_doc.trailer.set("Root", cat_id);
+    let mut pdf_bytes = Vec::new();
+    bomb_doc.save_to(&mut pdf_bytes).expect("serialize bomb pdf");
+
+    let handle = PdfDocumentHandle::open_bytes("bombs.pdf", &pdf_bytes).expect("open bomb pdf");
+    let cancel = AtomicBool::new(false);
+    let imgs = handle
+        .extract_page_images(0, &cancel)
+        .expect("extract must survive bombs without panic/OOM");
+    assert!(
+        imgs.iter().any(|im| im.width == 40 && im.height == 40),
+        "must still extract valid image from inherited /Resources"
+    );
+
+    // 6. PrintSheetConfig::sanitize handles NaN/Inf/negative values
+    let mut cfg = PrintSheetConfig {
+        default_size_mm: f32::NAN,
+        bleed_mm: f32::INFINITY,
+        margin_mm: -10.0,
+        standee_height_ratio: f32::NEG_INFINITY,
+        standee_base_mm: f32::NAN,
+        ..PrintSheetConfig::default()
+    };
+    cfg.sanitize();
+    assert!(cfg.default_size_mm.is_finite() && cfg.default_size_mm > 0.0);
+    assert!(cfg.bleed_mm.is_finite() && cfg.bleed_mm >= 0.0);
+    assert!(cfg.margin_mm.is_finite() && cfg.margin_mm >= 0.0);
+    assert!(cfg.standee_height_ratio.is_finite() && cfg.standee_height_ratio > 0.0);
+    assert!(cfg.standee_base_mm.is_finite() && cfg.standee_base_mm > 0.0);
+
+    // 7. A3 4" non-square aspect token preserves valid layout & bytes
+    let wide = RgbaImage::from_pixel(240, 120, Rgba([180, 90, 40, 255]));
+    let a3_items = vec![PrintSheetItem {
+        name: "DragonWide".to_string(),
+        image: wide,
+        copies: 2,
+        size_mm: Some(101.6),
+    }];
+    let a3_cfg = PrintSheetConfig {
+        paper: PaperSize::A3,
+        default_size_mm: 101.6,
+        ..PrintSheetConfig::default()
+    };
+    let a3_plan = compute_print_layout(&a3_items, &a3_cfg);
+    assert_eq!(a3_plan.page_count, 1);
+    assert_eq!(a3_plan.slots.len(), 2);
+    let (pages, slots, out_bytes) =
+        export_printable_pdf_bytes(&a3_items, &a3_cfg).expect("export A3 4in non-square pdf");
+    assert_eq!((pages, slots), (1, 2));
+    assert!(out_bytes.starts_with(b"%PDF-"));
 }

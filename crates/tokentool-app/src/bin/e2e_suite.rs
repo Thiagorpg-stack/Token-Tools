@@ -25,9 +25,11 @@ use tokentool_core::{
     auto_corner_remove_bg, clean_file_name, compose_foundry_dynamic_subject,
     compose_token_for_export_with_masks, composite_animated_portrait_frames,
     compute_auto_popout_mask, decode_gif_frames, encode_animated_gif, encode_animated_webp,
-    export_swarm_variants, generate_procedural_overlay, load_overlay, load_style_preset,
-    magic_wand_mask, open_rgba_image, paint_mask_stroke, render_animation_frames, run_batch_export,
-    save_style_preset, smart_ai_remove_bg, smart_auto_frame, write_animated_token_file,
+    encode_animated_webp_with_quality, encode_image_bytes_with_options, encode_tokentool_psd_bytes,
+    export_swarm_variants, generate_procedural_overlay, load_overlay, load_overlay_from_bytes,
+    load_style_preset, magic_wand_mask, open_rgba_image, paint_mask_stroke,
+    render_animation_frames, run_batch_export, run_batch_export_zip_bytes, save_style_preset,
+    smart_ai_remove_bg, smart_auto_frame, write_animated_token_file,
     write_image_file_with_quality, write_rptok_file, write_tokentool_psd, AnimatedOutputFormat,
     AppPaths, BadgeCorner, BatchInputItem, BatchOutputTarget, FrameFillStyle, FrameShape,
     LayerTransform, LoadedOverlay, OutputImageFormat, OverlayTint, PortraitEffects, PortraitMasks,
@@ -35,8 +37,8 @@ use tokentool_core::{
     TokenAnimationSpec, TokenBadge, TokenComposition, FACTION_TINT_SWATCHES,
 };
 use tokentool_pdf::{
-    compute_print_layout, export_printable_pdf, PaperSize, PdfDocumentHandle, PrintLayoutMode,
-    PrintSheetConfig, PrintSheetItem,
+    compute_print_layout, export_printable_pdf, export_printable_pdf_bytes, CutGuideShape,
+    PaperSize, PdfDocumentHandle, PrintLayoutMode, PrintSheetConfig, PrintSheetItem,
 };
 use walkdir::WalkDir;
 
@@ -142,14 +144,29 @@ pub fn run_main() -> Result<(), Box<dyn std::error::Error>> {
     let paths = AppPaths::discover(overlays_dir.as_deref());
     let overlays_root = paths.overlays_dir.clone();
     let out_dir = out_dir.unwrap_or_else(|| PathBuf::from("e2e-output"));
-    let _ = fs::remove_dir_all(&out_dir);
     fs::create_dir_all(&out_dir)?;
+    // Selective cleanup of known E2E outputs only (never nuke unrelated user files).
+    if let Ok(rd) = fs::read_dir(&out_dir) {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let is_known_section = (0u8..=15).any(|n| name.starts_with(&format!("{n:02}_")));
+            if is_known_section || name == "index.html" {
+                let p = entry.path();
+                if p.is_dir() {
+                    let _ = fs::remove_dir_all(&p);
+                } else {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
+    }
 
+    let bin_name = format!("tokentool{}", std::env::consts::EXE_SUFFIX);
     let cli_exe = cli_exe.unwrap_or_else(|| {
         std::env::current_exe()
             .ok()
-            .and_then(|p| p.parent().map(|d| d.join("tokentool.exe")))
-            .unwrap_or_else(|| PathBuf::from("target/release/tokentool.exe"))
+            .and_then(|p| p.parent().map(|d| d.join(&bin_name)))
+            .unwrap_or_else(|| PathBuf::from("target/release").join(&bin_name))
     });
 
     let mut suite = SuiteRunner::new(out_dir.clone());
@@ -244,9 +261,11 @@ pub fn run_main() -> Result<(), Box<dyn std::error::Error>> {
 
     if portraits.is_empty() {
         let demo = tokentool_assets::default_demo_portrait();
+        let demo_path = out_dir.join("00_demo_hero.png");
+        let _ = demo.save(&demo_path);
         portraits.push(LoadedPortrait {
             name: "DemoHero".to_string(),
-            path: out_dir.join("demo_hero.png"),
+            path: demo_path,
             image: demo,
         });
     }
@@ -333,17 +352,19 @@ pub fn run_main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let sec = "01_All_Formats";
         let dir = suite.section_dir(sec);
-        let mut comp = TokenComposition::default();
-        comp.overlay_width = 256;
-        comp.overlay_height = 256;
-        comp.portrait_transform = smart_auto_frame(
-            &hero_primary.image,
-            None,
-            256,
-            256,
-            SmartFrameFocus::PortraitHead,
-        )
-        .transform;
+        let comp = TokenComposition {
+            overlay_width: 256,
+            overlay_height: 256,
+            portrait_transform: smart_auto_frame(
+                &hero_primary.image,
+                None,
+                256,
+                256,
+                SmartFrameFocus::PortraitHead,
+            )
+            .transform,
+            ..TokenComposition::default()
+        };
         let token = compose_token_for_export_with_masks(
             &comp,
             Some(&gear_overlay),
@@ -442,21 +463,21 @@ pub fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             let port = pick_portrait(idx);
             match load_overlay(ov_path) {
                 Ok(ov) => {
-                    let mut comp = TokenComposition::default();
-                    comp.overlay_width = 256;
-                    comp.overlay_height = 256;
-                    // Classic "Base, ..." TokenTool overlays are opaque disc bases meant for Send-to-Back!
-                    if ov.name.to_ascii_lowercase().starts_with("base,") {
-                        comp.overlay_use_as_base = true;
-                    }
-                    comp.portrait_transform = smart_auto_frame(
-                        &port.image,
-                        None,
-                        256,
-                        256,
-                        SmartFrameFocus::PortraitHead,
-                    )
-                    .transform;
+                    let comp = TokenComposition {
+                        overlay_width: 256,
+                        overlay_height: 256,
+                        // Classic "Base, ..." TokenTool overlays are opaque disc bases meant for Send-to-Back!
+                        overlay_use_as_base: ov.name.to_ascii_lowercase().starts_with("base,"),
+                        portrait_transform: smart_auto_frame(
+                            &port.image,
+                            None,
+                            256,
+                            256,
+                            SmartFrameFocus::PortraitHead,
+                        )
+                        .transform,
+                        ..TokenComposition::default()
+                    };
                     let tok = compose_token_for_export_with_masks(
                         &comp,
                         Some(&ov),
@@ -491,13 +512,15 @@ pub fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             ("With_Scene_Background_And_Color", false, true, true, true),
         ];
         for (mname, base, clip, autocrop, use_bg) in modes {
-            let mut comp = TokenComposition::default();
-            comp.overlay_width = 256;
-            comp.overlay_height = 256;
-            comp.overlay_use_as_base = base;
-            comp.clip_portrait = clip;
-            comp.auto_crop_export = autocrop;
-            comp.background_color = [32, 14, 48, 255];
+            let mut comp = TokenComposition {
+                overlay_width: 256,
+                overlay_height: 256,
+                overlay_use_as_base: base,
+                clip_portrait: clip,
+                auto_crop_export: autocrop,
+                background_color: [32, 14, 48, 255],
+                ..TokenComposition::default()
+            };
             let masks = if use_bg {
                 let (em, _) = smart_ai_remove_bg(&hero_knight.image, None, 0.50);
                 PortraitMasks {
@@ -553,20 +576,25 @@ pub fn run_main() -> Result<(), Box<dyn std::error::Error>> {
         let dir = suite.section_dir(sec);
         for (idx, &(swatch_name, rgba)) in FACTION_TINT_SWATCHES.iter().enumerate() {
             let port = pick_portrait(idx + 2);
-            let mut comp = TokenComposition::default();
-            comp.overlay_width = 256;
-            comp.overlay_height = 256;
-            comp.overlay_tint.tint_color = rgba;
-            comp.overlay_tint.inner_shadow_opacity = 0.55;
-            comp.overlay_tint.inner_shadow_blur = 8.0;
-            comp.portrait_transform = smart_auto_frame(
-                &port.image,
-                None,
-                256,
-                256,
-                SmartFrameFocus::PortraitHead,
-            )
-            .transform;
+            let comp = TokenComposition {
+                overlay_width: 256,
+                overlay_height: 256,
+                overlay_tint: OverlayTint {
+                    tint_color: rgba,
+                    inner_shadow_opacity: 0.55,
+                    inner_shadow_blur: 8.0,
+                    ..OverlayTint::default()
+                },
+                portrait_transform: smart_auto_frame(
+                    &port.image,
+                    None,
+                    256,
+                    256,
+                    SmartFrameFocus::PortraitHead,
+                )
+                .transform,
+                ..TokenComposition::default()
+            };
             let tok = compose_token_for_export_with_masks(
                 &comp,
                 Some(&gear_overlay),
@@ -594,25 +622,27 @@ pub fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             (60.0, 1.5, 0.65),
             (150.0, 1.6, 0.90),
         ] {
-            let mut comp = TokenComposition::default();
-            comp.overlay_width = 256;
-            comp.overlay_height = 256;
-            comp.overlay_tint = OverlayTint {
-                hue_shift_deg: hue,
-                saturation: sat,
-                brightness: 0.05,
-                tint_color: [220, 130, 50, 120],
-                inner_shadow_opacity: inner_op,
-                inner_shadow_blur: 10.0,
+            let comp = TokenComposition {
+                overlay_width: 256,
+                overlay_height: 256,
+                overlay_tint: OverlayTint {
+                    hue_shift_deg: hue,
+                    saturation: sat,
+                    brightness: 0.05,
+                    tint_color: [220, 130, 50, 120],
+                    inner_shadow_opacity: inner_op,
+                    inner_shadow_blur: 10.0,
+                },
+                portrait_transform: smart_auto_frame(
+                    &hero_fred.image,
+                    None,
+                    256,
+                    256,
+                    SmartFrameFocus::PortraitHead,
+                )
+                .transform,
+                ..TokenComposition::default()
             };
-            comp.portrait_transform = smart_auto_frame(
-                &hero_fred.image,
-                None,
-                256,
-                256,
-                SmartFrameFocus::PortraitHead,
-            )
-            .transform;
             let tok = compose_token_for_export_with_masks(
                 &comp,
                 Some(&gear_overlay),
@@ -736,10 +766,6 @@ pub fn run_main() -> Result<(), Box<dyn std::error::Error>> {
         ];
 
         for (cname, fx, tf_delta) in fx_cases {
-            let mut comp = TokenComposition::default();
-            comp.overlay_width = 256;
-            comp.overlay_height = 256;
-            comp.portrait_effects = fx;
             let mut tf = smart_auto_frame(
                 &hero_viktor.image,
                 None,
@@ -751,7 +777,13 @@ pub fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             tf.flip_x = tf_delta.flip_x;
             tf.flip_y = tf_delta.flip_y;
             tf.rotation_deg = tf_delta.rotation_deg;
-            comp.portrait_transform = tf;
+            let comp = TokenComposition {
+                overlay_width: 256,
+                overlay_height: 256,
+                portrait_effects: fx,
+                portrait_transform: tf,
+                ..TokenComposition::default()
+            };
 
             let tok = compose_token_for_export_with_masks(
                 &comp,
@@ -787,10 +819,12 @@ pub fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 ("Full", SmartFrameFocus::FullSubject),
             ] {
                 let res = smart_auto_frame(&port.image, None, 256, 256, focus);
-                let mut comp = TokenComposition::default();
-                comp.overlay_width = 256;
-                comp.overlay_height = 256;
-                comp.portrait_transform = res.transform;
+                let comp = TokenComposition {
+                    overlay_width: 256,
+                    overlay_height: 256,
+                    portrait_transform: res.transform,
+                    ..TokenComposition::default()
+                };
                 let tok = compose_token_for_export_with_masks(
                     &comp,
                     Some(&gear_overlay),
@@ -848,17 +882,19 @@ pub fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                     erase_mask: Some(mask),
                     popout_mask: None,
                 };
-                let mut comp = TokenComposition::default();
-                comp.overlay_width = 256;
-                comp.overlay_height = 256;
-                comp.portrait_transform = smart_auto_frame(
-                    &port.image,
-                    masks.erase_mask.as_ref(),
-                    256,
-                    256,
-                    SmartFrameFocus::PortraitHead,
-                )
-                .transform;
+                let comp = TokenComposition {
+                    overlay_width: 256,
+                    overlay_height: 256,
+                    portrait_transform: smart_auto_frame(
+                        &port.image,
+                        masks.erase_mask.as_ref(),
+                        256,
+                        256,
+                        SmartFrameFocus::PortraitHead,
+                    )
+                    .transform,
+                    ..TokenComposition::default()
+                };
                 let cutout_only = compose_foundry_dynamic_subject(&comp, &port.image, Some(&masks), 256, 0.86);
                 let out = dir.join(format!("bg_{pname}_{method}.png"));
                 let ok = write_image_file_with_quality(&cutout_only, OutputImageFormat::Png, 95, &out).is_ok();
@@ -904,14 +940,23 @@ pub fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 SmartFrameFocus::PortraitHead,
             );
 
-            let mut comp = TokenComposition::default();
-            comp.overlay_width = 256;
-            comp.overlay_height = 256;
-            comp.portrait_transform = frame_res.transform;
-            comp.portrait_transform.scale *= zoom_boost;
-            comp.portrait_transform.translate_y -= lift_px;
-            comp.overlay_tint.inner_shadow_opacity = 0.45;
-            comp.portrait_effects.outer_shadow_opacity = 0.48;
+            let mut tf = frame_res.transform;
+            tf.scale *= zoom_boost;
+            tf.translate_y -= lift_px;
+            let comp = TokenComposition {
+                overlay_width: 256,
+                overlay_height: 256,
+                portrait_transform: tf,
+                overlay_tint: OverlayTint {
+                    inner_shadow_opacity: 0.45,
+                    ..OverlayTint::default()
+                },
+                portrait_effects: PortraitEffects {
+                    outer_shadow_opacity: 0.48,
+                    ..PortraitEffects::default()
+                },
+                ..TokenComposition::default()
+            };
 
             let (extra_erase, pop_mask) =
                 compute_auto_popout_mask(&port.image, Some(&erase_mask), &comp);
@@ -956,26 +1001,28 @@ pub fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             (BadgeCorner::BottomCenter, "BottomCenter", "BOSS", [200, 140, 24, 245]),
         ];
         for (corner, cname, text, bg) in corners {
-            let mut comp = TokenComposition::default();
-            comp.overlay_width = 256;
-            comp.overlay_height = 256;
-            comp.badge = TokenBadge {
-                enabled: true,
-                text: text.to_string(),
-                corner,
-                bg_color: bg,
-                text_color: [255, 255, 255, 255],
-                outline_color: [248, 224, 130, 255],
-                size_ratio: 0.27,
+            let comp = TokenComposition {
+                overlay_width: 256,
+                overlay_height: 256,
+                badge: TokenBadge {
+                    enabled: true,
+                    text: text.to_string(),
+                    corner,
+                    bg_color: bg,
+                    text_color: [255, 255, 255, 255],
+                    outline_color: [248, 224, 130, 255],
+                    size_ratio: 0.27,
+                },
+                portrait_transform: smart_auto_frame(
+                    &hero_golem.image,
+                    None,
+                    256,
+                    256,
+                    SmartFrameFocus::PortraitHead,
+                )
+                .transform,
+                ..TokenComposition::default()
             };
-            comp.portrait_transform = smart_auto_frame(
-                &hero_golem.image,
-                None,
-                256,
-                256,
-                SmartFrameFocus::PortraitHead,
-            )
-            .transform;
             let tok = compose_token_for_export_with_masks(
                 &comp,
                 Some(&gear_overlay),
@@ -991,19 +1038,27 @@ pub fn run_main() -> Result<(), Box<dyn std::error::Error>> {
 
         // Numeric Swarm 1..6 (Enxame de Escaravelhos!)
         let swarm_port = find_portrait("enxame", 10);
-        let mut comp = TokenComposition::default();
-        comp.overlay_width = 256;
-        comp.overlay_height = 256;
-        comp.badge.enabled = true;
-        comp.overlay_tint.inner_shadow_opacity = 0.45;
-        comp.portrait_transform = smart_auto_frame(
-            &swarm_port.image,
-            None,
-            256,
-            256,
-            SmartFrameFocus::PortraitHead,
-        )
-        .transform;
+        let comp = TokenComposition {
+            overlay_width: 256,
+            overlay_height: 256,
+            badge: TokenBadge {
+                enabled: true,
+                ..TokenBadge::default()
+            },
+            overlay_tint: OverlayTint {
+                inner_shadow_opacity: 0.45,
+                ..OverlayTint::default()
+            },
+            portrait_transform: smart_auto_frame(
+                &swarm_port.image,
+                None,
+                256,
+                256,
+                SmartFrameFocus::PortraitHead,
+            )
+            .transform,
+            ..TokenComposition::default()
+        };
 
         let swarm_num_dir = dir.join("swarm_numeric_1_6");
         let num_res = export_swarm_variants(
@@ -1089,17 +1144,19 @@ pub fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                     let exact = reloaded.overlay_rgba.as_raw() == generated.overlay_rgba.as_raw()
                         && reloaded.mask_alpha.as_raw() == generated.mask_alpha.as_raw();
                     let port = pick_portrait(idx + 4);
-                    let mut comp = TokenComposition::default();
-                    comp.overlay_width = 256;
-                    comp.overlay_height = 256;
-                    comp.portrait_transform = smart_auto_frame(
-                        &port.image,
-                        None,
-                        256,
-                        256,
-                        SmartFrameFocus::PortraitHead,
-                    )
-                    .transform;
+                    let comp = TokenComposition {
+                        overlay_width: 256,
+                        overlay_height: 256,
+                        portrait_transform: smart_auto_frame(
+                            &port.image,
+                            None,
+                            256,
+                            256,
+                            SmartFrameFocus::PortraitHead,
+                        )
+                        .transform,
+                        ..TokenComposition::default()
+                    };
                     let tok = compose_token_for_export_with_masks(
                         &comp,
                         Some(&reloaded),
@@ -1155,17 +1212,19 @@ pub fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let ov = generate_procedural_overlay(&spec);
                 let port = pick_portrait(si * 5 + fi);
-                let mut comp = TokenComposition::default();
-                comp.overlay_width = 192;
-                comp.overlay_height = 192;
-                comp.portrait_transform = smart_auto_frame(
-                    &port.image,
-                    None,
-                    192,
-                    192,
-                    SmartFrameFocus::PortraitHead,
-                )
-                .transform;
+                let comp = TokenComposition {
+                    overlay_width: 192,
+                    overlay_height: 192,
+                    portrait_transform: smart_auto_frame(
+                        &port.image,
+                        None,
+                        192,
+                        192,
+                        SmartFrameFocus::PortraitHead,
+                    )
+                    .transform,
+                    ..TokenComposition::default()
+                };
                 let tok = compose_token_for_export_with_masks(
                     &comp,
                     Some(&ov),
@@ -1208,17 +1267,19 @@ pub fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 erase_mask: Some(em),
                 popout_mask: None,
             };
-            let mut comp = TokenComposition::default();
-            comp.overlay_width = sz;
-            comp.overlay_height = sz;
-            comp.portrait_transform = smart_auto_frame(
-                &port.image,
-                masks.erase_mask.as_ref(),
-                sz,
-                sz,
-                SmartFrameFocus::PortraitHead,
-            )
-            .transform;
+            let comp = TokenComposition {
+                overlay_width: sz,
+                overlay_height: sz,
+                portrait_transform: smart_auto_frame(
+                    &port.image,
+                    masks.erase_mask.as_ref(),
+                    sz,
+                    sz,
+                    SmartFrameFocus::PortraitHead,
+                )
+                .transform,
+                ..TokenComposition::default()
+            };
             let ring = compose_foundry_dynamic_subject(&comp, &port.image, Some(&masks), sz, 0.80);
             let out = dir.join(format!("foundry_ring_{pname}.webp"));
             let ok = write_image_file_with_quality(&ring, OutputImageFormat::Webp, 95, &out).is_ok();
@@ -1235,13 +1296,21 @@ pub fn run_main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         // .ttstyle Style Preset round-trip
-        let mut comp = TokenComposition::default();
-        comp.overlay_width = 256;
-        comp.overlay_height = 256;
-        comp.overlay_tint.tint_color = [180, 40, 220, 175];
-        comp.overlay_tint.inner_shadow_opacity = 0.60;
-        comp.badge.enabled = true;
-        comp.badge.text = "B".to_string();
+        let comp = TokenComposition {
+            overlay_width: 256,
+            overlay_height: 256,
+            overlay_tint: OverlayTint {
+                tint_color: [180, 40, 220, 175],
+                inner_shadow_opacity: 0.60,
+                ..OverlayTint::default()
+            },
+            badge: TokenBadge {
+                enabled: true,
+                text: "B".to_string(),
+                ..TokenBadge::default()
+            },
+            ..TokenComposition::default()
+        };
         let save_opts = SaveOptions::default();
         let preset = StylePreset::from_current("Tormenta_Arcane_Boss".to_string(), &comp, &save_opts);
         let preset_path = dir.join("Tormenta_Arcane_Boss.ttstyle");
@@ -1289,10 +1358,15 @@ pub fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             })
             .collect();
 
-        let mut comp = TokenComposition::default();
-        comp.overlay_width = 256;
-        comp.overlay_height = 256;
-        comp.overlay_tint.inner_shadow_opacity = 0.45;
+        let comp = TokenComposition {
+            overlay_width: 256,
+            overlay_height: 256,
+            overlay_tint: OverlayTint {
+                inner_shadow_opacity: 0.45,
+                ..OverlayTint::default()
+            },
+            ..TokenComposition::default()
+        };
 
         // 1. Export ALL real portraits into a folder as WebP
         let folder_out = dir.join("all_portraits_webp");
@@ -1515,6 +1589,22 @@ pub fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             ..PrintSheetConfig::default()
         };
         run_pdf_sheet_case(&mut suite, sec, &dir, "07_Letter_Landscape_2in_Boss_Standees.pdf", &items_st_lg, &cfg_s7);
+
+        // Sheet 8: A3 RoundedSquare Cut Guides + Copy Numbering + 50mm Calibration Ruler + Labels
+        let cfg_s8 = PrintSheetConfig {
+            mode: PrintLayoutMode::FlatTokens,
+            paper: PaperSize::A3,
+            landscape: false,
+            default_size_mm: 32.0,
+            bleed_mm: 1.5,
+            draw_cut_guides: true,
+            cut_guide_shape: CutGuideShape::RoundedSquare,
+            number_copies: true,
+            print_labels: true,
+            calibration_ruler: true,
+            ..PrintSheetConfig::default()
+        };
+        run_pdf_sheet_case(&mut suite, sec, &dir, "08_A3_Rounded_Numbered_Ruler.pdf", &items_s1, &cfg_s8);
     }
 
     // =========================================================================
@@ -1537,18 +1627,23 @@ pub fn run_main() -> Result<(), Box<dyn std::error::Error>> {
         let mut first_gif_bytes: Option<Vec<u8>> = None;
 
         for (aname, effect, port, ov, color) in anim_cases {
-            let mut comp = TokenComposition::default();
-            comp.overlay_width = 160;
-            comp.overlay_height = 160;
-            comp.overlay_tint.inner_shadow_opacity = 0.45;
-            comp.portrait_transform = smart_auto_frame(
-                &port.image,
-                None,
-                160,
-                160,
-                SmartFrameFocus::PortraitHead,
-            )
-            .transform;
+            let comp = TokenComposition {
+                overlay_width: 160,
+                overlay_height: 160,
+                overlay_tint: OverlayTint {
+                    inner_shadow_opacity: 0.45,
+                    ..OverlayTint::default()
+                },
+                portrait_transform: smart_auto_frame(
+                    &port.image,
+                    None,
+                    160,
+                    160,
+                    SmartFrameFocus::PortraitHead,
+                )
+                .transform,
+                ..TokenComposition::default()
+            };
 
             let spec = TokenAnimationSpec {
                 effect,
@@ -1613,9 +1708,11 @@ pub fn run_main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(ref gbytes) = first_gif_bytes {
             let dec_in = decode_gif_frames(gbytes);
             let shield_ov = generate_procedural_overlay(&ProceduralFrameSpec::preset_emerald_shield());
-            let mut comp = TokenComposition::default();
-            comp.overlay_width = 160;
-            comp.overlay_height = 160;
+            let comp = TokenComposition {
+                overlay_width: 160,
+                overlay_height: 160,
+                ..TokenComposition::default()
+            };
             let res = dec_in.and_then(|in_frames| {
                 let out_frames = composite_animated_portrait_frames(&comp, Some(&shield_ov), None, &in_frames, None);
                 let out_path = dir.join("anim_gif_input_reframed_shield.webp");
@@ -1763,11 +1860,12 @@ pub fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                     &cli_zip.to_string_lossy(),
                 ],
             );
+            let expected_batch = portraits.len().min(6);
             let zcount = count_zip_entries(&cli_zip).unwrap_or(0);
             suite.record(
                 sec,
-                "CLI batch (6 real portraits -> .zip with --smart-frame --tint)",
-                r4.is_ok() && zcount == 6,
+                &format!("CLI batch ({expected_batch} portrait(s) -> .zip with --smart-frame --tint)"),
+                r4.is_ok() && zcount == expected_batch,
                 format!("entries={zcount}; {}", r4.unwrap_or_else(|e| e)),
                 Some(suite.rel(&cli_zip)),
                 false,
@@ -1882,6 +1980,266 @@ pub fn run_main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // =========================================================================
+    // SECTION 14: Security, Pixel-Diff Verification & Edge Cases
+    // =========================================================================
+    {
+        let sec = "14_Security_And_EdgeCases";
+        let _dir = suite.section_dir(sec);
+
+        // 14a. Pixel-diff assertions across compositor features (base vs tint, effects, badge, pop-out)
+        let base_comp = TokenComposition {
+            overlay_width: 160,
+            overlay_height: 160,
+            portrait_transform: LayerTransform::fit_to_frame(
+                hero_primary.image.width(),
+                hero_primary.image.height(),
+                160,
+                160,
+                true,
+            ),
+            ..TokenComposition::default()
+        };
+        let base_tok = compose_token_for_export_with_masks(
+            &base_comp,
+            Some(&gear_overlay),
+            None,
+            Some(&hero_primary.image),
+            None,
+            (160, 160),
+        );
+
+        let mut tint_comp = base_comp.clone();
+        tint_comp.overlay_tint.tint_color = [220, 35, 35, 200];
+        let tint_tok = compose_token_for_export_with_masks(
+            &tint_comp,
+            Some(&gear_overlay),
+            None,
+            Some(&hero_primary.image),
+            None,
+            (160, 160),
+        );
+        let d_tint = pixel_diff_count(&base_tok, &tint_tok);
+        suite.record(sec, "PixelDiff: Tint changes border pixels", d_tint > 200, format!("{d_tint} changed px"), None, false);
+
+        let mut fx_comp = base_comp.clone();
+        fx_comp.portrait_effects.grayscale = true;
+        let fx_tok = compose_token_for_export_with_masks(
+            &fx_comp,
+            Some(&gear_overlay),
+            None,
+            Some(&hero_primary.image),
+            None,
+            (160, 160),
+        );
+        let d_fx = pixel_diff_count(&base_tok, &fx_tok);
+        suite.record(sec, "PixelDiff: Grayscale changes portrait pixels", d_fx > 200, format!("{d_fx} changed px"), None, false);
+
+        let mut badge_comp = base_comp.clone();
+        badge_comp.badge.enabled = true;
+        badge_comp.badge.text = "7".to_string();
+        let badge_tok = compose_token_for_export_with_masks(
+            &badge_comp,
+            Some(&gear_overlay),
+            None,
+            Some(&hero_primary.image),
+            None,
+            (160, 160),
+        );
+        let d_badge = pixel_diff_count(&base_tok, &badge_tok);
+        suite.record(sec, "PixelDiff: Badge renders visibly", d_badge > 100, format!("{d_badge} changed px"), None, false);
+
+        let mut base_mode_comp = base_comp.clone();
+        base_mode_comp.overlay_use_as_base = true;
+        let base_mode_tok = compose_token_for_export_with_masks(
+            &base_mode_comp,
+            Some(&gear_overlay),
+            None,
+            Some(&hero_primary.image),
+            None,
+            (160, 160),
+        );
+        let d_mode = pixel_diff_count(&base_tok, &base_mode_tok);
+        suite.record(sec, "PixelDiff: Send-to-Back changes compositing", d_mode > 100, format!("{d_mode} changed px"), None, false);
+
+        // 14b. Filename sanitization against path traversal, BiDi & reserved names
+        let dirty = "../../CON\u{202E}evil?foo=1#bar.png";
+        let cleaned = clean_file_name(dirty);
+        let safe_ok = !cleaned.contains('/')
+            && !cleaned.contains('\\')
+            && !cleaned.contains('?')
+            && !cleaned.contains('\u{202E}')
+            && cleaned != ".."
+            && cleaned != "."
+            && std::path::Path::new(&cleaned).components().count() == 1;
+        suite.record(sec, "clean_file_name strips traversal & BiDi", safe_ok, format!("'{dirty}' -> '{cleaned}'"), None, false);
+
+        // 14c. ProceduralFrameSpec::sanitize handles NaN/Inf safely without panic
+        let mut nan_spec = ProceduralFrameSpec::preset_gold_bevel();
+        nan_spec.ring_thickness = f32::NAN;
+        nan_spec.gradient_angle_deg = f32::INFINITY;
+        nan_spec.size = 0;
+        nan_spec.sanitize();
+        let nan_ov = generate_procedural_overlay(&nan_spec);
+        suite.record(sec, "ProceduralFrameSpec NaN/Inf sanitized", nan_ov.overlay_rgba.width() >= 32, format!("{}x{}", nan_ov.overlay_rgba.width(), nan_ov.overlay_rgba.height()), None, false);
+
+        // 14d. PrintSheetConfig::sanitize handles NaN/Inf safely
+        let mut nan_cfg = PrintSheetConfig {
+            default_size_mm: f32::NAN,
+            bleed_mm: f32::INFINITY,
+            standee_height_ratio: -5.0,
+            ..PrintSheetConfig::default()
+        };
+        nan_cfg.sanitize();
+        let p_ok = nan_cfg.default_size_mm.is_finite() && nan_cfg.default_size_mm > 0.0 && nan_cfg.bleed_mm.is_finite();
+        suite.record(sec, "PrintSheetConfig NaN/Inf sanitized", p_ok, format!("size={} bleed={}", nan_cfg.default_size_mm, nan_cfg.bleed_mm), None, false);
+
+        // 14e. Corrupt overlay bytes rejected cleanly
+        let bad_res = load_overlay_from_bytes("evil", "psd", b"not a valid psd file");
+        suite.record(sec, "Corrupt PSD bytes rejected", bad_res.is_err(), format!("is_err={}", bad_res.is_err()), None, false);
+    }
+
+    // =========================================================================
+    // SECTION 15: Web Byte-Pipeline Verification (WASM code paths executed natively)
+    // =========================================================================
+    {
+        let sec = "15_Web_Byte_Pipelines";
+        let _dir = suite.section_dir(sec);
+
+        // 15a. PSD bytes round-trip (used by IndexedDB custom overlays)
+        let gen = generate_procedural_overlay(&ProceduralFrameSpec::preset_emerald_shield());
+        let psd_bytes = encode_tokentool_psd_bytes(&gen);
+        let reloaded = load_overlay_from_bytes("Emerald", "psd", &psd_bytes);
+        suite.record(
+            sec,
+            "encode_tokentool_psd_bytes -> load_overlay_from_bytes",
+            reloaded.as_ref().map(|r| r.overlay_rgba.dimensions() == gen.overlay_rgba.dimensions()).unwrap_or(false),
+            format!("{} bytes", psd_bytes.len()),
+            None,
+            false,
+        );
+
+        // 15b. Lossy WebP < Lossless WebP with alpha preserved
+        let tok_img = compose_token_for_export_with_masks(
+            &TokenComposition {
+                overlay_width: 192,
+                overlay_height: 192,
+                ..TokenComposition::default()
+            },
+            Some(&gen),
+            None,
+            Some(&hero_primary.image),
+            None,
+            (192, 192),
+        );
+        let webp_lossy = encode_image_bytes_with_options(&tok_img, OutputImageFormat::Webp, 75, [0, 0, 0]);
+        let webp_lossless = encode_image_bytes_with_options(&tok_img, OutputImageFormat::Webp, 100, [0, 0, 0]);
+        let size_ok = match (&webp_lossy, &webp_lossless) {
+            (Ok(l), Ok(ll)) => l.len() > 200 && l.len() < ll.len(),
+            _ => false,
+        };
+        suite.record(
+            sec,
+            "WebP zenwebp lossy (q75) < lossless (q100)",
+            size_ok,
+            format!(
+                "lossy={}B lossless={}B",
+                webp_lossy.as_ref().map(|b| b.len()).unwrap_or(0),
+                webp_lossless.as_ref().map(|b| b.len()).unwrap_or(0)
+            ),
+            None,
+            false,
+        );
+
+        // 15c. Animated WebP quality knob
+        let anim_spec = TokenAnimationSpec {
+            effect: TokenAnimationEffect::SpinOverlay,
+            frame_count: 6,
+            fps: 10,
+            ..TokenAnimationSpec::default()
+        };
+        let anim_frames = render_animation_frames(
+            &TokenComposition {
+                overlay_width: 96,
+                overlay_height: 96,
+                ..TokenComposition::default()
+            },
+            Some(&gen),
+            None,
+            Some(&hero_primary.image),
+            None,
+            &anim_spec,
+        );
+        let aw_lossy = encode_animated_webp_with_quality(&anim_frames, 75);
+        let aw_lossless = encode_animated_webp_with_quality(&anim_frames, 100);
+        let aw_ok = match (&aw_lossy, &aw_lossless) {
+            (Ok(l), Ok(ll)) => l.len() > 200 && l.len() < ll.len(),
+            _ => false,
+        };
+        suite.record(
+            sec,
+            "Animated WebP lossy (q75) < lossless (q100)",
+            aw_ok,
+            format!(
+                "lossy={}B lossless={}B",
+                aw_lossy.as_ref().map(|b| b.len()).unwrap_or(0),
+                aw_lossless.as_ref().map(|b| b.len()).unwrap_or(0)
+            ),
+            None,
+            false,
+        );
+
+        // 15d. Batch ZIP in-memory bytes
+        let b_items = vec![
+            BatchInputItem {
+                name: "HeroA".to_string(),
+                portrait: hero_primary.image.clone(),
+                transform: LayerTransform::fit_to_frame(hero_primary.image.width(), hero_primary.image.height(), 128, 128, true),
+                masks: None,
+            },
+            BatchInputItem {
+                name: "HeroB".to_string(),
+                portrait: hero_knight.image.clone(),
+                transform: LayerTransform::fit_to_frame(hero_knight.image.width(), hero_knight.image.height(), 128, 128, true),
+                masks: None,
+            },
+        ];
+        let bzip = run_batch_export_zip_bytes(
+            &b_items,
+            &TokenComposition { overlay_width: 128, overlay_height: 128, ..TokenComposition::default() },
+            Some(&gen),
+            None,
+            OutputImageFormat::Webp,
+        );
+        let bzip_ok = matches!(&bzip, Ok((2, bytes)) if bytes.len() > 500);
+        suite.record(
+            sec,
+            "run_batch_export_zip_bytes (2 items)",
+            bzip_ok,
+            format!("{} bytes", bzip.as_ref().map(|(_, b)| b.len()).unwrap_or(0)),
+            None,
+            false,
+        );
+
+        // 15e. Printable PDF in-memory bytes
+        let pdf_items = vec![PrintSheetItem {
+            name: "Hero".to_string(),
+            image: tok_img,
+            copies: 2,
+            size_mm: None,
+        }];
+        let pdf_bytes = export_printable_pdf_bytes(&pdf_items, &PrintSheetConfig::default());
+        let pdf_ok = matches!(&pdf_bytes, Ok((1, 2, bytes)) if bytes.starts_with(b"%PDF-"));
+        suite.record(
+            sec,
+            "export_printable_pdf_bytes",
+            pdf_ok,
+            format!("{} bytes", pdf_bytes.as_ref().map(|(_, _, b)| b.len()).unwrap_or(0)),
+            None,
+            false,
+        );
+    }
+
+    // =========================================================================
     // Write interactive HTML Visual Gallery + Summary
     // =========================================================================
     let total = suite.records.len();
@@ -1960,7 +2318,8 @@ fn verify_rptok_zip(path: &Path) -> Result<String, String> {
     let mut names = Vec::new();
     for i in 0..z.len() {
         let entry = z.by_index(i).map_err(|e| e.to_string())?;
-        names.push(entry.name().to_string());
+        let name = entry.name().map_err(|e| e.to_string())?.into_owned();
+        names.push(name);
     }
     let has_content = names.iter().any(|n| n == "content.xml");
     let has_props = names.iter().any(|n| n == "properties.xml");
@@ -1977,6 +2336,34 @@ fn count_zip_entries(path: &Path) -> Result<usize, String> {
     let f = fs::File::open(path).map_err(|e| e.to_string())?;
     let z = zip::ZipArchive::new(f).map_err(|e| e.to_string())?;
     Ok(z.len())
+}
+
+fn pixel_diff_count(a: &RgbaImage, b: &RgbaImage) -> usize {
+    if a.dimensions() != b.dimensions() {
+        return a.width().max(b.width()) as usize * a.height().max(b.height()) as usize;
+    }
+    a.pixels()
+        .zip(b.pixels())
+        .filter(|(pa, pb)| {
+            (pa[0] as i16 - pb[0] as i16).abs() > 2
+                || (pa[1] as i16 - pb[1] as i16).abs() > 2
+                || (pa[2] as i16 - pb[2] as i16).abs() > 2
+                || (pa[3] as i16 - pb[3] as i16).abs() > 2
+        })
+        .count()
+}
+
+fn url_encode_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for b in path.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }
 
 fn html_escape(s: &str) -> String {
@@ -2065,12 +2452,13 @@ fn write_html_gallery(out_dir: &Path, records: &[TestRecord], elapsed_s: f64) ->
             html.push_str("<div class=\"grid\">");
             for r in img_recs {
                 let rel = r.rel_file.as_deref().unwrap_or("");
+                let rel_url = html_escape(&url_encode_path(rel));
                 let cls = if r.passed { "card" } else { "card fail" };
                 let bcls = if r.passed { "badge ok" } else { "badge fail" };
                 let blbl = if r.passed { "PASS" } else { "FAIL" };
                 html.push_str(&format!(
                     "<div class=\"{cls}\">\
-                     <div class=\"thumb-wrap\"><a href=\"{rel}\" target=\"_blank\"><img src=\"{rel}\" loading=\"lazy\" alt=\"{}\"></a></div>\
+                     <div class=\"thumb-wrap\"><a href=\"{rel_url}\" target=\"_blank\"><img src=\"{rel_url}\" loading=\"lazy\" alt=\"{}\"></a></div>\
                      <span class=\"{bcls}\">{blbl}</span>\
                      <div class=\"name\">{}</div>\
                      <div class=\"meta\">{}</div>\
@@ -2089,7 +2477,13 @@ fn write_html_gallery(out_dir: &Path, records: &[TestRecord], elapsed_s: f64) ->
                 let bcls = if r.passed { "badge ok" } else { "badge fail" };
                 let blbl = if r.passed { "PASS" } else { "FAIL" };
                 let link = match &r.rel_file {
-                    Some(rel) => format!("<a class=\"file-link\" href=\"{rel}\" target=\"_blank\">{rel}</a>"),
+                    Some(rel) => {
+                        let rel_url = html_escape(&url_encode_path(rel));
+                        format!(
+                            "<a class=\"file-link\" href=\"{rel_url}\" target=\"_blank\">{}</a>",
+                            html_escape(rel)
+                        )
+                    }
                     None => "—".to_string(),
                 };
                 html.push_str(&format!(

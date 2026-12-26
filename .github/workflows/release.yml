@@ -39,15 +39,17 @@ jobs:
           $archive = "trunk-x86_64-pc-windows-msvc.zip"
           $baseUrl = "https://github.com/trunk-rs/trunk/releases/download/v$ver"
           $tmpZip  = Join-Path $env:RUNNER_TEMP $archive
-          $tmpSha  = Join-Path $env:RUNNER_TEMP "$archive.sha256"
+          $expected = "6ad38793f25fc47ca1c7c9722a944b0708a9faaa2207b1e51dc37d31476545ac"
           Invoke-WebRequest -Uri "$baseUrl/$archive" -OutFile $tmpZip
-          Invoke-WebRequest -Uri "$baseUrl/$archive.sha256" -OutFile $tmpSha
-          $expected = ((Get-Content $tmpSha -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
           $actual   = (Get-FileHash -LiteralPath $tmpZip -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($actual -ne $expected) { throw "Trunk SHA-256 mismatch: expected $expected, got $actual" }
           New-Item -ItemType Directory -Force -Path ".tools" | Out-Null
           Expand-Archive -Path $tmpZip -DestinationPath ".tools" -Force
           & ".tools\trunk.exe" --version
+
+      - name: Run workspace clippy
+        shell: pwsh
+        run: .\build.ps1 clippy --workspace --all-targets
 
       - name: Run workspace unit & integration tests
         shell: pwsh

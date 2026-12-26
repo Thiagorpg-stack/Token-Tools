@@ -1,13 +1,16 @@
 use crate::model::OutputImageFormat;
+use crate::overlay::atomic_write_bytes;
+use image::codecs::gif::GifEncoder;
 use image::codecs::jpeg::JpegEncoder;
-use image::{DynamicImage, ImageFormat, Rgb, RgbImage, RgbaImage};
+use image::codecs::png::PngEncoder;
+use image::codecs::tiff::TiffEncoder;
+use image::{ExtendedColorType, Frame, ImageEncoder, Rgb, RgbImage, RgbaImage};
 use md5::{Digest, Md5};
-use std::fs::{self, File};
 use std::io::{Cursor, Write};
 use std::path::Path;
 use thiserror::Error;
 use zip::write::SimpleFileOptions;
-use zip::ZipWriter;
+use zip::{CompressionMethod, ZipWriter};
 
 #[derive(Debug, Error)]
 pub enum EncodeError {
@@ -17,6 +20,8 @@ pub enum EncodeError {
     Io(#[from] std::io::Error),
     #[error("ZIP error: {0}")]
     Zip(#[from] zip::result::ZipError),
+    #[error("WebP encode error: {0}")]
+    Webp(String),
 }
 
 /// Flatten RGBA onto opaque RGB (matches Java `writeTokenImage` `TYPE_INT_RGB` fallback for JPEG).
@@ -46,7 +51,7 @@ pub fn encode_image_bytes(
     img: &RgbaImage,
     format: OutputImageFormat,
 ) -> Result<Vec<u8>, EncodeError> {
-    encode_image_bytes_with_quality(img, format, 90)
+    encode_image_bytes_with_options(img, format, 90, [255, 255, 255])
 }
 
 pub fn encode_image_bytes_with_quality(
@@ -54,24 +59,72 @@ pub fn encode_image_bytes_with_quality(
     format: OutputImageFormat,
     quality: u8,
 ) -> Result<Vec<u8>, EncodeError> {
+    encode_image_bytes_with_options(img, format, quality, [255, 255, 255])
+}
+
+/// Encode an RGBA token with explicit quality and JPG matte background color.
+/// For `OutputImageFormat::Webp`, `quality == 100` uses lossless VP8L and `quality < 100`
+/// uses true lossy VP8 + alpha via pure-Rust `zenwebp`.
+pub fn encode_image_bytes_with_options(
+    img: &RgbaImage,
+    format: OutputImageFormat,
+    quality: u8,
+    jpg_matte_rgb: [u8; 3],
+) -> Result<Vec<u8>, EncodeError> {
     let mut cursor = Cursor::new(Vec::with_capacity(16 * 1024));
     match format {
         OutputImageFormat::Webp => {
-            DynamicImage::ImageRgba8(img.clone()).write_to(&mut cursor, ImageFormat::WebP)?;
+            let webp_bytes = if quality >= 100 {
+                let cfg = zenwebp::LosslessConfig::new();
+                zenwebp::EncodeRequest::lossless(
+                    &cfg,
+                    img.as_raw(),
+                    zenwebp::PixelLayout::Rgba8,
+                    img.width(),
+                    img.height(),
+                )
+                .encode()
+                .map_err(|e| EncodeError::Webp(e.to_string()))?
+            } else {
+                let cfg = zenwebp::LossyConfig::new()
+                    .with_quality(quality.clamp(10, 99) as f32)
+                    .with_method(4);
+                zenwebp::EncodeRequest::lossy(
+                    &cfg,
+                    img.as_raw(),
+                    zenwebp::PixelLayout::Rgba8,
+                    img.width(),
+                    img.height(),
+                )
+                .encode()
+                .map_err(|e| EncodeError::Webp(e.to_string()))?
+            };
+            return Ok(webp_bytes);
         }
         OutputImageFormat::Png => {
-            DynamicImage::ImageRgba8(img.clone()).write_to(&mut cursor, ImageFormat::Png)?;
+            PngEncoder::new(&mut cursor).write_image(
+                img.as_raw(),
+                img.width(),
+                img.height(),
+                ExtendedColorType::Rgba8,
+            )?;
         }
         OutputImageFormat::Jpg => {
-            let rgb = flatten_rgba_to_rgb(img, [0, 0, 0]);
+            let rgb = flatten_rgba_to_rgb(img, jpg_matte_rgb);
             let mut enc = JpegEncoder::new_with_quality(&mut cursor, quality.clamp(10, 100));
             enc.encode_image(&rgb)?;
         }
         OutputImageFormat::Gif => {
-            DynamicImage::ImageRgba8(img.clone()).write_to(&mut cursor, ImageFormat::Gif)?;
+            let mut enc = GifEncoder::new(&mut cursor);
+            enc.encode_frame(Frame::new(img.clone()))?;
         }
         OutputImageFormat::Tif => {
-            DynamicImage::ImageRgba8(img.clone()).write_to(&mut cursor, ImageFormat::Tiff)?;
+            TiffEncoder::new(&mut cursor).write_image(
+                img.as_raw(),
+                img.width(),
+                img.height(),
+                ExtendedColorType::Rgba8,
+            )?;
         }
     }
     Ok(cursor.into_inner())
@@ -82,7 +135,7 @@ pub fn write_image_file(
     format: OutputImageFormat,
     path: &Path,
 ) -> Result<(), EncodeError> {
-    write_image_file_with_quality(img, format, 90, path)
+    write_image_file_with_options(img, format, 90, [255, 255, 255], path)
 }
 
 pub fn write_image_file_with_quality(
@@ -91,13 +144,18 @@ pub fn write_image_file_with_quality(
     quality: u8,
     path: &Path,
 ) -> Result<(), EncodeError> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    let bytes = encode_image_bytes_with_quality(img, format, quality)?;
-    fs::write(path, bytes)?;
+    write_image_file_with_options(img, format, quality, [255, 255, 255], path)
+}
+
+pub fn write_image_file_with_options(
+    img: &RgbaImage,
+    format: OutputImageFormat,
+    quality: u8,
+    jpg_matte_rgb: [u8; 3],
+    path: &Path,
+) -> Result<(), EncodeError> {
+    let bytes = encode_image_bytes_with_options(img, format, quality, jpg_matte_rgb)?;
+    atomic_write_bytes(path, &bytes)?;
     Ok(())
 }
 
@@ -124,12 +182,12 @@ pub fn encode_rptok_bytes(
     let mut cursor = Cursor::new(Vec::with_capacity(token_png.len() + 4096));
     {
         let mut zip = ZipWriter::new(&mut cursor);
-        let opts =
-            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
 
-        zip.start_file(format!("assets/{token_md5}.png"), opts)?;
+        zip.start_file(format!("assets/{token_md5}.png"), stored)?;
         zip.write_all(&token_png)?;
-        zip.start_file(format!("assets/{token_md5}"), opts)?;
+        zip.start_file(format!("assets/{token_md5}"), deflated)?;
         zip.write_all(
             format!(
                 "<net.rptools.maptool.model.Asset>\n  <id><id>{token_md5}</id></id>\n  <name>{}</name>\n  <extension>png</extension>\n</net.rptools.maptool.model.Asset>\n",
@@ -141,9 +199,9 @@ pub fn encode_rptok_bytes(
         let mut portrait_xml = String::new();
         if let Some((ref pmd5, ref pbytes)) = portrait_entry {
             if pmd5 != &token_md5 {
-                zip.start_file(format!("assets/{pmd5}.png"), opts)?;
+                zip.start_file(format!("assets/{pmd5}.png"), stored)?;
                 zip.write_all(pbytes)?;
-                zip.start_file(format!("assets/{pmd5}"), opts)?;
+                zip.start_file(format!("assets/{pmd5}"), deflated)?;
                 zip.write_all(
                     format!(
                         "<net.rptools.maptool.model.Asset>\n  <id><id>{pmd5}</id></id>\n  <name>{} Portrait</name>\n  <extension>png</extension>\n</net.rptools.maptool.model.Asset>\n",
@@ -155,10 +213,10 @@ pub fn encode_rptok_bytes(
             portrait_xml = format!("  <portraitImage><id>{pmd5}</id></portraitImage>\n");
         }
 
-        zip.start_file("thumbnail", opts)?;
+        zip.start_file("thumbnail", stored)?;
         zip.write_all(&thumb_png)?;
 
-        zip.start_file("properties.xml", opts)?;
+        zip.start_file("properties.xml", deflated)?;
         zip.write_all(
             b"<map>\n  <entry><string>version</string><string>1.14.0</string></entry>\n</map>\n",
         )?;
@@ -169,7 +227,7 @@ pub fn encode_rptok_bytes(
             token_img.width(),
             token_img.height()
         );
-        zip.start_file("content.xml", opts)?;
+        zip.start_file("content.xml", deflated)?;
         zip.write_all(content_xml.as_bytes())?;
 
         zip.finish()?;
@@ -185,20 +243,33 @@ pub fn write_rptok_file(
     path: &Path,
 ) -> Result<(), EncodeError> {
     let bytes = encode_rptok_bytes(token_name, token_img, portrait_img)?;
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    let mut file = File::create(path)?;
-    file.write_all(&bytes)?;
+    atomic_write_bytes(path, &bytes)?;
     Ok(())
 }
 
+/// Escape XML 1.0 text and strip characters forbidden by XML 1.0 (`0x00..=0x08`, `0x0B`, `0x0C`,
+/// `0x0E..=0x1F`, `0xFFFE`, `0xFFFF`).
 fn escape_xml(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        let code = c as u32;
+        if (code <= 0x08)
+            || code == 0x0B
+            || code == 0x0C
+            || (0x0E..=0x1F).contains(&code)
+            || code == 0xFFFE
+            || code == 0xFFFF
+        {
+            continue;
+        }
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(c),
+        }
+    }
+    out
 }

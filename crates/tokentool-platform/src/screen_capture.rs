@@ -17,6 +17,9 @@ pub struct CaptureRect {
     pub height: u32,
 }
 
+const MAX_CAPTURE_DIM: u32 = 16_384;
+const MAX_CAPTURE_PIXELS: u64 = 64_000_000;
+
 /// Capture desktop pixels at physical screen coordinates `(x, y, width, height)`.
 /// Supports multi-monitor negative coordinates and HiDPI displays cleanly.
 pub fn capture_screen_rect(
@@ -27,6 +30,14 @@ pub fn capture_screen_rect(
 ) -> Result<RgbaImage, ScreenCaptureError> {
     if width == 0 || height == 0 {
         return Err(ScreenCaptureError::Failed("empty capture rectangle".into()));
+    }
+    if width > MAX_CAPTURE_DIM
+        || height > MAX_CAPTURE_DIM
+        || (width as u64).saturating_mul(height as u64) > MAX_CAPTURE_PIXELS
+    {
+        return Err(ScreenCaptureError::Failed(format!(
+            "capture rectangle {width}x{height} exceeds safety limits"
+        )));
     }
     #[cfg(windows)]
     {
@@ -45,13 +56,21 @@ pub fn capture_screen_rect(
 pub fn open_native_region_selector(
     initial: CaptureRect,
 ) -> Result<Option<(RgbaImage, CaptureRect)>, ScreenCaptureError> {
+    open_native_region_selector_localized(initial, "Capture (Enter) | Esc")
+}
+
+/// Localized variant of [`open_native_region_selector`] allowing EN/PT-BR button text.
+pub fn open_native_region_selector_localized(
+    initial: CaptureRect,
+    button_label: &str,
+) -> Result<Option<(RgbaImage, CaptureRect)>, ScreenCaptureError> {
     #[cfg(windows)]
     {
-        win_open_region_selector(initial)
+        win_open_region_selector(initial, button_label)
     }
     #[cfg(not(windows))]
     {
-        let _ = initial;
+        let _ = (initial, button_label);
         Err(ScreenCaptureError::UnsupportedOs)
     }
 }
@@ -67,36 +86,102 @@ fn win_capture_rect(
     use windows::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
         GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT,
-        DIB_RGB_COLORS, SRCCOPY,
+        DIB_RGB_COLORS, GDI_ERROR, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
     };
+
+    struct ScreenDcGuard(HDC);
+    impl Drop for ScreenDcGuard {
+        fn drop(&mut self) {
+            unsafe {
+                ReleaseDC(HWND::default(), self.0);
+            }
+        }
+    }
+    struct MemDcGuard(HDC);
+    impl Drop for MemDcGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = DeleteDC(self.0);
+            }
+        }
+    }
+    struct BitmapGuard(HBITMAP);
+    impl Drop for BitmapGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = DeleteObject(self.0);
+            }
+        }
+    }
+    struct SelectGuard {
+        dc: HDC,
+        old: HGDIOBJ,
+        active: bool,
+    }
+    impl SelectGuard {
+        fn deselect(&mut self) {
+            if self.active {
+                unsafe {
+                    SelectObject(self.dc, self.old);
+                }
+                self.active = false;
+            }
+        }
+    }
+    impl Drop for SelectGuard {
+        fn drop(&mut self) {
+            self.deselect();
+        }
+    }
+
+    let wi = i32::try_from(width)
+        .map_err(|_| ScreenCaptureError::Failed("width overflow".into()))?;
+    let hi = i32::try_from(height)
+        .map_err(|_| ScreenCaptureError::Failed("height overflow".into()))?;
+    let buf_len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| ScreenCaptureError::Failed("capture buffer size overflow".into()))?;
 
     unsafe {
         let screen_dc = GetDC(HWND::default());
         if screen_dc.is_invalid() {
             return Err(ScreenCaptureError::Failed("GetDC returned null".into()));
         }
+        let _screen_guard = ScreenDcGuard(screen_dc);
+
         let mem_dc = CreateCompatibleDC(screen_dc);
         if mem_dc.is_invalid() {
-            ReleaseDC(HWND::default(), screen_dc);
             return Err(ScreenCaptureError::Failed(
                 "CreateCompatibleDC failed".into(),
             ));
         }
-        let bmp = CreateCompatibleBitmap(screen_dc, width as i32, height as i32);
+        let _mem_guard = MemDcGuard(mem_dc);
+
+        let bmp = CreateCompatibleBitmap(screen_dc, wi, hi);
         if bmp.is_invalid() {
-            let _ = DeleteDC(mem_dc);
-            ReleaseDC(HWND::default(), screen_dc);
             return Err(ScreenCaptureError::Failed(
                 "CreateCompatibleBitmap failed".into(),
             ));
         }
+        let _bmp_guard = BitmapGuard(bmp);
+
         let old = SelectObject(mem_dc, bmp);
+        if old.is_invalid() || old.0 as isize == GDI_ERROR as isize {
+            return Err(ScreenCaptureError::Failed("SelectObject failed".into()));
+        }
+        let mut select_guard = SelectGuard {
+            dc: mem_dc,
+            old,
+            active: true,
+        };
+
         let blt_res = BitBlt(
             mem_dc,
             0,
             0,
-            width as i32,
-            height as i32,
+            wi,
+            hi,
             screen_dc,
             x,
             y,
@@ -106,8 +191,8 @@ fn win_capture_rect(
         let mut bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width as i32,
-                biHeight: -(height as i32), // top-down DIB
+                biWidth: wi,
+                biHeight: -hi, // top-down DIB
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -120,9 +205,9 @@ fn win_capture_rect(
             bmiColors: [Default::default(); 1],
         };
 
-        let mut bgra = vec![0u8; (width as usize) * (height as usize) * 4];
+        let mut bgra = vec![0u8; buf_len];
         // Deselect `bmp` from `mem_dc` BEFORE calling `GetDIBits` (Win32 GDI contract).
-        SelectObject(mem_dc, old);
+        select_guard.deselect();
         let lines = if blt_res.is_ok() {
             GetDIBits(
                 mem_dc,
@@ -137,16 +222,14 @@ fn win_capture_rect(
             0
         };
 
-        let _ = DeleteObject(bmp);
-        let _ = DeleteDC(mem_dc);
-        ReleaseDC(HWND::default(), screen_dc);
-
-        if lines == 0 {
-            return Err(ScreenCaptureError::Failed("BitBlt / GetDIBits failed".into()));
+        if lines != hi {
+            return Err(ScreenCaptureError::Failed(format!(
+                "BitBlt / GetDIBits failed (got {lines}/{hi} lines)"
+            )));
         }
 
         let mut out = RgbaImage::new(width, height);
-        for (i, chunk) in bgra.chunks_exact(4).enumerate() {
+        for (i, chunk) in bgra.as_chunks::<4>().0.iter().enumerate() {
             out.put_pixel(
                 (i as u32) % width,
                 (i as u32) / width,
@@ -160,41 +243,64 @@ fn win_capture_rect(
 #[cfg(windows)]
 fn win_open_region_selector(
     initial: CaptureRect,
+    button_label: &str,
 ) -> Result<Option<(RgbaImage, CaptureRect)>, ScreenCaptureError> {
-    use std::cell::Cell;
-    use windows::core::PCWSTR;
+    use std::cell::{Cell, RefCell};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows::Win32::Graphics::Dwm::DwmFlush;
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect,
-        ScreenToClient, SetBkMode, SetTextColor, DT_CENTER, DT_SINGLELINE, DT_VCENTER, PAINTSTRUCT,
-        TRANSPARENT,
+        BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
+        FrameRect, ScreenToClient, SelectObject, SetBkMode, SetTextColor, CLIP_DEFAULT_PRECIS,
+        DEFAULT_CHARSET, DEFAULT_QUALITY, DT_CENTER, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE,
+        FW_SEMIBOLD, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-        GetMessageW, GetWindowRect, LoadCursorW, PostQuitMessage, RegisterClassExW,
-        SetLayeredWindowAttributes, ShowWindow, TranslateMessage, UnregisterClassW, CS_HREDRAW,
-        CS_VREDRAW, HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
-        HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_SIZEALL, LWA_ALPHA, MINMAXINFO, MSG, SW_HIDE,
-        WM_CLOSE, WM_DESTROY, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONUP, WM_NCHITTEST, WM_PAINT,
+        GetMessageW, GetSystemMetrics, GetWindowRect, LoadCursorW, PostQuitMessage,
+        RegisterClassExW, SetForegroundWindow, SetLayeredWindowAttributes, ShowWindow,
+        TranslateMessage, UnregisterClassW, CS_HREDRAW, CS_VREDRAW, HMENU, HTBOTTOM,
+        HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+        HTTOPRIGHT, IDC_SIZEALL, LWA_ALPHA, MINMAXINFO, MSG, SM_CXVIRTUALSCREEN,
+        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, WM_CLOSE, WM_DESTROY,
+        WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCHITTEST, WM_PAINT,
         WM_RBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
         WS_VISIBLE,
     };
 
+    static CLASS_SEQ: AtomicU64 = AtomicU64::new(1);
+
     thread_local! {
         static CAPTURED_RECT: Cell<Option<CaptureRect>> = const { Cell::new(None) };
+        static PRESSED_IN_BUTTON: Cell<bool> = const { Cell::new(false) };
+        static BUTTON_LABEL: RefCell<String> = const { RefCell::new(String::new()) };
     }
 
-    fn capture_button_rect(client: &RECT) -> RECT {
+    fn dpi_scale(hwnd: HWND) -> f32 {
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        if dpi == 0 {
+            1.0
+        } else {
+            (dpi as f32 / 96.0).clamp(1.0, 3.0)
+        }
+    }
+
+    fn capture_button_rect(hwnd: HWND, client: &RECT) -> RECT {
+        let s = dpi_scale(hwnd);
         let cx = (client.left + client.right) / 2;
-        let btn_w = 210;
-        let btn_h = 34;
-        let bottom = (client.bottom - 14).max(client.top + btn_h + 4);
+        let btn_w = (220.0 * s).round() as i32;
+        let btn_h = (36.0 * s).round() as i32;
+        let margin = (14.0 * s).round() as i32;
+        let pad_x = (12.0 * s).round() as i32;
+        let bottom = (client.bottom - margin).max(client.top + btn_h + 4);
         RECT {
-            left: (cx - btn_w / 2).max(client.left + 12),
+            left: (cx - btn_w / 2).max(client.left + pad_x),
             top: bottom - btn_h,
-            right: (cx + btn_w / 2).min(client.right - 12),
+            right: (cx + btn_w / 2).min(client.right - pad_x),
             bottom,
         }
     }
@@ -225,8 +331,9 @@ fn win_open_region_selector(
             WM_GETMINMAXINFO => {
                 let mmi = lparam.0 as *mut MINMAXINFO;
                 if !mmi.is_null() {
-                    (*mmi).ptMinTrackSize.x = 240;
-                    (*mmi).ptMinTrackSize.y = 200;
+                    let s = dpi_scale(hwnd);
+                    (*mmi).ptMinTrackSize.x = (240.0 * s).round() as i32;
+                    (*mmi).ptMinTrackSize.y = (200.0 * s).round() as i32;
                 }
                 LRESULT(0)
             }
@@ -239,12 +346,12 @@ fn win_open_region_selector(
                 let mut rc = RECT::default();
                 let _ = GetClientRect(hwnd, &mut rc);
 
-                let btn = capture_button_rect(&rc);
+                let btn = capture_button_rect(hwnd, &rc);
                 if point_in_rect(pt, &btn) {
                     return LRESULT(HTCLIENT as isize);
                 }
 
-                let border = 12;
+                let border = (12.0 * dpi_scale(hwnd)).round() as i32;
                 let left = pt.x < rc.left + border;
                 let right = pt.x >= rc.right - border;
                 let top = pt.y < rc.top + border;
@@ -262,27 +369,41 @@ fn win_open_region_selector(
                 };
                 LRESULT(hit as isize)
             }
-            WM_LBUTTONUP => {
+            WM_LBUTTONDOWN => {
                 let pt = POINT {
                     x: (lparam.0 & 0xFFFF) as i16 as i32,
                     y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
                 };
                 let mut rc = RECT::default();
                 let _ = GetClientRect(hwnd, &mut rc);
-                if point_in_rect(pt, &capture_button_rect(&rc)) {
-                    let mut wr = RECT::default();
-                    if GetWindowRect(hwnd, &mut wr).is_ok() {
-                        CAPTURED_RECT.with(|c| {
-                            c.set(Some(CaptureRect {
-                                x: wr.left,
-                                y: wr.top,
-                                width: (wr.right - wr.left).max(1) as u32,
-                                height: (wr.bottom - wr.top).max(1) as u32,
-                            }));
-                        });
+                let inside = point_in_rect(pt, &capture_button_rect(hwnd, &rc));
+                PRESSED_IN_BUTTON.with(|c| c.set(inside));
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                let was_pressed = PRESSED_IN_BUTTON.with(|c| c.replace(false));
+                if was_pressed {
+                    let pt = POINT {
+                        x: (lparam.0 & 0xFFFF) as i16 as i32,
+                        y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                    };
+                    let mut rc = RECT::default();
+                    let _ = GetClientRect(hwnd, &mut rc);
+                    if point_in_rect(pt, &capture_button_rect(hwnd, &rc)) {
+                        let mut wr = RECT::default();
+                        if GetWindowRect(hwnd, &mut wr).is_ok() {
+                            CAPTURED_RECT.with(|c| {
+                                c.set(Some(CaptureRect {
+                                    x: wr.left,
+                                    y: wr.top,
+                                    width: (wr.right - wr.left).max(1) as u32,
+                                    height: (wr.bottom - wr.top).max(1) as u32,
+                                }));
+                            });
+                        }
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        let _ = DestroyWindow(hwnd);
                     }
-                    let _ = ShowWindow(hwnd, SW_HIDE);
-                    let _ = DestroyWindow(hwnd);
                 }
                 LRESULT(0)
             }
@@ -316,15 +437,17 @@ fn win_open_region_selector(
                 let hdc = BeginPaint(hwnd, &mut ps);
                 let mut rc = RECT::default();
                 let _ = GetClientRect(hwnd, &mut rc);
+                let s = dpi_scale(hwnd);
 
                 // Translucent green fill (COLORREF is 0x00BBGGRR)
                 let fill_brush = CreateSolidBrush(COLORREF(0x0028D010));
                 FillRect(hdc, &rc, fill_brush);
                 let _ = DeleteObject(fill_brush);
 
-                // Thick dark-green outer border (4px)
+                // Thick dark-green outer border (DPI-scaled)
+                let border_w = (4.0 * s).round().max(2.0) as i32;
                 let border_brush = CreateSolidBrush(COLORREF(0x00105008));
-                for inset in 0..4 {
+                for inset in 0..border_w {
                     let r = RECT {
                         left: rc.left + inset,
                         top: rc.top + inset,
@@ -336,7 +459,7 @@ fn win_open_region_selector(
                 let _ = DeleteObject(border_brush);
 
                 // Bottom-center Capture button
-                let mut btn_rc = capture_button_rect(&rc);
+                let mut btn_rc = capture_button_rect(hwnd, &rc);
                 let btn_brush = CreateSolidBrush(COLORREF(0x00226618));
                 FillRect(hdc, &btn_rc, btn_brush);
                 let _ = DeleteObject(btn_brush);
@@ -345,17 +468,50 @@ fn win_open_region_selector(
                 FrameRect(hdc, &btn_rc, btn_border);
                 let _ = DeleteObject(btn_border);
 
+                let font_h = -(14.0 * s).round() as i32;
+                let font = CreateFontW(
+                    font_h,
+                    0,
+                    0,
+                    0,
+                    FW_SEMIBOLD.0 as i32,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET.0 as u32,
+                    OUT_DEFAULT_PRECIS.0 as u32,
+                    CLIP_DEFAULT_PRECIS.0 as u32,
+                    DEFAULT_QUALITY.0 as u32,
+                    FF_DONTCARE.0 as u32,
+                    w!("Segoe UI"),
+                );
+                let old_font = if !font.is_invalid() {
+                    Some(SelectObject(hdc, font))
+                } else {
+                    None
+                };
+
                 SetBkMode(hdc, TRANSPARENT);
                 SetTextColor(hdc, COLORREF(0x00FFFFFF));
-                let mut label: Vec<u16> = "Capture (Enter) | Esc"
-                    .encode_utf16()
-                    .collect();
+                let mut label: Vec<u16> = BUTTON_LABEL.with(|l| {
+                    let s = l.borrow();
+                    if s.is_empty() {
+                        "Capture (Enter) | Esc".encode_utf16().collect()
+                    } else {
+                        s.encode_utf16().collect()
+                    }
+                });
                 DrawTextW(
                     hdc,
                     &mut label,
                     &mut btn_rc,
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                 );
+
+                if let Some(old) = old_font {
+                    SelectObject(hdc, old);
+                    let _ = DeleteObject(font);
+                }
 
                 let _ = EndPaint(hwnd, &ps);
                 LRESULT(0)
@@ -373,24 +529,31 @@ fn win_open_region_selector(
     }
 
     CAPTURED_RECT.with(|c| c.set(None));
+    PRESSED_IN_BUTTON.with(|c| c.set(false));
+    BUTTON_LABEL.with(|l| *l.borrow_mut() = button_label.to_string());
 
     unsafe {
         let hmod = GetModuleHandleW(None)
             .map_err(|e| ScreenCaptureError::Failed(format!("GetModuleHandleW: {e}")))?;
         let hinst = HINSTANCE(hmod.0);
 
-        let class_name_str = format!(
-            "TokenToolRegionSelector_{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        );
+        let class_id = CLASS_SEQ.fetch_add(1, Ordering::Relaxed);
+        let class_name_str = format!("TokenToolRegionSelector_{class_id}");
         let class_wide: Vec<u16> = class_name_str.encode_utf16().chain(Some(0)).collect();
         let title_wide: Vec<u16> = "TokenTool Screen Capture"
             .encode_utf16()
             .chain(Some(0))
             .collect();
+
+        // Clamp initial rectangle to the virtual desktop so it never spawns off-screen!
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(640);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(480);
+        let init_w = (initial.width.max(240) as i32).min(vw);
+        let init_h = (initial.height.max(200) as i32).min(vh);
+        let init_x = initial.x.clamp(vx, (vx + vw - init_w).max(vx));
+        let init_y = initial.y.clamp(vy, (vy + vh - init_h).max(vy));
 
         let cursor = LoadCursorW(HINSTANCE::default(), IDC_SIZEALL).unwrap_or_default();
         let wc = WNDCLASSEXW {
@@ -414,10 +577,10 @@ fn win_open_region_selector(
             PCWSTR(class_wide.as_ptr()),
             PCWSTR(title_wide.as_ptr()),
             WS_POPUP | WS_VISIBLE,
-            initial.x,
-            initial.y,
-            initial.width.max(240) as i32,
-            initial.height.max(200) as i32,
+            init_x,
+            init_y,
+            init_w,
+            init_h,
             HWND::default(),
             HMENU::default(),
             hinst,
@@ -429,11 +592,16 @@ fn win_open_region_selector(
         })?;
 
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 115, LWA_ALPHA);
+        let _ = SetForegroundWindow(hwnd);
 
         let mut msg = MSG::default();
         loop {
             let ret = GetMessageW(&mut msg, HWND::default(), 0, 0);
-            if ret.0 <= 0 {
+            if ret.0 == -1 {
+                let _ = DestroyWindow(hwnd);
+                break;
+            }
+            if ret.0 == 0 {
                 break;
             }
             let _ = TranslateMessage(&msg);
@@ -447,8 +615,13 @@ fn win_open_region_selector(
         return Ok(None);
     };
 
-    // Wait briefly so Windows DWM finishes removing the translucent window before BitBlt
-    std::thread::sleep(std::time::Duration::from_millis(120));
+    // Wait for Windows DWM to finish composing the hidden translucent window before BitBlt
+    unsafe {
+        if DwmFlush().is_err() {
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+        let _ = DwmFlush();
+    }
     let img = win_capture_rect(rect.x, rect.y, rect.width, rect.height)?;
     Ok(Some((img, rect)))
 }

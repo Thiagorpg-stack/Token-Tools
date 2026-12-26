@@ -10,9 +10,11 @@ use image::{imageops::FilterType, GrayImage, Luma, RgbaImage};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 #[cfg(not(target_arch = "wasm32"))]
-use std::process::{Command, Stdio};
+use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::OnceLock;
+use std::process::{Child, ChildStdin, Command, Stdio};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Arc, Mutex};
 
 pub const DEFAULT_ONNX_MODEL_FILENAME: &str = "u2netp.onnx";
 pub const DEFAULT_ONNX_MODEL_URL: &str =
@@ -20,6 +22,13 @@ pub const DEFAULT_ONNX_MODEL_URL: &str =
 pub const DEFAULT_ONNX_MODEL_SHA256: &str =
     "309c8469258dda742793dce0ebea8e6dd393174f89934733ecc8b14c76f4ddd8";
 pub const MAX_ONNX_MODEL_BYTES: u64 = 16 * 1024 * 1024;
+
+pub const RMBG14_ONNX_MODEL_FILENAME: &str = "rmbg-1.4.onnx";
+pub const RMBG14_ONNX_MODEL_URL: &str =
+    "https://huggingface.co/briaai/RMBG-1.4/resolve/da1d078376e6691105a5530a374a010627fc60b5/onnx/model_quantized.onnx";
+pub const RMBG14_ONNX_MODEL_SHA256: &str =
+    "a6648479275dfd0ede0f3a8abc20aa5c437b394681b05e5af6d268250aaf40f3";
+pub const MAX_RMBG14_MODEL_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct AiBgBackendStatus {
@@ -59,11 +68,11 @@ impl AiBgBackendStatus {
 pub fn detect_ai_bg_status(ai_dir: &Path) -> AiBgBackendStatus {
     #[cfg(target_arch = "wasm32")]
     {
-        return AiBgBackendStatus {
+        AiBgBackendStatus {
             ai_dir: ai_dir.to_path_buf(),
             installed_model: None,
             onnx_runner_available: false,
-        };
+        }
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -109,13 +118,16 @@ pub fn detect_ai_bg_status(ai_dir: &Path) -> AiBgBackendStatus {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn resolve_trusted_python_exe() -> Option<PathBuf> {
+fn resolve_trusted_python_candidates() -> Vec<PathBuf> {
     let cwd_canon = std::env::current_dir()
         .ok()
         .and_then(|d| std::fs::canonicalize(d).ok());
 
     let is_safe_dir = |dir: &Path| -> bool {
-        if dir.as_os_str().is_empty() || dir == Path::new(".") {
+        if dir.as_os_str().is_empty() || dir == Path::new(".") || !dir.is_absolute() {
+            return false;
+        }
+        if crate::model::is_unsafe_unc_path(dir) {
             return false;
         }
         // Skip CWD so an attacker-controlled `python.exe` inside Downloads or an extracted folder is never run.
@@ -132,25 +144,34 @@ fn resolve_trusted_python_exe() -> Option<PathBuf> {
     #[cfg(not(windows))]
     let exe_names = ["python3", "python"];
 
+    let mut out = Vec::new();
+    let mut push_unique = |cand: PathBuf| {
+        if !cand.is_file() {
+            return;
+        }
+        if crate::model::is_unsafe_unc_path(&cand) {
+            return;
+        }
+        #[cfg(windows)]
+        if cand
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .contains(r"\windowsapps\")
+        {
+            return;
+        }
+        if !out.contains(&cand) {
+            out.push(cand);
+        }
+    };
+
     if let Some(path_os) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_os) {
             if !is_safe_dir(&dir) {
                 continue;
             }
             for name in exe_names {
-                let candidate = dir.join(name);
-                if candidate.is_file() {
-                    // Skip Windows Microsoft Store stub (`WindowsApps\python.exe`) which fails with exit code 9009
-                    #[cfg(windows)]
-                    if candidate
-                        .to_string_lossy()
-                        .to_ascii_lowercase()
-                        .contains(r"\windowsapps\")
-                    {
-                        continue;
-                    }
-                    return Some(candidate);
-                }
+                push_unique(dir.join(name));
             }
         }
     }
@@ -168,15 +189,12 @@ fn resolve_trusted_python_exe() -> Option<PathBuf> {
                 dirs.sort();
                 dirs.reverse();
                 for d in dirs {
-                    let exe = d.join("python.exe");
-                    if exe.is_file() {
-                        return Some(exe);
-                    }
+                    push_unique(d.join("python.exe"));
                 }
             }
         }
     }
-    None
+    out
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -201,54 +219,89 @@ fn configure_safe_python_cmd(py_exe: &Path, work_dir: &Path) -> Command {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn wait_with_timeout(
-    mut child: std::process::Child,
+    mut child: Child,
     timeout: std::time::Duration,
 ) -> Result<std::process::Output, String> {
+    // Drain stdout and stderr concurrently on helper threads so large output can never deadlock pipes.
+    let stdout_handle = child.stdout.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = s.by_ref().take(256 * 1024).read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = s.by_ref().take(256 * 1024).read_to_end(&mut buf);
+            buf
+        })
+    });
+
     let start = std::time::Instant::now();
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => {
-                return child
-                    .wait_with_output()
-                    .map_err(|e| format!("Failed collecting runner output: {e}"));
-            }
+            Ok(Some(st)) => break st,
             Ok(None) => {
                 if start.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = stdout_handle.map(|h| h.join());
+                    let _ = stderr_handle.map(|h| h.join());
                     return Err("ONNX runner timed out".to_string());
                 }
                 std::thread::sleep(std::time::Duration::from_millis(25));
             }
             Err(e) => {
                 let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.map(|h| h.join());
+                let _ = stderr_handle.map(|h| h.join());
                 return Err(format!("ONNX runner wait error: {e}"));
             }
         }
-    }
+    };
+    let stdout = stdout_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    let stderr = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn cached_python_onnx_exe() -> Option<&'static PathBuf> {
-    static CACHED: OnceLock<Option<PathBuf>> = OnceLock::new();
-    CACHED
-        .get_or_init(|| {
-            let py_exe = resolve_trusted_python_exe()?;
-            let tmp = tempfile::tempdir().ok()?;
-            let mut cmd = configure_safe_python_cmd(&py_exe, tmp.path());
-            cmd.args([
-                "-c",
-                "import os, sys; sys.path = [p for p in sys.path if p not in ('', '.', os.getcwd())]; import onnxruntime, numpy, PIL; print('ok')",
-            ]);
-            let child = cmd.spawn().ok()?;
-            let out = wait_with_timeout(child, std::time::Duration::from_secs(12)).ok()?;
-            if out.status.success() {
-                Some(py_exe)
-            } else {
-                None
+fn cached_python_onnx_exe() -> Option<PathBuf> {
+    static CACHED: Mutex<Option<PathBuf>> = Mutex::new(None);
+    if let Ok(guard) = CACHED.lock() {
+        if let Some(ref p) = *guard {
+            if p.is_file() {
+                return Some(p.clone());
             }
-        })
-        .as_ref()
+        }
+    }
+    let tmp = tempfile::tempdir().ok()?;
+    for py_exe in resolve_trusted_python_candidates() {
+        let mut cmd = configure_safe_python_cmd(&py_exe, tmp.path());
+        cmd.args([
+            "-I",
+            "-E",
+            "-c",
+            "import onnxruntime, numpy, PIL; print('ok')",
+        ]);
+        let Ok(child) = cmd.spawn() else {
+            continue;
+        };
+        if let Ok(out) = wait_with_timeout(child, std::time::Duration::from_secs(12)) {
+            if out.status.success() {
+                if let Ok(mut guard) = CACHED.lock() {
+                    *guard = Some(py_exe.clone());
+                }
+                return Some(py_exe);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -293,6 +346,16 @@ pub fn smart_ai_remove_bg(
     ai_dir: Option<&Path>,
     sensitivity: f32,
 ) -> (GrayImage, String) {
+    smart_ai_remove_bg_with_options(portrait, ai_dir, sensitivity, false)
+}
+
+/// Extended Smart / AI background remover allowing opt-in `clean_white_pockets` for neural masks.
+pub fn smart_ai_remove_bg_with_options(
+    portrait: &RgbaImage,
+    ai_dir: Option<&Path>,
+    sensitivity: f32,
+    clean_white_pockets: bool,
+) -> (GrayImage, String) {
     let (ow, oh) = portrait.dimensions();
     if ow == 0 || oh == 0 {
         return (GrayImage::new(ow, oh), "No-op".to_string());
@@ -307,56 +370,631 @@ pub fn smart_ai_remove_bg(
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    let mut onnx_fallback_err: Option<String> = None;
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(dir) = ai_dir {
         let status = detect_ai_bg_status(dir);
         if status.onnx_runner_available {
             if let Some(ref model) = status.installed_model {
                 match run_local_onnx_segmentation(portrait, model) {
-                    Ok(mut mask) => {
+                    Ok(fg_prob) => {
                         let name = model
                             .file_name()
                             .and_then(|s| s.to_str())
                             .unwrap_or("model.onnx");
-                        // Sanity guard: if neural model erased >94% of the image (e.g. a full-bleed
-                        // painted scene with no isolatable subject like a landscape), keep the full scene
-                        // intact rather than returning a shredded 1% smear!
-                        let kept = mask.as_raw().iter().filter(|&&v| v < 128).count();
-                        let total = mask.as_raw().len().max(1);
-                        if kept * 100 < total * 6 {
+                        let mask = postprocess_neural_mask_with_options(
+                            portrait,
+                            &fg_prob,
+                            sensitivity,
+                            clean_white_pockets,
+                        );
+                        let kept = mask.as_raw().iter().filter(|&&v| v < 128).count() as u64;
+                        let total = (mask.as_raw().len() as u64).max(1);
+                        if kept == total {
                             return (
-                                GrayImage::from_pixel(ow, oh, Luma([0u8])),
+                                mask,
                                 format!("Local ONNX ({name}, full scene preserved)"),
                             );
                         }
-                        // Light boundary tightening + detached watermark speck cleanup ONLY
-                        let bg_clusters = sample_fullres_border_clusters(portrait);
-                        refine_mask_fullres_and_clean_specks(
-                            portrait,
-                            &mut mask,
-                            &bg_clusters,
-                            sensitivity,
-                            true,
-                        );
                         return (mask, format!("Local ONNX ({name})"));
                     }
-                    Err(_) => {}
+                    Err(e) => {
+                        onnx_fallback_err = Some(e);
+                    }
                 }
             }
         }
     }
     #[cfg(target_arch = "wasm32")]
-    let _ = ai_dir;
+    let _ = (ai_dir, clean_white_pockets);
     let mask = smart_foreground_cutout(portrait, sensitivity);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(err) = onnx_fallback_err {
+        return (mask, format!("Built-in Smart Cutout (ONNX fallback: {err})"));
+    }
     (mask, "Built-in Smart Cutout".to_string())
 }
 
-/// Execute a local `.onnx` saliency model (`u2netp`, `u2net`, `isnet`, `rmbg-1.4`) out-of-process
-/// via installed Python `onnxruntime` + `PIL` + `numpy` (zero fragile C ABI / DLL crashes).
+/// Post-process a neural foreground saliency mask (`255 = subject`, `0 = background`) produced
+/// by either Browser ONNX Runtime Web or Desktop ONNX into a clean full-resolution erase mask
+/// (`255 = erase background`, `0 = keep subject`) with boundary snapping and speck cleanup.
+pub fn postprocess_neural_mask(
+    portrait: &RgbaImage,
+    fg_prob_mask: &GrayImage,
+    sensitivity: f32,
+) -> GrayImage {
+    postprocess_neural_mask_with_options(portrait, fg_prob_mask, sensitivity, false)
+}
+
+/// Post-process a neural foreground saliency mask with optional pure-white pocket cleanup.
+pub fn postprocess_neural_mask_with_options(
+    portrait: &RgbaImage,
+    fg_prob_mask: &GrayImage,
+    sensitivity: f32,
+    clean_white_pockets: bool,
+) -> GrayImage {
+    let (ow, oh) = portrait.dimensions();
+    if ow == 0 || oh == 0 {
+        return GrayImage::new(ow, oh);
+    }
+    let resized_fg = if fg_prob_mask.dimensions() == (ow, oh) {
+        fg_prob_mask.clone()
+    } else {
+        image::imageops::resize(fg_prob_mask, ow, oh, FilterType::Triangle)
+    };
+
+    let sens = if sensitivity.is_finite() {
+        sensitivity.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    // Higher sensitivity raises foreground threshold slightly (erasing more fringe/background)
+    let center = (0.50 + (sens - 0.5) * 0.36).clamp(0.18, 0.82);
+    let band = 0.12f32;
+
+    let mut erase_mask = GrayImage::new(ow, oh);
+    for (dst, &fg_u8) in erase_mask.as_mut().iter_mut().zip(resized_fg.as_raw().iter()) {
+        let fg = fg_u8 as f32 / 255.0;
+        let t = ((fg - (center - band)) / (2.0 * band)).clamp(0.0, 1.0);
+        let keep = t * t * (3.0 - 2.0 * t);
+        *dst = ((1.0 - keep) * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+
+    // Sanity guard: if neural model erased >95% of the image, keep full scene intact
+    let kept = erase_mask.as_raw().iter().filter(|&&v| v < 128).count() as u64;
+    let total = (erase_mask.as_raw().len() as u64).max(1);
+    if kept.saturating_mul(100) < total.saturating_mul(5) {
+        return GrayImage::from_pixel(ow, oh, Luma([0u8]));
+    }
+
+    let bg_clusters = sample_fullres_border_clusters(portrait);
+    refine_mask_fullres_and_clean_specks(
+        portrait,
+        &mut erase_mask,
+        &bg_clusters,
+        sens,
+        true,
+        clean_white_pockets,
+    );
+    erase_mask
+}
+
+/// Guided GrabCut-style cutout refinement using the current `erase_mask` (e.g. user Eraser/Restore
+/// strokes + previous cutout) as Foreground/Background color seeds and spatial anchors.
+pub fn refine_cutout_with_hints(
+    portrait: &RgbaImage,
+    current_erase: &GrayImage,
+    sensitivity: f32,
+) -> GrayImage {
+    let (ow, oh) = portrait.dimensions();
+    if ow == 0 || oh == 0 || current_erase.dimensions() != (ow, oh) {
+        return smart_foreground_cutout(portrait, sensitivity);
+    }
+
+    let max_dim = 256u32;
+    let scale = (max_dim as f32 / ow.max(oh) as f32).min(1.0);
+    let w = ((ow as f32 * scale).round() as u32).max(16);
+    let h = ((oh as f32 * scale).round() as u32).max(16);
+    let small = if w == ow && h == oh {
+        portrait.clone()
+    } else {
+        image::imageops::resize(portrait, w, h, FilterType::Triangle)
+    };
+    let small_mask = if w == ow && h == oh {
+        current_erase.clone()
+    } else {
+        image::imageops::resize(current_erase, w, h, FilterType::Triangle)
+    };
+
+    let n = (w * h) as usize;
+    let mut lab = vec![[0.0f32; 3]; n];
+    let mut bg_samples = Vec::new();
+    let mut fg_samples = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            let idx = (y * w + x) as usize;
+            let px = small.get_pixel(x, y);
+            let c = rgb_to_approx_lab(px[0], px[1], px[2]);
+            lab[idx] = c;
+            let m = small_mask.get_pixel(x, y)[0];
+            if m >= 210 {
+                bg_samples.push(c);
+            } else if m <= 45 {
+                fg_samples.push(c);
+            }
+        }
+    }
+    if bg_samples.len() < 16 || fg_samples.len() < 16 {
+        return smart_foreground_cutout(portrait, sensitivity);
+    }
+
+    let bg_clusters = kmeans_lab(&bg_samples, 7, 8);
+    let fg_clusters = kmeans_lab(&fg_samples, 7, 8);
+    let sens = sensitivity.clamp(0.0, 1.0);
+    let bg_scale = 17.0 + (1.0 - sens) * 18.0;
+
+    let mut prob_fg = vec![0.5f32; n];
+    for idx in 0..n {
+        let c = lab[idx];
+        let d_bg = min_cluster_dist(&c, &bg_clusters);
+        let d_fg = min_cluster_dist(&c, &fg_clusters);
+        let m = small_mask.as_raw()[idx];
+        let prior = if m >= 240 {
+            -1.45
+        } else if m <= 15 {
+            1.25
+        } else {
+            (0.5 - (m as f32 / 255.0)) * 1.4
+        };
+        let color_score = (d_bg / bg_scale) - 0.72 * (d_fg / (bg_scale * 1.1));
+        let logit = (color_score + prior - (sens - 0.5) * 0.7) * 2.8;
+        prob_fg[idx] = 1.0 / (1.0 + (-logit).exp());
+    }
+
+    // 6 passes of edge-preserving bilateral MRF relaxation snapping to artwork contours
+    let mut next_prob = vec![0.0f32; n];
+    let inv_two_sigma2 = 1.0 / (2.0 * 16.0 * 16.0);
+    for _ in 0..6 {
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y * w + x) as usize;
+                let c0 = lab[idx];
+                let mut wsum = 1.5f32;
+                let mut vsum = prob_fg[idx] * 1.5;
+                for (dx, dy) in [
+                    (-1i32, 0),
+                    (1, 0),
+                    (0, -1),
+                    (0, 1),
+                    (-1, -1),
+                    (1, -1),
+                    (-1, 1),
+                    (1, 1),
+                ] {
+                    let nx = x as i32 + dx;
+                    let ny = y as i32 + dy;
+                    if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
+                        continue;
+                    }
+                    let nidx = (ny as u32 * w + nx as u32) as usize;
+                    let d2 = lab_dist_sq(&c0, &lab[nidx]);
+                    let weight = (-d2 * inv_two_sigma2).exp();
+                    wsum += weight;
+                    vsum += prob_fg[nidx] * weight;
+                }
+                next_prob[idx] = (vsum / wsum).clamp(0.0, 1.0);
+            }
+        }
+        std::mem::swap(&mut prob_fg, &mut next_prob);
+    }
+
+    let mut small_erase = GrayImage::new(w, h);
+    for (dst, &p) in small_erase.as_mut().iter_mut().zip(prob_fg.iter()) {
+        let t = ((p - 0.36) / 0.28).clamp(0.0, 1.0);
+        let keep = t * t * (3.0 - 2.0 * t);
+        *dst = ((1.0 - keep) * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+
+    let mut full_erase = if w == ow && h == oh {
+        small_erase
+    } else {
+        image::imageops::resize(&small_erase, ow, oh, FilterType::Triangle)
+    };
+    let full_bg = sample_fullres_border_clusters(portrait);
+    refine_mask_fullres_and_clean_specks(portrait, &mut full_erase, &full_bg, sens, true, false);
+    full_erase
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    fn compress(h: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([block[i * 4], block[i * 4 + 1], block[i * 4 + 2], block[i * 4 + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g; g = f; f = e; e = d.wrapping_add(t1); d = c; c = b; b = a; a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a); h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c); h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e); h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g); h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut file = std::fs::File::open(path).map_err(|e| format!("Failed opening model: {e}"))?;
+    let mut h = [
+        0x6a09e667u32, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let mut buf = [0u8; 64];
+    let mut buf_len = 0usize;
+    let mut total = 0u64;
+    let mut chunk = vec![0u8; 65536];
+    loop {
+        let n = file.read(&mut chunk).map_err(|e| format!("Failed reading model: {e}"))?;
+        if n == 0 { break; }
+        total = total.saturating_add(n as u64);
+        let mut data = &chunk[..n];
+        if buf_len > 0 {
+            let take = (64 - buf_len).min(data.len());
+            buf[buf_len..buf_len + take].copy_from_slice(&data[..take]);
+            buf_len += take;
+            data = &data[take..];
+            if buf_len == 64 {
+                compress(&mut h, &buf);
+                buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let block: [u8; 64] = data[..64].try_into().unwrap();
+            compress(&mut h, &block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            buf[..data.len()].copy_from_slice(data);
+            buf_len = data.len();
+        }
+    }
+    let bit_len = total.wrapping_mul(8);
+    buf[buf_len] = 0x80;
+    buf_len += 1;
+    if buf_len > 56 {
+        buf[buf_len..64].fill(0);
+        compress(&mut h, &buf);
+        buf_len = 0;
+    }
+    buf[buf_len..56].fill(0);
+    buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+    compress(&mut h, &buf);
+    let mut out = String::with_capacity(64);
+    for w in h {
+        out.push_str(&format!("{w:08x}"));
+    }
+    Ok(out)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn validate_onnx_model_file(model_path: &Path) -> Result<(u64, u128), String> {
+    if crate::model::is_unsafe_unc_path(model_path) {
+        return Err("Refused UNC ONNX model path".to_string());
+    }
+    let meta = std::fs::symlink_metadata(model_path)
+        .map_err(|e| format!("Cannot inspect ONNX model: {e}"))?;
+    if meta.file_type().is_symlink() {
+        return Err("Refused symlinked ONNX model".to_string());
+    }
+    if !meta.is_file() {
+        return Err("ONNX model path is not a regular file".to_string());
+    }
+    let size = meta.len();
+    if !(1024..=MAX_RMBG14_MODEL_BYTES).contains(&size) {
+        return Err(format!("ONNX model size ({size} bytes) out of allowed bounds"));
+    }
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+
+    // Mandatory SHA-256 verification for known built-in model filenames (cached by path+size+mtime).
+    let fname = model_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let expected_sha = if fname == DEFAULT_ONNX_MODEL_FILENAME {
+        Some(DEFAULT_ONNX_MODEL_SHA256)
+    } else if fname == RMBG14_ONNX_MODEL_FILENAME || fname == "rmbg-1.4-quant.onnx" {
+        Some(RMBG14_ONNX_MODEL_SHA256)
+    } else {
+        None
+    };
+
+    if let Some(expected) = expected_sha {
+        static VERIFIED: Mutex<Option<(PathBuf, u64, u128, String)>> = Mutex::new(None);
+        let key = model_path.to_path_buf();
+        let already_ok = VERIFIED
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .map(|(p, sz, mt, sha)| p == key && sz == size && mt == mtime_nanos && sha == expected)
+            .unwrap_or(false);
+        if !already_ok {
+            let actual = sha256_file_hex(model_path)?;
+            if actual != expected {
+                return Err(format!(
+                    "ONNX model SHA-256 mismatch for {fname} (expected {expected}, got {actual})"
+                ));
+            }
+            if let Ok(mut g) = VERIFIED.lock() {
+                *g = Some((key, size, mtime_nanos, actual));
+            }
+        }
+    }
+    Ok((size, mtime_nanos))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct PersistentAiWorker {
+    child: Child,
+    stdin: ChildStdin,
+    stdout_rx: std::sync::mpsc::Receiver<Result<String, String>>,
+    last_stderr: Arc<Mutex<String>>,
+    _work_dir: tempfile::TempDir,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for PersistentAiWorker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PersistentAiWorker {
+    fn spawn(py_exe: &Path) -> Result<Self, String> {
+        let work_dir = tempfile::Builder::new()
+            .prefix("tokentool_ai_worker_")
+            .tempdir()
+            .map_err(|e| format!("Failed creating worker temp dir: {e}"))?;
+
+        let worker_script = r#"
+import json, os, sys
+import numpy as np, onnxruntime as ort
+from PIL import Image
+
+cached_key = None
+cached_sess = None
+
+def get_session(model_path, mtime, size):
+    global cached_key, cached_sess
+    key = (model_path, str(mtime), int(size))
+    if cached_sess is not None and cached_key == key:
+        return cached_sess
+    so = ort.SessionOptions()
+    so.log_severity_level = 3
+    avail = ort.get_available_providers()
+    providers = [p for p in ("DmlExecutionProvider", "CPUExecutionProvider") if p in avail] or ["CPUExecutionProvider"]
+    cached_sess = ort.InferenceSession(model_path, sess_options=so, providers=providers)
+    cached_key = key
+    return cached_sess
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        req = json.loads(line)
+        model_path = req["model"]
+        in_path = req["input"]
+        out_path = req["output"]
+        mtime = req.get("mtime", "0")
+        size = req.get("size", 0)
+        sess = get_session(model_path, mtime, size)
+        inp = sess.get_inputs()[0]
+        shape = inp.shape
+        ml = os.path.basename(model_path).lower()
+        is_rmbg = ("rmbg" in ml) or ("isnet" in ml)
+        fallback_sz = 1024 if is_rmbg else 320
+        th = shape[2] if len(shape) >= 3 and isinstance(shape[2], int) and shape[2] > 0 else fallback_sz
+        tw = shape[3] if len(shape) >= 4 and isinstance(shape[3], int) and shape[3] > 0 else fallback_sz
+
+        img = Image.open(in_path).convert("RGB")
+        ow, oh = img.size
+        resized = img.resize((tw, th), Image.Resampling.BILINEAR)
+        arr = np.asarray(resized, dtype=np.float32) / 255.0
+        if is_rmbg:
+            arr = arr - 0.5
+        else:
+            mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+            std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+            arr = (arr - mean) / std
+        tensor = np.transpose(arr, (2, 0, 1))[None, :, :, :].astype(np.float32)
+
+        out = sess.run(None, {inp.name: tensor})[0]
+        pred = np.squeeze(out)
+        if pred.ndim == 3:
+            pred = pred[0]
+        pred = np.nan_to_num(pred, nan=0.0, posinf=1.0, neginf=0.0)
+        mn, mx = float(pred.min()), float(pred.max())
+        if mx > mn:
+            pred = (pred - mn) / (mx - mn)
+        else:
+            pred = np.zeros_like(pred, dtype=np.float32)
+        fg_u8 = np.clip(pred * 255.0, 0, 255).astype(np.uint8)
+        Image.fromarray(fg_u8, mode="L").resize((ow, oh), Image.Resampling.BILINEAR).save(out_path)
+        sys.stdout.write(json.dumps({"ok": True}) + "\n")
+        sys.stdout.flush()
+    except Exception as exc:
+        sys.stdout.write(json.dumps({"ok": False, "error": str(exc)}) + "\n")
+        sys.stdout.flush()
+"#;
+
+        let mut cmd = configure_safe_python_cmd(py_exe, work_dir.path());
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .args(["-I", "-E", "-u", "-c", worker_script]);
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("ONNX worker spawn failed: {e}"))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "Missing worker stdin".to_string())?;
+        let stdout_pipe = child
+            .stdout
+            .take()
+            .ok_or_else(|| "Missing worker stdout".to_string())?;
+        let (stdout_tx, stdout_rx) = std::sync::mpsc::channel::<Result<String, String>>();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout_pipe);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) => {
+                        let _ = stdout_tx.send(Ok(String::new()));
+                        break;
+                    }
+                    Ok(_) => {
+                        if stdout_tx.send(Ok(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = stdout_tx.send(Err(e.to_string()));
+                        break;
+                    }
+                }
+            }
+        });
+        let stderr = child.stderr.take();
+        let last_stderr = Arc::new(Mutex::new(String::new()));
+        if let Some(se) = stderr {
+            let err_dst = Arc::clone(&last_stderr);
+            std::thread::spawn(move || {
+                let reader = BufReader::new(se);
+                for line in reader.lines().map_while(Result::ok) {
+                    if let Ok(mut g) = err_dst.lock() {
+                        if g.len() > 4096 {
+                            g.clear();
+                        }
+                        g.push_str(&line);
+                        g.push('\n');
+                    }
+                }
+            });
+        }
+        Ok(Self {
+            child,
+            stdin,
+            stdout_rx,
+            last_stderr,
+            _work_dir: work_dir,
+        })
+    }
+
+    fn run_job(
+        &mut self,
+        model_path: &Path,
+        in_png: &Path,
+        out_png: &Path,
+        size: u64,
+        mtime_nanos: u128,
+    ) -> Result<(), String> {
+        let escape_json = |s: &str| -> String {
+            let mut out = String::with_capacity(s.len() + 4);
+            for ch in s.chars() {
+                match ch {
+                    '\\' => out.push_str("\\\\"),
+                    '"' => out.push_str("\\\""),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                    c => out.push(c),
+                }
+            }
+            out
+        };
+        let req = format!(
+            "{{\"model\":\"{}\",\"input\":\"{}\",\"output\":\"{}\",\"size\":{},\"mtime\":\"{}\"}}\n",
+            escape_json(&model_path.to_string_lossy()),
+            escape_json(&in_png.to_string_lossy()),
+            escape_json(&out_png.to_string_lossy()),
+            size,
+            mtime_nanos
+        );
+        self.stdin
+            .write_all(req.as_bytes())
+            .and_then(|_| self.stdin.flush())
+            .map_err(|e| format!("ONNX worker write failed: {e}"))?;
+
+        let resp = match self
+            .stdout_rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+        {
+            Ok(Ok(line)) => line,
+            Ok(Err(e)) => return Err(format!("ONNX worker read failed: {e}")),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                return Err("ONNX worker timed out".to_string());
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => String::new(),
+        };
+        if resp.is_empty() {
+            let stderr = self
+                .last_stderr
+                .lock()
+                .map(|g| g.trim().to_string())
+                .unwrap_or_default();
+            return Err(if stderr.is_empty() {
+                "ONNX worker exited unexpectedly".to_string()
+            } else {
+                format!("ONNX worker exited: {stderr}")
+            });
+        }
+        if resp.contains("\"ok\": true") || resp.contains("\"ok\":true") {
+            Ok(())
+        } else {
+            Err(format!("ONNX inference error: {}", resp.trim()))
+        }
+    }
+}
+
+/// Execute a local `.onnx` saliency model (`u2netp`, `u2net`, `isnet`, `rmbg-1.4`) using a
+/// persistent isolated Python `onnxruntime` worker returning a raw grayscale foreground probability
+/// mask (`255` = subject, `0` = background).
 #[cfg(not(target_arch = "wasm32"))]
 fn run_local_onnx_segmentation(
     portrait: &RgbaImage,
     model_path: &Path,
 ) -> Result<GrayImage, String> {
+    let (size, mtime_nanos) = validate_onnx_model_file(model_path)?;
     let py_exe = cached_python_onnx_exe()
         .ok_or_else(|| "Trusted Python ONNX runtime not available".to_string())?;
     let tmp_dir = tempfile::Builder::new()
@@ -370,70 +1008,40 @@ fn run_local_onnx_segmentation(
         .save(&in_png)
         .map_err(|e| format!("Failed writing temp input: {e}"))?;
 
-    let py_script = r#"
-import os, sys
-sys.path = [p for p in sys.path if p not in ('', '.', os.getcwd())]
-import numpy as np, onnxruntime as ort
-from PIL import Image
-
-model_path, in_path, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
-so = ort.SessionOptions()
-so.log_severity_level = 3
-avail = ort.get_available_providers()
-providers = [p for p in ("DmlExecutionProvider", "CPUExecutionProvider") if p in avail] or ["CPUExecutionProvider"]
-sess = ort.InferenceSession(model_path, sess_options=so, providers=providers)
-inp = sess.get_inputs()[0]
-shape = inp.shape
-th = shape[2] if isinstance(shape[2], int) and shape[2] > 0 else 320
-tw = shape[3] if isinstance(shape[3], int) and shape[3] > 0 else 320
-
-img = Image.open(in_path).convert("RGB")
-ow, oh = img.size
-resized = img.resize((tw, th), Image.Resampling.BILINEAR)
-arr = np.asarray(resized, dtype=np.float32) / 255.0
-ml = model_path.lower()
-if "rmbg" in ml or "isnet" in ml:
-    arr = (arr - 0.5) / 1.0
-else:
-    mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
-    std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
-    arr = (arr - mean) / std
-tensor = np.transpose(arr, (2, 0, 1))[None, :, :, :].astype(np.float32)
-
-out = sess.run(None, {inp.name: tensor})[0]
-pred = np.squeeze(out)
-if pred.ndim == 3:
-    pred = pred[0]
-mn, mx = float(pred.min()), float(pred.max())
-if mx > mn:
-    pred = (pred - mn) / (mx - mn)
-# Crisp S-curve contrast tightening so semi-transparent background fog cleans up cleanly
-pred = np.clip((pred - 0.28) / 0.44, 0.0, 1.0)
-pred = pred * pred * (3.0 - 2.0 * pred)
-# TokenTool erase_mask convention: 255 = erase background, 0 = keep foreground
-erase = np.clip((1.0 - pred) * 255.0, 0, 255).astype(np.uint8)
-Image.fromarray(erase, mode="L").resize((ow, oh), Image.Resampling.BILINEAR).save(out_path)
-"#;
-
-    let mut cmd = configure_safe_python_cmd(py_exe, tmp_dir.path());
-    cmd.arg("-c")
-        .arg(py_script)
-        .arg(model_path)
-        .arg(&in_png)
-        .arg(&out_png);
-
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("ONNX runner spawn failed: {e}"))?;
-    let output = wait_with_timeout(child, std::time::Duration::from_secs(60))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("ONNX runner failed: {stderr}"));
+    static WORKER: Mutex<Option<PersistentAiWorker>> = Mutex::new(None);
+    let mut last_err = String::new();
+    for attempt in 0..2 {
+        let mut guard = WORKER
+            .lock()
+            .map_err(|_| "ONNX worker mutex poisoned".to_string())?;
+        if guard.is_none() || attempt > 0 {
+            *guard = Some(PersistentAiWorker::spawn(&py_exe)?);
+        }
+        let res = guard
+            .as_mut()
+            .unwrap()
+            .run_job(model_path, &in_png, &out_png, size, mtime_nanos);
+        match res {
+            Ok(()) => {
+                drop(guard);
+                let bytes = crate::overlay::read_file_bounded(&out_png, 64 * 1024 * 1024)
+                    .map_err(|e| format!("Failed reading ONNX output mask: {e}"))?;
+                let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+                    .with_guessed_format()
+                    .map_err(|e| format!("Invalid ONNX output format: {e}"))?;
+                reader.limits(crate::overlay::safe_image_limits());
+                let img = reader
+                    .decode()
+                    .map_err(|e| format!("Failed decoding ONNX output mask: {e}"))?;
+                return Ok(img.to_luma8());
+            }
+            Err(e) => {
+                last_err = e;
+                *guard = None;
+            }
+        }
     }
-
-    image::open(&out_png)
-        .map(|img| img.to_luma8())
-        .map_err(|e| format!("Failed reading ONNX output mask: {e}"))
+    Err(last_err)
 }
 
 /// Pure-Rust zero-download **Smart Foreground Cutout** designed for RPG portraits & illustrations
@@ -643,11 +1251,10 @@ pub fn smart_foreground_cutout(portrait: &RgbaImage, sensitivity: f32) -> GrayIm
     };
 
     // 8. Full-resolution boundary snapping + enclosed pocket clearing + speck removal!
-    refine_mask_fullres_and_clean_specks(portrait, &mut full_erase, &bg_clusters, sens, false);
+    refine_mask_fullres_and_clean_specks(portrait, &mut full_erase, &bg_clusters, sens, false, true);
     full_erase
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn sample_fullres_border_clusters(portrait: &RgbaImage) -> Vec<[f32; 3]> {
     let (w, h) = portrait.dimensions();
     let step = (w.max(h) / 64).max(1);
@@ -685,6 +1292,7 @@ fn refine_mask_fullres_and_clean_specks(
     bg_clusters: &[[f32; 3]],
     sensitivity: f32,
     is_neural_mask: bool,
+    clean_white_pockets: bool,
 ) {
     let (w, h) = portrait.dimensions();
     if w < 16 || h < 16 || mask.dimensions() != (w, h) {
@@ -693,18 +1301,19 @@ fn refine_mask_fullres_and_clean_specks(
     let wu = w as usize;
     let hu = h as usize;
     let n = wu * hu;
+    let n_u64 = n as u64;
     let raw = portrait.as_raw();
     let mraw = mask.as_mut();
 
-    // Measure border color uniformity: if >= 65% of outer perimeter pixels are within 14 Lab units
+    // Measure border color uniformity: if >= 62% of outer perimeter pixels are within 16 Lab units
     // of a single dominant corner cluster, this portrait has a clean studio/solid background!
     let mut corner_samples = Vec::new();
     for (cx, cy) in [(1, 1), (w - 2, 1), (1, h / 3), (w - 2, h / 3)] {
         let p = portrait.get_pixel(cx, cy);
         corner_samples.push(rgb_to_approx_lab(p[0], p[1], p[2]));
     }
-    let mut border_match = 0usize;
-    let mut border_total = 0usize;
+    let mut border_match = 0u64;
+    let mut border_total = 0u64;
     let step = (w.max(h) / 48).max(1);
     let mut x = 0;
     while x < w {
@@ -728,11 +1337,9 @@ fn refine_mask_fullres_and_clean_specks(
         }
         y += step;
     }
-    let is_uniform_backdrop = border_total > 0 && (border_match * 100 / border_total) >= 62;
+    let is_uniform_backdrop = border_total > 0 && (border_match.saturating_mul(100) / border_total) >= 62;
 
     // Step 1: Full-resolution inward boundary snapping (kills upsampled white halos!)
-    // For neural masks, stay conservative (max 6px, strict tolerance) so white collars or light armor
-    // are NEVER eaten; for heuristic Smart Cutout on uniform backdrops, snap aggressively onto dark silhouettes.
     let max_snap_steps: u16 = if is_neural_mask {
         if is_uniform_backdrop {
             6
@@ -762,7 +1369,6 @@ fn refine_mask_fullres_and_clean_specks(
     for i in 0..n {
         if mraw[i] >= 180 {
             snap_dist[i] = 0;
-            // Only enqueue pixels on the frontier adjacent to non-erased pixels
             let px = i % wu;
             let py = i / wu;
             let on_edge = (px > 0 && mraw[i - 1] < 180)
@@ -801,12 +1407,10 @@ fn refine_mask_fullres_and_clean_specks(
         }
     }
 
-    // Step 2: Enclosed background-pocket clearing (ONLY for heuristic Smart Cutout when backdrop
-    // is clean/uniform — neural ONNX models already segment enclosed pockets semantically without
-    // accidentally eating white shirt collars or light armor plates!)
+    // Step 2: Enclosed background-pocket clearing (heuristic Smart Cutout only)
     if !is_neural_mask && is_uniform_backdrop {
         let pocket_tol = 9.0 + sensitivity.clamp(0.0, 1.0) * 4.0;
-        let min_pocket_area = (n / 420).max(48); // >= 0.24% of canvas so eyes/teeth stay untouched!
+        let min_pocket_area = (n / 420).max(48);
         let mut visited = vec![false; n];
         let mut comp_buf = Vec::new();
         let mut pq = VecDeque::new();
@@ -846,21 +1450,19 @@ fn refine_mask_fullres_and_clean_specks(
                 }
             }
 
-            if comp_buf.len() >= min_pocket_area {
-                // Only erase pocket if it isn't a huge solid white character body (> 35% of image)
-                if comp_buf.len() * 100 < n * 35 {
-                    for &idx in &comp_buf {
-                        mraw[idx] = 255;
-                    }
+            if comp_buf.len() >= min_pocket_area
+                && (comp_buf.len() as u64).saturating_mul(100) < n_u64.saturating_mul(35)
+            {
+                for &idx in &comp_buf {
+                    mraw[idx] = 255;
                 }
             }
         }
     }
 
-    // Step 2b: Flat pure-white (#F6F6F6..#FFFFFF) sticker-backdrop pocket cleanup
-    // (catches pre-framed white-circle tokens like Golem whose outer corners are black but whose
-    // interior backdrop between arms/legs is flat pure white #FFFFFF, without touching shaded clothing!)
-    {
+    // Step 2b: Flat pure-white (#F6F6F6..#FFFFFF) sticker-backdrop pocket cleanup (disabled by
+    // default for neural masks so light armor/robes/white hair are preserved!).
+    if clean_white_pockets {
         let min_white_pocket = (n / 300).max(64);
         let mut wvis = vec![false; n];
         let mut wcomp = Vec::new();
@@ -890,11 +1492,7 @@ fn refine_mask_fullres_and_clean_specks(
                     (py + 1 < hu, idx + wu),
                 ];
                 for (ok, ni) in neigh {
-                    if !ok {
-                        touches_erased_edge = true;
-                        continue;
-                    }
-                    if mraw[ni] >= 180 {
+                    if !ok || mraw[ni] >= 180 {
                         touches_erased_edge = true;
                         continue;
                     }
@@ -906,7 +1504,7 @@ fn refine_mask_fullres_and_clean_specks(
             }
             if touches_erased_edge
                 && wcomp.len() >= min_white_pocket
-                && wcomp.len() * 100 < n * 35
+                && (wcomp.len() as u64).saturating_mul(100) < n_u64.saturating_mul(35)
             {
                 for &idx in &wcomp {
                     mraw[idx] = 255;
@@ -915,21 +1513,24 @@ fn refine_mask_fullres_and_clean_specks(
         }
     }
 
-    // Step 3: Detached tiny speck / corner watermark removal
-    let mut fg_visited = vec![false; n];
-    let mut components: Vec<Vec<usize>> = Vec::new();
+    // Step 3: Detached tiny speck / corner watermark removal using flat label buffer (low memory).
+    let mut labels = vec![0u32; n];
+    let mut counts: Vec<u32> = vec![0]; // index 0 unused
     let mut fq = VecDeque::new();
-    let mut total_fg = 0usize;
+    let mut next_label = 1u32;
+    let mut largest = 0u32;
 
     for start in 0..n {
-        if fg_visited[start] || mraw[start] >= 160 {
+        if labels[start] != 0 || mraw[start] >= 160 {
             continue;
         }
-        let mut comp = Vec::new();
-        fg_visited[start] = true;
+        let lbl = next_label;
+        next_label = next_label.saturating_add(1);
+        let mut count = 0u32;
+        labels[start] = lbl;
         fq.push_back(start);
         while let Some(idx) = fq.pop_front() {
-            comp.push(idx);
+            count = count.saturating_add(1);
             let px = idx % wu;
             let py = idx / wu;
             let neigh = [
@@ -939,25 +1540,26 @@ fn refine_mask_fullres_and_clean_specks(
                 (py + 1 < hu, idx + wu),
             ];
             for (ok, ni) in neigh {
-                if !ok || fg_visited[ni] || mraw[ni] >= 160 {
+                if !ok || labels[ni] != 0 || mraw[ni] >= 160 {
                     continue;
                 }
-                fg_visited[ni] = true;
+                labels[ni] = lbl;
                 fq.push_back(ni);
             }
         }
-        total_fg += comp.len();
-        components.push(comp);
+        if count > largest {
+            largest = count;
+        }
+        counts.push(count);
     }
 
-    if components.len() > 1 && total_fg > 0 {
-        let largest = components.iter().map(Vec::len).max().unwrap_or(0);
-        let speck_limit = (largest / 60).max(24);
-        for comp in components {
-            if comp.len() < speck_limit {
-                for idx in comp {
-                    mraw[idx] = 255;
-                }
+    if counts.len() > 2 && largest > 0 {
+        let divisor = if is_neural_mask { 180 } else { 60 };
+        let speck_limit = (largest / divisor).max(24);
+        for i in 0..n {
+            let lbl = labels[i];
+            if lbl != 0 && counts[lbl as usize] < speck_limit {
+                mraw[i] = 255;
             }
         }
     }
@@ -1031,12 +1633,8 @@ fn kmeans_lab(samples: &[[f32; 3]], k: usize, iters: usize) -> Vec<[f32; 3]> {
     let mut sums = vec![[0.0f32; 3]; k];
     let mut counts = vec![0u32; k];
     for _ in 0..iters {
-        for s in &mut sums {
-            *s = [0.0; 3];
-        }
-        for c in &mut counts {
-            *c = 0;
-        }
+        sums.fill([0.0; 3]);
+        counts.fill(0);
         for s in samples {
             let mut best = 0usize;
             let mut best_d = f32::MAX;

@@ -37,13 +37,35 @@ pub const ICON_ACTIVE: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
 pub const STATUS_OK: Color32 = Color32::from_rgb(0x65, 0xC4, 0x66);
 pub const STATUS_WARN: Color32 = Color32::from_rgb(0xE5, 0xA9, 0x3C);
 pub const STATUS_ERR: Color32 = Color32::from_rgb(0xE0, 0x5A, 0x5A);
+pub const STATUS_INFO: Color32 = Color32::from_rgb(0x7C, 0xC8, 0xFF);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusKind {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+impl StatusKind {
+    pub fn color(self) -> Color32 {
+        match self {
+            Self::Info => STATUS_INFO,
+            Self::Success => STATUS_OK,
+            Self::Warning => STATUS_WARN,
+            Self::Error => STATUS_ERR,
+        }
+    }
+}
 
 /// Classify a status or toast message into red (error), amber (warning/busy), or green (ok).
+/// Kept as fallback helper for legacy string-only callers while migrating to `StatusKind`.
 pub fn status_color(msg: &str) -> Color32 {
     let lower = msg.to_ascii_lowercase();
     if lower.contains("error")
         || lower.contains("failed")
-        || lower.contains("erro")
+        || lower.contains("erro ")
+        || lower.ends_with("erro")
         || lower.contains("falha")
         || lower.contains("blocked")
         || lower.contains("unavailable")
@@ -55,6 +77,7 @@ pub fn status_color(msg: &str) -> Color32 {
         || lower.contains("no portrait")
         || lower.contains("nenhuma imagem")
         || lower.contains("warn")
+        || lower.contains("aviso")
         || lower.contains("downloading")
         || lower.contains("running")
         || lower.contains("rendering")

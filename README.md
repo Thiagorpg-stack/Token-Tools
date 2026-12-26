@@ -1,4 +1,4 @@
-# TokenTool v1.0.0 — Native & WebAssembly VTT Token Studio
+# TokenTool v1.0.1 — Native & WebAssembly VTT Token Studio
 
 A fast, pure-Rust **Desktop (Windows x64 + CLI)** and **Browser WebAssembly** reconstruction and modernization of **RPTools TokenTool**, shipping out of the box with **24 original royalty-free procedural frames**, full English & Portuguese (`pt_BR`) localization, and full compatibility with existing `~/.tokentool-rptools/overlays/` libraries (`.psd`, `.png`, `.webp`, and `.jpg`).
 
@@ -8,7 +8,7 @@ A fast, pure-Rust **Desktop (Windows x64 + CLI)** and **Browser WebAssembly** re
 - **Full PSD & Raster Overlay Engine**: Native 8-bit RGB PSD decoder & writer (`tokentool-core`), magenta chroma-keying, `Normal` / `Send to Back` compositing, clip masking, portrait `Glow` & `GaussianBlur`, and inclusive `auto_crop`.
 - **Native Desktop Workflow**: Zero-flicker single-context `egui` GUI (Windows-safe across Intel/AMD/NVIDIA OpenGL drivers), HiDPI multi-monitor native Win32 region screen capture (`Ctrl+R`), native OLE drag-out, atomic `CF_HDROP` + `CF_DIB` clipboard copy (`Ctrl+C`) & paste (`Ctrl+V`), and localized UI strings.
 - **Built-in PDF Artwork Extractor**: Recursive XObject/Form/Annotation artwork extraction with `SMask` alpha and MD5 deduplication (`lopdf`), optional vector/text page rendering (`pdfium.dll`), plus one-click **Send to Batch**.
-- **All VTT Output Formats**: Lossless & Animated WebP, PNG, JPG (with quality slider), Static & Animated GIF, TIFF, plus revived MapTool **`.rptok`** content-addressed archives.
+- **All VTT Output Formats**: Pure-Rust `zenwebp` **Lossy + Lossless** & Animated WebP (with alpha channel and quality slider, `100% = Lossless`), PNG, JPG (with quality slider & configurable matte color), Static & Animated GIF, TIFF, plus revived MapTool **`.rptok`** content-addressed archives.
 
 ### Modern VTT Enhancements (Phases 1 & 2)
 - **Border Color Tint, Faction Swatches & Inner Ring Shadow**: Live HSL hue/saturation/lightness adjustment, RGBA faction tint overlay (`Enemy`, `Ally`, `NPC`, `Boss`, `Gold`, `Arcane`, `Poison`), and recessed inner-bevel ring shadow on any `.psd` or `.png` frame without duplicating assets.
@@ -25,7 +25,10 @@ A fast, pure-Rust **Desktop (Windows x64 + CLI)** and **Browser WebAssembly** re
 ### Tabletop, Creation, AI & Animation Studios (Phases 3 & 4)
 - **Printable Tabletop Token Sheets & Folded Paper Standees (`Ctrl+Shift+P`)**: Export crisp **300 DPI** multi-page A4 or US Letter PDFs directly via `lopdf` — supports flat cut-out tokens (`1"` Medium, `2"` Large, `3"` Huge, `4"` Gargantuan, or custom `mm`, with bleed & vector cut circles) and **Folded Paper Standees** (upright front + 1:1 vertically mirrored back or dark silhouette back + dashed fold creases + base tabs) with a live page-layout preview.
 - **Procedural Vector Frame Studio (`Ctrl+Shift+F`)**: Author custom anti-aliased SDF frames (Circle, Rounded Square, Hexagon, Octagon, Diamond, Heater Shield) with Solid, Linear/Radial Gradient, Metallic Bevel, and Neon Glow styles, double rings, strokes, and drop shadows — apply immediately or save as real 2-layer TokenTool-compatible **`.psd`** overlays into `Custom/`.
-- **Smart AI Background Cutout (`AI Cutout`)**: Built-in zero-download perceptual foreground segmentation (border-vs-core Lab k-means + bilateral edge-preserving MRF relaxation) that cleanly strips gradient & textured backgrounds, plus optional local ONNX neural segmentation (`u2netp.onnx` / `isnet-general-use.onnx` / `rmbg-1.4.onnx` in `~/.tokentool-rptools/ai/` with an in-app 1-click `Get U2NetP ONNX` downloader).
+- **Smart AI Background Cutout (`AI Cutout`)**: Built-in zero-download perceptual foreground segmentation (border-vs-core Lab k-means + bilateral edge-preserving MRF relaxation), plus optional neural ONNX segmentation:
+  - **Desktop**: Persistent isolated Python `onnxruntime` worker (`-I -E`, 60s timeout) with mandatory SHA-256 verification and cached model validation (`u2netp.onnx`, `isnet-general-use.onnx`, or `rmbg-1.4-quant.onnx` from a pinned Hugging Face commit).
+  - **Browser (WebAssembly)**: Dedicated Web Worker (`ai_worker.js`) preferring local `./models/ort/` with jsDelivr fallback (both **SHA-384** verified), streaming bounded model downloads with mandatory **SHA-256** verification, and WebGPU → WASM fallback.
+  - **Model License Notice**: `RMBG-1.4` (`briaai/RMBG-1.4`) is provided for **personal / non-commercial use** only.
 - **Smart Face / Head Auto-Framing (`Smart Frame`)**: Multi-cue subject & upper-head localization that automatically zooms and centers full-body RPG art on the character's head & shoulders — available on the canvas toolbar (`Head` / `Bust` / `Full`), inside Batch Factory (`Smart Frame All`), and on the CLI (`--smart-frame`).
 - **Animated Token Studio (`Ctrl+Shift+A`)**: Real-time preview & `rayon`-parallel export to standards-compliant **Animated WebP** (`VP8X`/`ANIM`/`ANMF`/`VP8L`) and **Animated GIF** with 5 built-in seamless loop effects (`Spin Border / Gear`, `Pulsing Arcane Aura`, `Metallic Shimmer Sweep`, `Floating / Hover Idle`, `Rainbow / Hue Cycle Ring`) plus animated `.gif` portrait compositing.
 
@@ -119,7 +122,7 @@ Tag pushes (`v*`) also trigger [`.github/workflows/release.yml`](.github/workflo
 ```
 
 ### CLI Flags
-- **`tokentool --help` / `--version`**: Global usage summary and version (`tokentool 1.0.0`); every subcommand also supports `--help`.
+- **`tokentool --help` / `--version`**: Global usage summary and version (`tokentool 1.0.1`); every subcommand also supports `--help`.
 - **`tokentool render`**: `--portrait`, `--background`, `--overlay`, `--out` (`.webp`, `.png`, `.jpg`, `.gif`, `.tif`, or `.rptok`), `--size <px>`, `--scale <f64>`, `--tint <r,g,b,a>`, `--inner-shadow <0..1>`, `--badge <text>`, `--grayscale`, `--flip-x`, `--auto-bg`, `--smart-bg`, `--smart-frame`, `--foundry-ring`, `--base` (Send to Back), `--unclipped`.
 - **`tokentool batch`**: `--input <dir>`, `--overlay <file>`, `--out <dir|file.zip>`, `--size <px>`, `--format <webp|png|jpg|gif|tif>`, `--tint <r,g,b,a>`, `--fit`, `--smart-frame`.
 - **`tokentool print`**: `--input <file|dir>`, `--out <sheet.pdf>`, `--mode <tokens|standees>`, `--paper <a4|letter>`, `--landscape`, `--size-mm <f32>`, `--copies <n>`, `--silhouette-back`, `--color-back`, `--no-guides`.
@@ -129,7 +132,7 @@ Tag pushes (`v*`) also trigger [`.github/workflows/release.yml`](.github/workflo
 ## Optional Add-Ons
 
 - **PDFium Vector/Text Page Rendering**: Embedded artwork extraction (`lopdf`) and printable PDF export work out of the box with zero DLLs. To enable full vector/text page rendering inside the PDF Viewer window, place a matching x64 `pdfium.dll` next to `tokentool.exe` (from [pdfium-binaries](https://github.com/bblanchon/pdfium-binaries/releases)).
-- **Local Neural ONNX Background Removal**: Built-in Smart Cutout works offline with zero downloads. To enable neural segmentation (`u2netp.onnx`, `isnet-general-use.onnx`, or `rmbg-1.4.onnx`), click **Get U2NetP ONNX** in Portrait Options (saves into `~/.tokentool-rptools/ai/`) with Python `onnxruntime` + `pillow` + `numpy` available.
+- **Local Neural ONNX Background Removal**: Built-in Smart Cutout works offline with zero downloads. On Desktop, click **Get U2NetP ONNX** (or **RMBG-1.4 HD**, *personal / non-commercial use*) in Portrait Options (saves into `~/.tokentool-rptools/ai/` and runs in a persistent isolated Python `onnxruntime` worker with SHA-256 verification). In the Browser edition, inference runs inside a dedicated `ai_worker.js` Web Worker using SHA-384 verified ONNX Runtime Web and SHA-256 verified model weights.
 
 ## Bugs Fixed Compared to Java TokenTool v2.2.1
 

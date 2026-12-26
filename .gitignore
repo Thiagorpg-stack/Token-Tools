@@ -2,6 +2,7 @@
 /.tools/
 /e2e-output/
 /dist-web/
+/web-models/
 /release/
 *.rptok
 *.log

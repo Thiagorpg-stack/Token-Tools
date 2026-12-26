@@ -67,7 +67,15 @@ def copy_validated(src: Path, dst_dir: Path, dst_name: str | None = None) -> boo
     if not is_valid_overlay_image(src):
         return False
     dst_dir.mkdir(parents=True, exist_ok=True)
-    target = dst_dir / (dst_name or src.name)
+    name = dst_name or src.name
+    target = dst_dir / name
+    if target.exists():
+        stem = target.stem
+        suffix = target.suffix
+        idx = 2
+        while (dst_dir / f"{stem}_{idx}{suffix}").exists():
+            idx += 1
+        target = dst_dir / f"{stem}_{idx}{suffix}"
     shutil.copy2(src, target)
     return True
 
@@ -139,6 +147,11 @@ def main():
         default=Path.home() / ".tokentool-rptools" / "overlays" / "Community",
         help="Destination folder inside TokenTool overlays directory",
     )
+    parser.add_argument(
+        "--include-pngwing",
+        action="store_true",
+        help="Include Sourced_From_pngwing frames (skipped by default due to unclear licensing)",
+    )
     args = parser.parse_args()
     dest_root: Path = args.dest
     dest_root.mkdir(parents=True, exist_ok=True)
@@ -175,13 +188,14 @@ def main():
             pack_map = {
                 "Sourced_From_Benjosity": "Benjosity",
                 "Sourced_From_pdzoch": "Pdzoch",
-                "Sourced_From_pngwing": "Pngwing",
                 "Sourced_From_EldritchImp": "EldritchImp",
                 "Sourced_From_Drehatlas": "Drehatlas",
                 "Sourced_From_gus-uktena": "GusUktena",
                 "Sourced_From_MTVExtreme": "MTVExtreme",
                 "Sourced_From_Jinker": "Jinker",
             }
+            if args.include_pngwing:
+                pack_map["Sourced_From_pngwing"] = "Pngwing"
             for src_sub, out_pack in pack_map.items():
                 tf_dir = repo2 / src_sub / "token_frames"
                 if not tf_dir.is_dir():
